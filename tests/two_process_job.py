@@ -1,0 +1,63 @@
+"""One process of the two-process data-parallel training in test_two_processes_stop_and_resume.
+
+Each process draws its own rows of every batch from its own stream, and process r advances its stream by r + 1
+batches per step, so its position follows from the step. The test runs it with JAX_PLATFORMS=cpu and gloo
+collectives. argv: process_id, port, directory, and the mode: straight (every step), first (the first half, then
+a checkpoint), preempt (every step until a preemption, saving every 4 steps and at the preemption: process 1 gets
+SIGTERM at step 4, just before that step's save, and from then each step takes 0.5 s, as the preemption sync runs
+in the background) or resume (the rest, from the latest checkpoint). It prints the losses of the steps it ran, as
+JSON.
+"""
+
+import json
+import os
+import signal
+import sys
+import time
+
+import jax
+from jax.experimental import multihost_utils
+import jax.numpy as jnp
+import numpy as np
+
+import jaxmage as jm
+
+STEPS, ROWS, DIM = 16, 4, 8
+TRUE = np.random.default_rng(0).standard_normal((DIM, 1)).astype(np.float32)
+
+
+def batch(position: int) -> tuple[jax.Array, jax.Array]:
+    """This process's rows at position of its stream, made one global batch over the mesh."""
+    x = np.random.default_rng([jax.process_index(), position]).standard_normal((ROWS, DIM)).astype(np.float32)
+    return jm.global_array((x, x @ TRUE))
+
+
+def init() -> jm.Optimizer:
+    return jm.Optimizer(jm.Linear(DIM, 1, jax.random.key(0), axes=("embed", None), rules=jm.FSDP), jm.AdamW(jm.constant(0.1), wrt=jm.Param))
+
+
+@jax.jit(donate_argnums=0)
+def train_step(opt: jm.Optimizer, x: jax.Array, y: jax.Array) -> tuple[jm.Optimizer, jax.Array]:
+    loss, grads = jax.value_and_grad(lambda m: jnp.mean(jnp.square(m(x) - y)))(opt.model)
+    return opt.update(grads), loss
+
+
+process, port, directory, mode = int(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4]
+jax.distributed.initialize(f"localhost:{port}", num_processes=2, process_id=process)
+jax.set_mesh(jax.make_mesh((2, 2), ("data", "fsdp")))
+ckpt = jm.Checkpoints(directory, every=4 if mode == "preempt" else STEPS // 2)
+opt = ckpt.load(jax.eval_shape(init)) if mode == "resume" else jax.jit(init)()
+losses = []
+for step in range(int(opt.step) + 1, STEPS // 2 + 1 if mode == "first" else STEPS + 1):
+    opt, loss = train_step(opt, *batch(step * (jax.process_index() + 1)))
+    losses.append(float(loss))
+    if mode == "preempt" and step == 4 and jax.process_index() == 1:
+        os.kill(os.getpid(), signal.SIGTERM)
+    if mode == "preempt" and step >= 4:
+        time.sleep(0.5)
+    if mode in ("first", "preempt"):
+        ckpt.save(step, opt)
+    if multihost_utils.reached_preemption_sync_point(step):
+        break
+ckpt.close()
+print(json.dumps(losses))
