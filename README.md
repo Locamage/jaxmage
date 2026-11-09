@@ -144,10 +144,8 @@ h = blocks(h, jm.rope_tables(64, 32))
 **Losses.** Given a weight, `cross_entropy(x, labels, weight)` never builds the full logits. Each device
 works through its own rows `chunk` at a time and computes the gradients in the same pass. A bigger `chunk`
 holds more float32 logits, `chunk` × vocab per device, and in a full step is less than 1% faster (see
-[docs/performance.md](docs/performance.md)). The weight is gathered over the batch axes, or with `ring=True` its shards go
-round a ring, one at a time: use the ring for a large weight under FSDP, such as a big vocab. The default,
-`chunk=None`, takes 2048 rows, or on the ring all the rows of a device while their logits against one shard fit
-1 GiB, so that the transfers of the ring run beside the matmuls. The same call covers:
+[docs/performance.md](docs/performance.md)). The weight is gathered, except over an axis that splits only its vocab, such as a
+tensor-parallel one. The gradients stay partial sums on each device and are summed once, after the last chunk. The default, `chunk=None`, takes up to 2048 rows. The same call covers:
 
 ```python
 w = jax.random.normal(jax.random.key(2), (1024, 256), out_sharding=jax.P("fsdp", None))
@@ -213,7 +211,7 @@ equals the unsharded one.
 `jax.shard_map(..., check_vma=False)` over the whole step works as in Flax or Equinox: you write the
 collectives. Gather the weights, `psum` each gradient over the axes its weight was not gathered on (the
 gather's transpose already sums the rest) and divide by the device count, and call `update` after the
-`shard_map`, in the same jit. `check_vma=False` lets `Attention`'s and the fused loss's own `shard_map`s nest inside yours.
+`shard_map`, in the same jit. `check_vma=False` lets `Attention`'s own `shard_map` nest inside yours.
 
 ```python
 from jax.ad_checkpoint import checkpoint_name

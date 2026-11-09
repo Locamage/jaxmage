@@ -1170,11 +1170,11 @@ def pairs(x: jax.Array) -> jax.Array:
     return jax.reshard(jnp.arange(x.shape[0]), jax.P(jax.typeof(x).sharding.spec[0]))
 
 
-def clip(m: Towers, images: jax.Array, ids: jax.Array, shift: int = 0, ring: bool = False) -> jax.Array:
+def clip(m: Towers, images: jax.Array, ids: jax.Array, shift: int = 0) -> jax.Array:
     """shift moves each row's label, past the batch when it is the batch size."""
     x, t = m(images, ids)
     s = jnp.exp(m.scale.value)
-    return 0.5 * (jm.cross_entropy(s * x, pairs(x) + shift, t, ring=ring) + jm.cross_entropy(s * t, pairs(t) + shift, x, ring=ring))
+    return 0.5 * (jm.cross_entropy(s * x, pairs(x) + shift, t) + jm.cross_entropy(s * t, pairs(t) + shift, x))
 
 
 def clip_dense(m: Towers, images: jax.Array, ids: jax.Array) -> jax.Array:
@@ -1184,12 +1184,12 @@ def clip_dense(m: Towers, images: jax.Array, ids: jax.Array) -> jax.Array:
     return 0.5 * (jm.cross_entropy(logits, pairs(x)) + jm.cross_entropy(logits.T, pairs(x)))
 
 
-def siglip(m: Towers, images: jax.Array, ids: jax.Array, shift: int = 0, ring: bool = False) -> jax.Array:
+def siglip(m: Towers, images: jax.Array, ids: jax.Array, shift: int = 0) -> jax.Array:
     """The bias as a last feature: [s x, 1] . [t, b] = s x . t + b. shift as in clip."""
     x, t = m(images, ids)
     one = jnp.ones_like(x[:, :1])
     x, t = jnp.concatenate([jnp.exp(m.scale.value) * x, one], -1), jnp.concatenate([t, m.bias.value * one], -1)
-    return jm.sigmoid_cross_entropy(x, pairs(x) + shift, t, ring=ring)
+    return jm.sigmoid_cross_entropy(x, pairs(x) + shift, t)
 
 
 def siglip_dense(m: Towers, images: jax.Array, ids: jax.Array) -> jax.Array:
@@ -1212,13 +1212,11 @@ def towers_step(opt: jm.Optimizer, images: jax.Array, ids: jax.Array, loss: Call
 
 
 @cpu4
-@pytest.mark.parametrize("ring", [False, True])
 @pytest.mark.parametrize("losses", [(clip, clip_dense), (siglip, siglip_dense)])
-def test_contrastive_matches_dense(losses: tuple[Callable[..., jax.Array], Loss], ring: bool) -> None:
-    """Images of 32 classes paired with their class's caption: the fused losses, whose weight (the other tower's
-    embeddings) is gathered, or with ring goes round a ring of the batch's shards, against the dense batch x batch
-    logits, on one device and on four. Labels past the batch make the fused loss NaN."""
-    losses = (functools.partial(losses[0], ring=ring), losses[1])
+def test_contrastive_matches_dense(losses: tuple[Callable[..., jax.Array], Loss]) -> None:
+    """Images of 32 classes paired with their class's caption: the fused losses, whose weight is the other tower's
+    embeddings, against the dense batch x batch logits, on one device and on four. Labels past the batch make the
+    fused loss NaN."""
     r = np.random.default_rng(0)
     classes = r.integers(0, 32, (STEPS, 32))
     images = (r.standard_normal((32, 16))[classes] + 0.5 * r.standard_normal((STEPS, 32, 16))).astype(np.float32)
