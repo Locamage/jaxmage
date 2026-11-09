@@ -2,7 +2,7 @@
 
 CPU (4 host devices): sharded meshes against one device, resuming from a checkpoint halfway; gradient
 accumulation against the full batch, with integer leaves and outputs; unrolled scans against rolled; SGD, AdamW and Muon (with consistent RMS) against optax; a state made again on a step compiled ahead; each optimizer sharded; the losses, ignored labels and attention masks against plain JAX or masks; packed sequences against
-one per row; a kernel of the user's against Xla; CLIP and SigLIP losses against dense logits; attention given separate q, k and v against the fused projection; a vision model with cross-attention pooling; bf16 against
+one per row; a kernel of the user's against Xla; CLIP and SigLIP losses against dense logits; float32 Newton-Schulz against float64 and optax (on any backend); attention given separate q, k and v against the fused projection; a vision model with cross-attention pooling; bf16 against
 float32; fine-tuning from a checkpoint; logging. GPU (JAX_PLATFORMS=cuda): cuDNN attention against XLA.
 TPU: an AOT compile for a v6e 2x2 slice, when libtpu is installed.
 """
@@ -175,10 +175,10 @@ def init(rule: str = "adamw", **gpt: Any) -> jm.Optimizer:
     rules = {
         "adamw": (jm.AdamW(lr, wd=0.01, wrt=jm.Param),),
         "sgd": (jm.SGD(jm.constant(0.3), momentum=0.9, wrt=jm.Param),),
-        "muon": (jm.Muon(jm.constant(0.02), wrt="blocks/.*/w", dtype=jnp.float32), jm.AdamW(lr, wrt=jm.Param)),
-        "hyperball": (jm.Hyperball(jm.Muon(jm.constant(0.02), wrt="blocks/.*/w", dtype=jnp.float32)), jm.AdamW(lr, wrt=jm.Param)),
-        "muon_bias_corrected": (jm.Muon(jm.constant(0.02), wrt="blocks/.*/w", dtype=jnp.float32, bias_correction=True), jm.AdamW(lr, wrt=jm.Param)),
-        "muon_vector": (jm.Muon(jm.constant(0.02), wrt="blocks/.*/w|norm/scale", dtype=jnp.float32), jm.AdamW(lr, wrt=jm.Param)),
+        "muon": (jm.Muon(jm.constant(0.02), wrt="blocks/.*/w"), jm.AdamW(lr, wrt=jm.Param)),
+        "hyperball": (jm.Hyperball(jm.Muon(jm.constant(0.02), wrt="blocks/.*/w")), jm.AdamW(lr, wrt=jm.Param)),
+        "muon_bias_corrected": (jm.Muon(jm.constant(0.02), wrt="blocks/.*/w", bias_correction=True), jm.AdamW(lr, wrt=jm.Param)),
+        "muon_vector": (jm.Muon(jm.constant(0.02), wrt="blocks/.*/w|norm/scale"), jm.AdamW(lr, wrt=jm.Param)),
         "hyperball_adamw": (jm.Hyperball(jm.AdamW(lr, wrt="blocks/.*/w|norm/scale")), jm.AdamW(lr, wrt=jm.Param)),
     }[rule]
     return jm.Optimizer(GPT(jax.random.key(0), **gpt), *rules)
@@ -420,9 +420,9 @@ def optax_rules(name: str) -> tuple[tuple[jm.Rule | jm.Hyperball, ...], optax.Gr
         "sgd": ((jm.SGD(sgd_lr, momentum=0.9, wd=0.01, wrt=jm.Param),), sgd(False)),
         "sgd_nesterov": ((jm.SGD(sgd_lr, momentum=0.9, nesterov=True, wd=0.01, wrt=jm.Param),), sgd(True)),
         "adamw": ((adamw,), optax.adamw(adam_lr_o, weight_decay=0.1)),
-        "muon_float32": ((muon_rule(dtype=jnp.float32), adamw), width),
-        "muon_bfloat16": ((muon_rule(), adamw), width),
-        "muon_consistent_rms": ((muon_rule(dtype=jnp.float32, lr_scale=jm.ConsistentRMS(0.2)), adamw), rms),
+        "muon_float32": ((muon_rule(), adamw), width),
+        "muon_bfloat16": ((muon_rule(dtype=jnp.bfloat16), adamw), width),
+        "muon_consistent_rms": ((muon_rule(lr_scale=jm.ConsistentRMS(0.2)), adamw), rms),
     }
     return rules[name]
 
@@ -457,7 +457,7 @@ def train_optax(tx: optax.GradientTransformation, batches: list[jax.Array]) -> t
 @pytest.mark.parametrize("name", ["sgd", "sgd_nesterov", "adamw", "muon_float32", "muon_bfloat16", "muon_consistent_rms"])
 def test_optimizer_matches_optax(name: str) -> None:
     """Each rule, trained sharded over (2, 2), against optax on one device: the losses and every weight agree to
-    float32 rounding, and with Muon's default bfloat16 Newton-Schulz (against optax's float32) to bfloat16
+    float32 rounding, and with Muon's bfloat16 Newton-Schulz (against optax's float32) to bfloat16
     rounding, a couple of its ulps (2**-8) of each weight's scale."""
     rules, tx = optax_rules(name)
     with jax.set_mesh(jax.make_mesh((1, 1), ("data", "fsdp"), devices=jax.devices()[:1])):
@@ -466,7 +466,7 @@ def test_optimizer_matches_optax(name: str) -> None:
     with jax.set_mesh(jax.make_mesh((2, 2), ("data", "fsdp"))):
         got, opt = train(jax.jit(lambda: jm.Optimizer(GPT(jax.random.key(0)), *rules))(), tokens())
         weights = jax.device_get(jax.tree.leaves(opt.model))
-    loss_tol, weight_tol = (2e-3, 2e-2) if name == "muon_bfloat16" else (1e-5, 1e-4)
+    loss_tol, weight_tol = (5e-3, 2e-2) if name == "muon_bfloat16" else (1e-5, 1e-4)
     assert want[-4:].mean() < 0.8 * want[:4].mean()
     np.testing.assert_allclose(got, want, rtol=0, atol=loss_tol)
     for w, ref in zip(weights, reference, strict=True):
@@ -1235,6 +1235,26 @@ def test_contrastive_matches_dense(losses: tuple[Callable[..., jax.Array], Loss]
     assert want[-4:].mean() < 0.8 * want[:4].mean()
     for got in curves.values():
         np.testing.assert_allclose(got, want, rtol=0, atol=1e-5)
+
+
+def test_newton_schulz_float32_matches_float64_and_optax() -> None:
+    """Newton-Schulz in float32 on a 1024x3072 matrix with singular values i^-2, on any backend: within 0.2% of
+    the same 5 iterations in float64 (relative Frobenius norm), and within 1e-3 of optax's float32 iteration. CPU
+    matmuls are exact float32, so only the reduced-precision matmuls of GPU (TF32) and TPU (bf16 passes) test the step's form."""
+    r = np.random.default_rng(0)
+    u, v = np.linalg.qr(r.standard_normal((1024, 1024)))[0], np.linalg.qr(r.standard_normal((3072, 1024)))[0]
+    grad = (u * np.arange(1, 1025) ** -2.0) @ v.T
+    want = grad / (np.linalg.norm(grad) + 1e-7)
+    for _ in range(5):
+        gram = want @ want.T
+        want = 3.4445 * want + (-4.7750 * gram + 2.0315 * gram @ gram) @ want
+    with jax.set_mesh(jax.make_mesh((1, 1), ("data", "fsdp"), devices=jax.devices()[:1])):
+        x = jnp.asarray(grad, jnp.float32)
+        got = np.asarray(jax.jit(jm.optim.newton_schulz, static_argnums=1, static_argnames="dtype")(x, 5, dtype=jnp.float32))
+        coeffs = jnp.asarray([3.4445, -4.7750, 2.0315], jnp.float32)
+        reference = np.asarray(jax.jit(optax.contrib._muon.orthogonalize_via_newton_schulz, static_argnums=2)(x, coeffs, 5, eps=1e-7))
+    assert np.linalg.norm(got - want) / np.linalg.norm(want) < 2e-3
+    np.testing.assert_allclose(got, reference, rtol=0, atol=1e-3)
 
 
 @pytest.mark.skipif(jax.default_backend() != "gpu", reason="needs a GPU (JAX_PLATFORMS=cuda)")

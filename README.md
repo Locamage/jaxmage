@@ -165,7 +165,7 @@ per chip.
 
 **Muon and Hyperball.** Muon orthogonalizes each matrix's momentum update with Newton–Schulz
 (`bias_correction=True` gives optax's debiased mean momentum, to rounding). jaxmage
-casts the matrices to bf16 and sends whole ones to the devices that split them, so the work is spread
+runs it in float32 and sends whole matrices to the devices that split them, so the work is spread
 out rather than repeated. Hyperball (Wen et al., 2026) wraps any rule and holds each matrix at its initial
 norm in place of weight decay:
 

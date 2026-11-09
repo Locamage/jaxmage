@@ -93,13 +93,13 @@ def _norm(x: jt.Array) -> jt.Array:
 
 
 @jax.named_scope("newton_schulz")
-def newton_schulz(grad: jt.Float[jt.Array, "*stack m n"], steps: int, *, dtype: jax.typing.DTypeLike = jnp.bfloat16) -> jt.Float[jt.Array, "*stack m n"]:
+def newton_schulz(grad: jt.Float[jt.Array, "*stack m n"], steps: int, *, dtype: jax.typing.DTypeLike = jnp.float32) -> jt.Float[jt.Array, "*stack m n"]:
     """Returns about U V^T of the SVD grad = U S V^T over the last two axes, with leading axes a batch.
 
     A vector is one row. It runs in dtype, with whole matrices sent to the devices that split grad, the batch
-    padded with zero matrices to divide among them. Each iteration X <- a X + b A X + c A^2 X, with A = X X^T, is
-    one matmul with the large X: X <- (a I + b A + c A^2) X, the small matrix combined in float32. The iterations
-    are unrolled, which runs faster than a loop over them.
+    padded with zero matrices to divide among them. Each iteration is X <- a X + B X, with A = X X^T and
+    B = b A + c A^2. B is combined in float32, and a X is added to B X in float32, outside the matmul. The
+    iterations are unrolled, which runs faster than a loop over them: on TPU, a loop copies the whole X each iteration.
 
     Args:
         grad: The matrices.
@@ -115,12 +115,10 @@ def newton_schulz(grad: jt.Float[jt.Array, "*stack m n"], steps: int, *, dtype: 
     x = (x / (_norm(x) + 1e-7)).astype(dtype)
     if tall := x.shape[-2] > x.shape[-1]:
         x = x.mT
-    eye = jnp.eye(x.shape[-2], dtype=jnp.float32)
-
     for _ in range(steps):
         gram = x @ x.mT
-        poly = 3.4445 * eye - 4.7750 * gram.astype(jnp.float32) + 2.0315 * (gram @ gram).astype(jnp.float32)
-        x = poly.astype(dtype) @ x
+        b = (-4.7750 * gram.astype(jnp.float32) + 2.0315 * jnp.matmul(gram, gram, preferred_element_type=jnp.float32)).astype(dtype)
+        x = (3.4445 * x.astype(jnp.float32) + jnp.matmul(b, x, preferred_element_type=jnp.float32)).astype(dtype)
     x = jax.reshard(x.mT if tall else x, jax.P(None, *spec[-2:]))[:count]
     return jnp.reshape(x, grad.shape, out_sharding=jax.typeof(grad).sharding.spec).astype(grad.dtype)
 
@@ -288,11 +286,12 @@ class Muon(Rule):
             lambda or functools.partial equals only itself, so a state built in another trace compiles again.
         bias_correction: The mean momentum m = mu m + (1 - mu) g, debiased as in optax's scale_by_muon, rather than
             the sum m = mu m + g.
+        dtype: The dtype of Newton-Schulz. bfloat16 is faster and less accurate.
     """
 
     momentum: float = jax.tree.static(default=0.95, kw_only=True)
     ns_steps: int = jax.tree.static(default=5, kw_only=True)
-    dtype: jax.typing.DTypeLike = jax.tree.static(default=jnp.bfloat16, kw_only=True)
+    dtype: jax.typing.DTypeLike = jax.tree.static(default=jnp.float32, kw_only=True)
     lr_scale: Callable[[int, int], float] = jax.tree.static(default=spectral_scale, kw_only=True)
     bias_correction: bool = jax.tree.static(default=False, kw_only=True)
 
