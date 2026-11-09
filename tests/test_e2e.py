@@ -71,7 +71,7 @@ class GPT(jm.Module):
         def step(h: jax.Array, block: jm.Block) -> tuple[jax.Array, None]:
             return block(h, rope, mask=mask, segment_ids=segment_ids, is_causal=mask is None), None
 
-        return self.norm(jax.lax.scan(step, x, jm.cast(self.blocks, x.dtype))[0])
+        return self.norm(jax.lax.scan(step, x, self.blocks)[0])
 
 
 class Tagger(GPT):
@@ -997,12 +997,12 @@ class Gathered(jm.Module):
         return treedef.unflatten(map(gather, leaves, self.specs))(x, *args, **kwargs)
 
 
-def gathered_stack(cast: jm.Filter | None, remat: tuple[str, ...]) -> Callable[..., jm.Stacked]:
+def gathered_stack(remat: tuple[str, ...]) -> Callable[..., jm.Stacked]:
     def stack(make: Callable[[jax.Array], jm.Block], n: int, key: jax.Array) -> jm.Stacked:
         def layer(k: jax.Array) -> Gathered:
             return Gathered(make(k))
 
-        return jm.Stacked(layer, n, key, remat=remat, cast=cast)
+        return jm.Stacked(layer, n, key, remat=remat)
 
     return stack
 
@@ -1030,30 +1030,30 @@ def manual_step(opt: jm.Optimizer, batch: jax.Array) -> tuple[jm.Optimizer, jax.
 def test_manual_fsdp_in_shard_map_trains_as_explicit() -> None:
     """FSDP by hand in a shard_map: each Stacked layer gathers its shards, tagged "weights" so remat keeps them and
     the backward gathers nothing again; the tied embedding is gathered whole; the user psums each grad over the
-    axes its weight was not gathered on and divides by the device count; update runs after the shard_map. It trains as explicit sharding does, and
-    cast=None gathers bf16 layers' weights in float32, where the default gathers them in bf16."""
+    axes its weight was not gathered on and divides by the device count; update runs after the shard_map. It trains as
+    explicit sharding does, and gathers bf16 layers' weights in float32, which the layers cast after."""
     with jax.set_mesh(jax.make_mesh((2, 2), ("data", "fsdp"))):
         batches = tokens()
         want = train(jax.jit(functools.partial(init, stack=jm.Stacked))(), batches)[0]
-        opt, got = jax.jit(functools.partial(init, stack=gathered_stack(None, ("weights",))))(), []
+        opt, got = jax.jit(functools.partial(init, stack=gathered_stack(("weights",))))(), []
         for batch in batches:
             opt, value = manual_step(opt, batch)
             got.append(value)
 
-        def program(cast: jm.Filter | None, remat: tuple[str, ...], dtype: jax.typing.DTypeLike) -> jax.stages.Lowered:
-            return manual_step.lower(jax.eval_shape(functools.partial(init, stack=gathered_stack(cast, remat), dtype=dtype)), batches[0])
+        def program(remat: tuple[str, ...], dtype: jax.typing.DTypeLike) -> jax.stages.Lowered:
+            return manual_step.lower(jax.eval_shape(functools.partial(init, stack=gathered_stack(remat), dtype=dtype)), batches[0])
 
-        dtypes = {cast: set(re.findall(r"stablehlo\.all_gather.*?-> tensor<[^>]*?(bf16|f32)>", program(cast, ("weights",), jnp.bfloat16).as_text())) for cast in (None, jm.Param)}
+        dtypes = set(re.findall(r"stablehlo\.all_gather.*?-> tensor<[^>]*?(bf16|f32)>", program(("weights",), jnp.bfloat16).as_text()))
 
         def gathers(remat: tuple[str, ...]) -> int:
-            text = program(None, remat, jnp.float32).compile().as_text()
+            text = program(remat, jnp.float32).compile().as_text()
             assert text is not None
             return len(re.findall(r"all-gather(?:-start)?\(", text))
 
         saved, regathered = gathers(("weights",)), gathers(())
     np.testing.assert_allclose(np.asarray(got), want, rtol=0, atol=2e-5)
     assert want[-1] < 0.8 * want[0]
-    assert dtypes == {None: {"f32"}, jm.Param: {"bf16", "f32"}}
+    assert dtypes == {"f32"}
     assert saved < regathered
 
 

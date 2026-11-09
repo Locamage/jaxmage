@@ -128,8 +128,8 @@ pass `segment_ids`; in cross-attention, `kv_segment_ids` gives the keys' segment
 attention), and scores are scaled by `head_dim**-0.5`; a kernel takes another scale by scaling q.
 
 **Layers in a scan.** `jm.Stacked(make, n, key)` builds `n` layers with `jax.lax.map` over `n` keys,
-so each weight gets a leading layer axis, and runs them in one `jax.lax.scan`, cast to the input's dtype
-once. `remat` names the values each layer's backward keeps (see
+so each weight gets a leading layer axis, and runs them in one `jax.lax.scan`. Each layer casts its own
+weights to its compute dtype. `remat` names the values each layer's backward keeps (see
 [docs/performance.md](docs/performance.md)), and `unroll=True` runs faster on GPU and TPU:
 
 ```python
@@ -256,9 +256,8 @@ opt, loss = manual_step(opt, x, y)
 - In a `Stacked`, gather inside each layer instead, so only one layer's weights are whole at a time: wrap
   each layer in a module that keeps its weights' `jax.typeof(w).sharding.spec` from when it was made and
   gathers them when called, as `Gathered` in [tests/test_e2e.py](tests/test_e2e.py) does.
-  `remat=(..., "weights")` makes the backward reuse the gathered weights, and `cast=None` gathers float32
-  weights; the default casts them first, which halves the traffic but makes the gradients' reduce-scatter
-  bf16.
+  `remat=(..., "weights")` makes the backward reuse the gathered weights. The gathers and the gradients'
+  reduce-scatters stay float32, and each layer casts its weights after the gather.
 - `BatchNorm(axis_name=AXES)` makes its statistics the whole batch's.
 - Fold `jax.lax.axis_index(AXES)` into Dropout keys, so devices draw different masks.
 - With masked labels, average the sums, not the means: `psum(mean * count) / psum(count)`.

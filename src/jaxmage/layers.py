@@ -451,9 +451,9 @@ class Block(module.Module):
 class Stacked[L: Callable[..., jt.Array]](module.Module):
     """n layers from make(key), stacked on a leading axis and run in a lax.scan.
 
-    The leading axis is the layer axis Muon treats as a stack, and named "layers" for rules. The Variables cast picks are cast
-    to the input's dtype once, before the scan. Each layer's weights split over the input's batch axes (as FSDP's "fsdp", not
-    tensor parallelism's) are gathered once in its step and named "weights". A call's key is split into one key per layer,
+    The leading axis is the layer axis Muon treats as a stack, and named "layers" for rules. Each layer's weights split over
+    the input's batch axes (as FSDP's "fsdp", not tensor parallelism's) are gathered once in its step, in their own dtype,
+    and named "weights"; the layer casts them to its compute dtype. A call's key is split into one key per layer,
     passed to each as key (as for dropout; make it from the step, as Dropout describes); its other arguments go to every layer.
 
     Attributes:
@@ -463,16 +463,12 @@ class Stacked[L: Callable[..., jt.Array]](module.Module):
             unsplit weights in memory; large models leave them out, and gather again.
         unroll: lax.scan's unroll, held as an int (True as n, False as 1) since jit caches compare True == 1.
             Unrolled runs faster on GPU and TPU; rolled compiles faster.
-        cast: The filter of the Variables cast to the input's dtype before the scan, or None for none, as for layers
-            that gather their float32 shards in a shard_map and cast after the gather. It is static, so a function
-            filter should be a module-level function.
     """
 
     layers: L
     n: int = jax.tree.static()
     remat: tuple[str, ...] | None = jax.tree.static()
     unroll: int = jax.tree.static()
-    cast: module.Filter | None = jax.tree.static()
 
     def __init__(
         self,
@@ -482,14 +478,13 @@ class Stacked[L: Callable[..., jt.Array]](module.Module):
         *,
         remat: tuple[str, ...] | None = None,
         unroll: int | bool = 1,
-        cast: module.Filter | None = module.Param,
     ) -> None:
         def stacked(x: Any) -> Any:
             return x.replace(axes=("layers", *x.axes)) if isinstance(x, module.Variable) and x.axes else x
 
         layers = jax.lax.map(make, jax.random.split(key, n))
         self.layers = jax.tree.map(stacked, layers, is_leaf=module.is_variable)
-        self.n, self.remat, self.cast = n, remat, cast
+        self.n, self.remat = n, remat
         self.unroll = (n if unroll else 1) if isinstance(unroll, bool) else unroll
 
     @jax.named_scope("Stacked")
@@ -510,8 +505,7 @@ class Stacked[L: Callable[..., jt.Array]](module.Module):
 
         run = step if self.remat is None else jax.checkpoint(step, policy=jax.checkpoint_policies.save_only_these_names(*self.remat), prevent_cse=self.unroll != 1)
         keys = None if key is None else jax.random.split(key, self.n)
-        layers = self.layers if self.cast is None else module.cast(self.layers, x.dtype, self.cast)
-        return jax.lax.scan(run, x, (layers, keys), length=self.n, unroll=self.unroll)[0]
+        return jax.lax.scan(run, x, (self.layers, keys), length=self.n, unroll=self.unroll)[0]
 
 
 class Dropout(module.Module):

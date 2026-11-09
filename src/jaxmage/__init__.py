@@ -5,7 +5,7 @@ from jaxmage.checkpoint import Checkpoints, Json
 from jaxmage.layers import MLP, Attention, BatchNorm, BatchStat, Block, Conv, Dropout, Embed, LayerNorm, Linear, RMSNorm, Stacked, apply_rope, rope_tables
 from jaxmage.logger import Logger, Metrics, Print, Sink, Values, WandB
 from jaxmage.losses import cross_entropy, sigmoid_cross_entropy
-from jaxmage.module import Filter, Module, Param, Variable, cast, count, merge, split
+from jaxmage.module import Filter, Module, Param, Variable, count, merge, split
 from jaxmage.optim import (
     SGD,
     AdamW,

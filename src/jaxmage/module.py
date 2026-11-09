@@ -7,7 +7,6 @@ import re
 from typing import Any, ClassVar, Self, dataclass_transform
 
 import jax
-import jax.numpy as jnp
 import jaxtyping as jt
 
 
@@ -123,19 +122,6 @@ def merge[T](*trees: T) -> T:
         return next((x for x in xs if x is not None), None)
 
     return jax.tree.map(first, *trees, is_leaf=lambda x: x is None or isinstance(x, Variable))
-
-
-def cast[T](tree: T, dtype: jax.typing.DTypeLike, where: Filter = Param) -> T:
-    """Casts the floating Variables of tree that where picks to dtype.
-
-    Cast stacked layers once, before scanning over them: XLA compiles that faster than a cast in each layer.
-    """
-
-    def leaf(p: jax.tree_util.KeyPath, x: Any) -> Any:
-        floating = _match(where, p, x) and jnp.issubdtype(x.value.dtype, jnp.floating)
-        return x.replace(value=x.value.astype(dtype)) if floating else x
-
-    return jax.tree.map_with_path(leaf, tree, is_leaf=is_variable)
 
 
 def count(tree: Any, where: Filter = Param) -> int:
