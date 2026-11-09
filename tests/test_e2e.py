@@ -280,14 +280,14 @@ def test_rules_place_fsdp_and_tensor_parallel_as_one_device() -> None:
     assert want[-1] < 0.8 * want[0]
 
 
-def two_processes(directory: str, mode: str) -> list[str]:
-    """Run tests/two_process_job.py as 2 CPU processes of one jax.distributed job; their last lines of output."""
+def two_processes(directory: str, mode: str, count: int = 2) -> list[str]:
+    """Run tests/two_process_job.py as count CPU processes of one jax.distributed job; their last lines of output."""
     with socket.socket() as s:
         s.bind(("localhost", 0))
         port = s.getsockname()[1]
     env = os.environ | {"JAX_PLATFORMS": "cpu", "XLA_FLAGS": "--xla_force_host_platform_device_count=2", "JAX_CPU_COLLECTIVES_IMPLEMENTATION": "gloo"}
     job = os.path.join(os.path.dirname(__file__), "two_process_job.py")
-    procs = [subprocess.Popen([sys.executable, job, str(i), str(port), directory, mode], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) for i in range(2)]
+    procs = [subprocess.Popen([sys.executable, job, str(i), str(port), directory, mode], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) for i in range(count)]
     outs = [p.communicate(timeout=300) for p in procs]
     assert all(p.returncode == 0 for p in procs), [err[-2000:] for _, err in outs]
     return [out.strip().splitlines()[-1] if out.strip() else "" for out, _ in outs]
@@ -295,20 +295,60 @@ def two_processes(directory: str, mode: str) -> list[str]:
 
 def test_two_processes_stop_and_resume() -> None:
     """Data-parallel training on two processes, each with its own data stream (advanced by a different amount per
-    step): stopped halfway, then resumed by a fresh pair of processes, it must match the run that never stopped. A
-    SIGTERM to one process mid-run makes both save at the same later step and stop, and a fresh pair resumes from
-    there to match the run that never stopped."""
+    step) whose position each saves with jm.PerProcess: stopped halfway, then resumed by a fresh pair of processes
+    from their own positions, it must match the run that never stopped. A SIGTERM to one process mid-run makes both
+    save at the same later step and stop, and a fresh pair resumes from there to match the run that never stopped.
+    One process alone cannot read the pair's positions: the error names its missing file."""
     with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as straight, tempfile.TemporaryDirectory() as preempted:
         want = [json.loads(line) for line in two_processes(straight, "straight")]
         first = [json.loads(line) for line in two_processes(d, "first")]
         rest = [json.loads(line) for line in two_processes(d, "resume")]
         stopped = [json.loads(line) for line in two_processes(preempted, "preempt")]
         after = [json.loads(line) for line in two_processes(preempted, "resume")]
+        recount = json.loads(two_processes(d, "recount", count=1)[0])
         assert want[0] == want[1] and want[0][-1] < 0.1 * want[0][0]
         assert len(stopped[0]) == len(stopped[1]) < len(want[0]) and os.listdir(preempted) == [str(len(stopped[0]))]
+        assert "process_0-of-1.json is missing: the data was saved by another number of processes" in recount
         for process in range(2):
             np.testing.assert_allclose(first[process] + rest[process], want[0], rtol=1e-6)
             np.testing.assert_allclose(stopped[process] + after[process], want[0], rtol=1e-6)
+
+
+KILLED_SAVE = """
+import os, sys
+import jax.numpy as jnp
+import jaxmage as jm
+ckpt = jm.Checkpoints(sys.argv[1], every=1)
+ckpt.save(1, {"w": jnp.zeros(4)}, force=True)
+ckpt.wait()
+ckpt.save(2, {"w": jnp.zeros((4096, 4096))}, force=True)
+os._exit(1)
+"""
+
+
+def test_checkpoint_folders() -> None:
+    """With step_digits=6, a save at step 12 is the folder 000012, which a new Checkpoints finds as latest and loads.
+    A process killed during a save leaves that save's tmp folder. Opened with cleanup_tmp=True, the run's latest is
+    the last committed step, and the folder is gone once the next save starts."""
+    tree = {"w": jnp.arange(4.0)}
+    abstract = {"w": jax.ShapeDtypeStruct((4,), jnp.float32, sharding=tree["w"].sharding)}
+
+    with tempfile.TemporaryDirectory() as d:
+        ck = jm.Checkpoints(d, every=1, step_digits=6)
+        ck.save(12, tree, force=True)
+        ck.close()
+        reopened = jm.Checkpoints(d, every=1, step_digits=6)
+        assert os.listdir(d) == ["000012"] and reopened.latest == 12
+        np.testing.assert_array_equal(reopened.load(abstract)["w"], tree["w"])
+        reopened.close()
+    with tempfile.TemporaryDirectory() as d:
+        subprocess.run([sys.executable, "-c", KILLED_SAVE, d], env=os.environ | {"JAX_PLATFORMS": "cpu"}, check=False, capture_output=True)
+        left = sorted(os.listdir(d))
+        ck = jm.Checkpoints(d, every=1, cleanup_tmp=True)
+        latest = ck.latest
+        ck.save(3, tree, force=True)
+        ck.close()
+        assert left == ["1", "2.orbax-checkpoint-tmp"] and latest == 1 and sorted(os.listdir(d)) == ["3"]
 
 
 @jax.jit(donate_argnums=0)

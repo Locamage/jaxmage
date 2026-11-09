@@ -300,12 +300,23 @@ time-based interval, see [docs/performance.md](docs/performance.md)), or now wit
 `max_to_keep` latest stay, and those at multiples of `keep_every` stay for good. `ckpt.orbax.should_save(step)`
 says ahead of time whether `save` will save, so you can validate first, and `wait()` blocks until the saves are committed. `close()`
 commits the saves in flight: call it when training ends. As with Orbax's own `Checkpointer`, a process that
-exits without it, after an uncaught exception too, hangs on Orbax's commit threads and loses those saves, and
-the tmp folders of saves that never committed stay on disk.
+exits without it, after an uncaught exception too, hangs on Orbax's commit threads and loses those saves.
+To keep at most N checkpoints over a run of T steps (exactly N when N divides T), use `every=ceil(T / N)` and
+`keep_every=every`, and save with `force=True` at the last step.
 
-- `data` is your input pipeline's state: a JSON value, such as the number of samples read, written by the
-  primary process, or a Grain iterator, whose state each process writes and `data(into=iterator)` restores in
-  place. Load the data before the state, so the loader starts while the model loads.
+- `step_digits=6` names the step folders `000012`, so tools that sort them as text see them in order. Every job
+  that opens the run must give the same `step_digits`: with another value, it finds no checkpoints.
+- `cleanup_tmp=True` deletes the tmp folders of saves that never committed, before the first save. Set it in
+  the training job only. A job that only reads, such as an eval job, must leave it False: it would delete the
+  saves that the training job has in flight.
+- `data` is your input pipeline's state. Give one of these:
+  - a JSON value, such as the number of samples read, which the primary process writes;
+  - `jm.PerProcess(value)`, a JSON value per process, such as each host's cursor in a multi-host job. Each
+    process writes its own, and `data(into=jm.PerProcess()).value` gives this process's value back. With
+    another number of processes, it raises an error that names the missing file;
+  - a Grain iterator, whose state each process writes, and `data(into=iterator)` restores in place.
+
+  Load the data before the state, so the loader starts while the model loads.
 - `metadata` is a dict of JSON values, written by the primary process; `metadata(step)` reads it without
   loading arrays, and is None when there is none.
 - `save` saves at a preemption by itself, and JAX's `multihost_utils.reached_preemption_sync_point(step)`

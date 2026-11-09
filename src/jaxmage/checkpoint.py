@@ -1,18 +1,57 @@
 """Checkpoints of a run with Orbax v1. Placement is the caller's: load into an abstract tree made under the mesh."""
 
+import asyncio
+from collections.abc import Awaitable
+import json
 from typing import Any, cast
 
+import jax
 from orbax.checkpoint import v1 as ocp
 
 type Json = None | bool | int | float | str | list[Json] | dict[str, Json]
+
+
+class PerProcess(ocp.StatefulCheckpointable):
+    """Checkpoint data that is this process's own JSON value, such as its data cursor in a multi-host job.
+
+    Each process writes and reads data/process_{i}-of-{n}.json, the layout of Grain's iterators. The value is taken
+    when save is called.
+
+    Raises:
+        FileNotFoundError: On load, if this process's file is missing: the process count changed, or the data was not
+            saved as a PerProcess.
+    """
+
+    def __init__(self, value: Json = None) -> None:
+        self.value: Any = value
+
+    def file(self, directory: ocp.path.Path) -> ocp.path.Path:
+        return directory / f"process_{jax.process_index()}-of-{jax.process_count()}.json"
+
+    async def save(self, directory: ocp.path.PathAwaitingCreation) -> Awaitable[None]:
+        text = json.dumps(self.value)
+
+        async def write() -> None:
+            await asyncio.to_thread(self.file(await directory.await_creation()).write_text, text)
+
+        return write()
+
+    async def load(self, directory: ocp.path.Path) -> Awaitable[None]:
+        path = self.file(directory)
+        if not path.exists():
+            raise FileNotFoundError(f"{path} is missing: the data was saved by another number of processes, or not as jm.PerProcess")
+
+        async def read() -> None:
+            self.value = json.loads(await asyncio.to_thread(path.read_text))
+
+        return read()
 
 
 class Checkpoints:
     """The checkpoints of a run, with Orbax v1's Checkpointer: saves a train state (any pytree, such as an Optimizer) and loads it back.
 
     Call close when done: it commits the saves in flight, which are lost if Python exits without it. An eval job
-    opens the run too and calls reload to see the steps saved since. As with Orbax's own Checkpointer, the tmp
-    folders of saves that never committed stay on disk.
+    opens the run too and calls reload to see the steps saved since.
 
     Args:
         directory: An absolute path or a gs:// URL.
@@ -20,15 +59,31 @@ class Checkpoints:
             for why there is no time-based interval).
         max_to_keep: How many of the latest checkpoints stay.
         keep_every: Also keep for good the checkpoints of steps that are multiples of this, or None for none.
+        step_digits: Name the step folders with this many digits, zero-padded (000012), or None for plain numbers.
+            Every job that opens the run must give the same value: with another, it finds no checkpoints.
+        cleanup_tmp: Delete the tmp folders of saves that never committed. Orbax starts this on opening and finishes it
+            before the first save. Set it in the training job only: a job that only reads, such as an eval job, must
+            leave it False, or it deletes the saves in flight.
         context: Orbax's options.
     """
 
-    def __init__(self, directory: str, every: int, *, max_to_keep: int = 1, keep_every: int | None = None, context: ocp.Context | None = None) -> None:
+    def __init__(
+        self,
+        directory: str,
+        every: int,
+        *,
+        max_to_keep: int = 1,
+        keep_every: int | None = None,
+        step_digits: int | None = None,
+        cleanup_tmp: bool = False,
+        context: ocp.Context | None = None,
+    ) -> None:
         decisions, preservation = ocp.training.save_decision_policies, ocp.training.preservation_policies
         when: Any = decisions.AnySavePolicy([decisions.FixedIntervalPolicy(every), decisions.PreemptionCheckpointingPolicy()])
         latest = preservation.LatestN(max_to_keep)
         keep: Any = latest if keep_every is None else preservation.AnyPreservationPolicy([latest, preservation.EveryNSteps(keep_every)])
-        self.orbax = ocp.training.Checkpointer(directory, context=context, save_decision_policy=when, preservation_policy=keep)
+        names = None if step_digits is None else ocp.path.step.standard_name_format(step_format_fixed_length=step_digits)
+        self.orbax = ocp.training.Checkpointer(directory, context=context, save_decision_policy=when, preservation_policy=keep, step_name_format=names, cleanup_tmp_directories=cleanup_tmp)
         self._partial = ocp.Context(context)
         self._partial.pytree.loading.partial_load = True
 
@@ -48,8 +103,8 @@ class Checkpoints:
         Args:
             step: The step.
             tree: The train state.
-            data: The data pipeline's state: a JSON value, written by the primary process, or a Grain iterator, whose
-                state each process writes; or None.
+            data: The data pipeline's state: a JSON value, written by the primary process; a jm.PerProcess of this
+                process's JSON value, or a Grain iterator, whose state each process writes; or None.
             metadata: A dict of JSON values (Orbax's custom metadata), written by the primary process, or None.
             force: Save now.
         """
@@ -77,7 +132,8 @@ class Checkpoints:
 
         Args:
             step: The checkpoint's step, or None for the latest.
-            into: None to return the JSON value parsed from disk; a Grain iterator to restore in place, and return.
+            into: None to return the JSON value parsed from disk; a jm.PerProcess or a Grain iterator to restore in
+                place, and return.
         """
         found = self._find(step)
         if found is None or not (found.path / "data").exists():

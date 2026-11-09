@@ -1,7 +1,7 @@
 """jaxmage: a small JAX library for training neural networks, from one device to a few hundred."""
 
 from jaxmage import attention, optim, sharding
-from jaxmage.checkpoint import Checkpoints, Json
+from jaxmage.checkpoint import Checkpoints, Json, PerProcess
 from jaxmage.layers import MLP, Attention, BatchNorm, BatchStat, Block, Conv, Dropout, Embed, LayerNorm, Linear, RMSNorm, Stacked, apply_rope, rope_tables
 from jaxmage.logger import Logger, Metrics, Print, Sink, Values, WandB
 from jaxmage.losses import cross_entropy, sigmoid_cross_entropy
