@@ -1212,11 +1212,14 @@ def towers_step(opt: jm.Optimizer, images: jax.Array, ids: jax.Array, loss: Call
 
 
 @cpu4
+@pytest.mark.parametrize("ring_above", [2**27, 0])
 @pytest.mark.parametrize("losses", [(clip, clip_dense), (siglip, siglip_dense)])
-def test_contrastive_matches_dense(losses: tuple[Callable[..., jax.Array], Loss]) -> None:
-    """Images of 32 classes paired with their class's caption: the fused losses, whose logits go round a
-    ring of the batch's shards, against the dense batch x batch logits, on one device and on four. Labels
-    past the batch make the fused loss NaN."""
+def test_contrastive_matches_dense(losses: tuple[Callable[..., jax.Array], Loss], ring_above: int, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Images of 32 classes paired with their class's caption: the fused losses, whose weight (the other tower's
+    embeddings) is gathered, or with RING_ABOVE 0 goes round a ring of the batch's shards, against the dense
+    batch x batch logits, on one device and on four. Labels past the batch make the fused loss NaN."""
+    monkeypatch.setattr(jm.losses, "RING_ABOVE", ring_above)
+    jax.clear_caches()
     r = np.random.default_rng(0)
     classes = r.integers(0, 32, (STEPS, 32))
     images = (r.standard_normal((32, 16))[classes] + 0.5 * r.standard_normal((STEPS, 32, 16))).astype(np.float32)

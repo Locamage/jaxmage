@@ -1,4 +1,8 @@
-"""Softmax and sigmoid cross-entropy, from logits or fused with the matmul that makes them."""
+"""Softmax and sigmoid cross-entropy, from logits or fused with the matmul that makes them.
+
+RING_ABOVE is the size of a weight split over the batch axes above which fused_cross_entropy passes its shards
+round a ring, in place of a gather.
+"""
 
 import math
 
@@ -8,59 +12,53 @@ import jaxtyping as jt
 
 from jaxmage import sharding
 
+RING_ABOVE = 2**27
 
-def _fused(x: jt.Array, w: jt.Array, labels: jt.Array, mask: jt.Array, *, sigmoid: bool = False, z_loss: float = 0.0, chunk: int | None = None, ring_above: int = 2**27) -> jt.Array:
-    """Returns the summed cross-entropy of the logits x w^T over the rows where mask, never building the logits.
 
-    The logits and their gradients are made chunk rows per device at a time, in the forward pass. Over mesh axes
-    that split both x's rows and w's, w is gathered, or, past ring_above elements, its shards go round a ring, one
-    held at a time (a softmax then takes a first pass for the logsumexp). Over axes that split only w's, the
-    logsumexp combines across devices.
+def fused_cross_entropy(x: jt.Array, w: jt.Array, labels: jt.Array, mask: jt.Array, *, sigmoid: bool = False, z_loss: float = 0.0, chunk: int | None = None) -> jt.Array:
+    """Returns the summed cross-entropy of the logits x w^T over the rows where mask, and never makes all the logits.
+
+    Each device makes the logits of its rows and their gradients chunk rows at a time, in the forward pass. Over the
+    mesh axes that split the rows of x and of w, w is gathered; if w has more than RING_ABOVE elements, its shards go
+    round a ring instead, one at a time. Over the axes that split only the rows of w, the logsumexp is combined.
 
     Args:
         x: The features, (..., dim).
         w: The weight, (cols, dim).
-        labels: Each row's class id.
-        mask: Which rows count.
-        sigmoid: Sigmoid cross-entropy over every column, with labels the positive column, rather than softmax.
+        labels: The class id of each row of x. It does not mask or check them: cross_entropy and sigmoid_cross_entropy do.
+        mask: The rows that count.
+        sigmoid: Sigmoid cross-entropy over all columns, with labels the positive column, in place of softmax.
         z_loss: The weight of lse^2, for softmax.
-        chunk: Rows per device per step. None takes 2048, or on the ring path all of a device's rows while their
-            float32 logits against one shard of w fit 1 GiB.
-        ring_above: The size of w past which its shards go round a ring rather than being gathered.
+        chunk: The rows per device per step. None takes 2048, or on the ring all the rows of a device while their
+            float32 logits against one shard of w fit 1 GiB. A bigger chunk is faster and holds more logits.
     """
     x_spec, w_spec, sizes = jax.typeof(x).sharding.spec, jax.typeof(w).sharding.spec, jax.typeof(x).sharding.mesh.shape
     rows, cols = sharding.mesh_axes(x_spec[:-1]), sharding.mesh_axes(w_spec[:1])
-    ring = tuple(a for a in cols if a in rows and sizes[a] > 1)
+    ring = tuple(a for a in sizes if a in cols and a in rows and sizes[a] > 1)
     vocab = tuple(a for a in cols if a not in rows and sizes[a] > 1)
-    n, use_ring = math.prod(sizes[a] for a in ring), bool(ring) and w.size > ring_above
+    n, use_ring = math.prod(sizes[a] for a in ring), bool(ring) and w.size > RING_ABOVE
     row_spec, w_out = jax.P(rows), jax.P(w_spec[0], None)
     x = jnp.reshape(x, (-1, x.shape[-1]), out_sharding=jax.P(rows, None))
     labels, mask = (jnp.reshape(a, (-1,), out_sharding=row_spec) for a in (labels, mask))
+    ids = jnp.arange(w.shape[0], out_sharding=jax.P(w_spec[0]))
 
     def lse(top: jt.Array, s: jt.Array) -> jt.Array:
-        """Returns the rows' logsumexp from their max and sum of exp(logits - max) over this device's columns."""
+        """Returns the logsumexp of the rows from their max and sum of exp(logits - max) over the columns of this device."""
         new = jax.lax.pmax(top, vocab)
         return new + jnp.log(jax.lax.psum(s * jnp.exp(top - new), vocab))
 
-    def local(x: jt.Array, w: jt.Array, y: jt.Array, m: jt.Array) -> tuple[jt.Array, tuple[jt.Array, jt.Array]]:
+    def local(x: jt.Array, w: jt.Array, ids: jt.Array, y: jt.Array, m: jt.Array) -> tuple[jt.Array, tuple[jt.Array, jt.Array]]:
         (count, d), v = x.shape, w.shape[0]
-        steps = 1 if chunk is None and use_ring and count * v * 4 <= 2**30 else math.ceil(count / (2048 if chunk is None else chunk))
+        if chunk is None:
+            steps = 1 if use_ring and count * v * 4 <= 2**30 else math.ceil(count / 2048)
+        else:
+            steps = math.ceil(count / chunk)
         r = math.ceil(count / steps)
         xs, ys, ms = (jnp.pad(a, [(0, steps * r - count)] + [(0, 0)] * (a.ndim - 1)).reshape(steps, r, *a.shape[1:]) for a in (x, y, m))
         w, lses, dx = w.astype(x.dtype), jnp.zeros((steps, r)), jnp.zeros((steps, r, d), jnp.float32)
 
-        def columns(held: jt.Array) -> jt.Array:
-            """Returns the columns of w's shards at ring positions held, in order."""
-            index = {}
-            for a in reversed(ring):
-                held, index[a] = divmod(held, sizes[a])
-            shard = 0
-            for a in cols:
-                shard = shard * sizes[a] + (index[a] if a in index else jax.lax.axis_index(a))
-            return (jnp.asarray(shard)[..., None] * v + jnp.arange(v)).reshape(-1)
-
         def block(w: jt.Array, ids: jt.Array, dw: jt.Array, dx: jt.Array, lses: jt.Array) -> tuple[jt.Array, jt.Array, jt.Array, jt.Array]:
-            """Returns dw, dx, the loss sum and the rows' logsumexp after the logits of w, whose column ids are ids."""
+            """Returns dw, dx, the loss sum and the logsumexp of the rows after the logits of w, whose columns are ids."""
 
             def step(dw: jt.Array, c: tuple[jt.Array, ...]) -> tuple[jt.Array, tuple[jt.Array, jt.Array, jt.Array]]:
                 xc, yc, mc, dxc, row_lse = c
@@ -81,17 +79,16 @@ def _fused(x: jt.Array, w: jt.Array, labels: jt.Array, mask: jt.Array, *, sigmoi
             return dw, dx, jnp.sum(sums), row_lse
 
         if not use_ring:
-            w = jax.lax.all_gather(w, ring, axis=0, tiled=True)
-            dw, dx, total, lses = block(w, columns(jnp.arange(n)), jnp.zeros(w.shape, jnp.float32), dx, lses)
+            w, ids = (jax.lax.all_gather(a, ring, axis=0, tiled=True) for a in (w, ids))
+            dw, dx, total, lses = block(w, ids, jnp.zeros(w.shape, jnp.float32), dx, lses)
             dw = jax.lax.psum_scatter(dw.astype(x.dtype), ring, scatter_dimension=0, tiled=True)
         else:
-            here = jax.lax.axis_index(ring)
 
             def rotate[T](a: T) -> T:
                 return jax.lax.ppermute(a, ring, [(i, (i + 1) % n) for i in range(n)])
 
             def maxes(w: jt.Array, top: jt.Array, s: jt.Array) -> tuple[jt.Array, jt.Array]:
-                """Returns the rows' max and sum of exp(logits - max), updated with the logits of the shard w."""
+                """Returns the max and sum of exp(logits - max) of the rows, updated with the logits of the shard w."""
 
                 def step(_: None, c: tuple[jt.Array, jt.Array, jt.Array]) -> tuple[None, tuple[jt.Array, jt.Array]]:
                     xc, top, s = c
@@ -101,21 +98,21 @@ def _fused(x: jt.Array, w: jt.Array, labels: jt.Array, mask: jt.Array, *, sigmoi
 
                 return jax.lax.scan(step, None, (xs, top, s))[1]
 
-            def turn(carry: tuple[jt.Array, jt.Array, jt.Array], _: None) -> tuple[tuple[jt.Array, jt.Array, jt.Array], None]:
+            def lse_turn(carry: tuple[jt.Array, jt.Array, jt.Array], _: None) -> tuple[tuple[jt.Array, jt.Array, jt.Array], None]:
                 w, top, s = carry
                 return (rotate(w), *maxes(w, top, s)), None
 
-            def shard_turn(carry: tuple[jt.Array, jt.Array, jt.Array, jt.Array], k: jt.Array) -> tuple[tuple[jt.Array, jt.Array, jt.Array, jt.Array], None]:
-                w, dw, dx, total = carry
-                dw, dx, part, _ = block(w, columns((here - k) % n), dw, dx, lses)
-                w, dw = rotate((w, dw))
-                return (w, dw, dx, total + part), None
+            def grad_turn(carry: tuple[jt.Array, ...], _: None) -> tuple[tuple[jt.Array, ...], None]:
+                w, ids, dw, dx, total = carry
+                dw, dx, part = block(w, ids, dw, dx, lses)[:3]
+                w, ids, dw = rotate((w, ids, dw))
+                return (w, ids, dw, dx, total + part), None
 
             if not sigmoid:
-                w_last, top, s = jax.lax.scan(turn, (w, jnp.full((steps, r), -jnp.inf), lses), None, length=n - 1)[0]
-                lses = lse(*maxes(w_last, top, s))
-            w, dw, dx, total = jax.lax.scan(shard_turn, (w, jnp.zeros(w.shape, jnp.float32), dx, jnp.float32(0.0)), jnp.arange(n - 1))[0]
-            dw, dx, part, _ = block(w, columns((here + 1) % n), dw, dx, lses)
+                last, top, s = jax.lax.scan(lse_turn, (w, jnp.full((steps, r), -jnp.inf), lses), None, length=n - 1)[0]
+                lses = lse(*maxes(last, top, s))
+            w, ids, dw, dx, total = jax.lax.scan(grad_turn, (w, ids, jnp.zeros(w.shape, jnp.float32), dx, jnp.float32(0.0)), None, length=n - 1)[0]
+            dw, dx, part, _ = block(w, ids, dw, dx, lses)
             total, dw = total + part, rotate(dw).astype(x.dtype)
         row_terms = 0.0 if sigmoid else jnp.sum(jnp.where(ms, lses + z_loss * jnp.square(lses), 0.0))
         total = jax.lax.psum(total, rows + vocab) + jax.lax.psum(row_terms, rows)
@@ -125,14 +122,14 @@ def _fused(x: jt.Array, w: jt.Array, labels: jt.Array, mask: jt.Array, *, sigmoi
     forward = jax.shard_map(local, out_specs=(jax.P(), (jax.P(rows, None), w_out)), check_vma=False)
 
     @jax.custom_vjp
-    def run(x: jt.Array, w: jt.Array, y: jt.Array, m: jt.Array) -> jt.Array:
-        return forward(x, w, y, m)[0]
+    def run(x: jt.Array, w: jt.Array, ids: jt.Array, y: jt.Array, m: jt.Array) -> jt.Array:
+        return forward(x, w, ids, y, m)[0]
 
-    def backward(grads: tuple[jt.Array, jt.Array], g: jt.Array) -> tuple[jt.Array, jt.Array, None, None]:
-        return (g * grads[0]).astype(x.dtype), (g * grads[1]).astype(w.dtype), None, None
+    def backward(grads: tuple[jt.Array, jt.Array], g: jt.Array) -> tuple[jt.Array, jt.Array, None, None, None]:
+        return (g * grads[0]).astype(x.dtype), (g * grads[1]).astype(w.dtype), None, None, None
 
     run.defvjp(forward, backward)
-    return run(x, jax.reshard(w, w_out), labels, mask)
+    return run(x, jax.reshard(w, w_out), ids, labels, mask)
 
 
 @jax.named_scope("cross_entropy")
@@ -144,25 +141,20 @@ def cross_entropy(
     mask: jt.Bool[jt.Array, "*batch"] | bool = True,
     z_loss: float = 0.0,
     chunk: int | None = None,
-    ring_above: int = 2**27,
 ) -> jt.Float[jt.Array, ""]:
     """Returns the mean of lse - logits[label] + z_loss * lse^2 over the positions where mask, in float32.
 
-    Given weight, the logits are never built (see _fused): that is the LLM loss with weight the unembedding, and
-    CLIP's with weight the other tower's embeddings.
+    Given weight, the loss never makes all the logits (see fused_cross_entropy). This is the LLM loss with weight the
+    unembedding, and the CLIP loss with weight the embeddings of the other tower.
 
     Args:
         logits: The logits or, given weight, the features x, whose logits are x weight^T.
-        labels: Class ids, where a class below 0 is masked (as -100 in PyTorch) and one of vocab or more makes the
-            loss NaN; or, without weight, target probabilities. They are resharded like logits.
+        labels: Class ids, resharded like logits; a class below 0 is masked (as -100 in PyTorch), and a class of vocab
+            or more makes the loss NaN. Without weight, labels can also be target probabilities.
         weight: The weight that makes the logits, (vocab, dim), or None.
-        mask: Which positions count.
+        mask: The positions that count.
         z_loss: The weight of lse^2.
-        chunk: Rows per device per step, given weight. None takes 2048, or on the ring path all of a device's rows
-            while their float32 logits against one shard of weight fit 1 GiB. Each step holds chunk rows' float32
-            logits against the columns held; bigger chunks make bigger matmuls, so run faster, and on the ring
-            path one step per turn hides the ring's transfers (9% of a 1.3B's step, vocab 128k, on a TPU v4-8).
-        ring_above: The size of weight past which it goes round a ring rather than being gathered.
+        chunk: Given weight, the rows per device per step of fused_cross_entropy.
 
     Raises:
         ValueError: Given weight, labels that are probabilities.
@@ -180,7 +172,7 @@ def cross_entropy(
         invalid = jnp.where(jnp.any(m & (labels >= vocab)), jnp.nan, 0.0)
     count = jnp.maximum(jnp.sum(m, dtype=jnp.float32), 1.0)
     if weight is not None:
-        return _fused(logits, weight, labels, m, z_loss=z_loss, chunk=chunk, ring_above=ring_above) / count + invalid
+        return fused_cross_entropy(logits, weight, labels, m, z_loss=z_loss, chunk=chunk) / count + invalid
     lf = logits.astype(jnp.float32)
     lse = jax.nn.logsumexp(lf, axis=-1)
     target = labels if soft else jax.nn.one_hot(labels, vocab, out_sharding=spec)
@@ -196,24 +188,19 @@ def sigmoid_cross_entropy(
     *,
     mask: jt.Bool[jt.Array, "*shape"] | bool = True,
     chunk: int | None = None,
-    ring_above: int = 2**27,
 ) -> jt.Float[jt.Array, ""]:
     """Returns the mean of softplus(logits) - labels * logits over the positions where mask, in float32.
 
-    Given weight, the logits are never built (see _fused) and the loss is SigLIP's: each row's sum over the
-    columns, averaged over rows.
+    Given weight, the loss never makes all the logits (see fused_cross_entropy). This is the SigLIP loss: the sum over
+    the columns of each row, averaged over the rows.
 
     Args:
         logits: The logits or, given weight, the features x, whose logits are x weight^T.
-        labels: Targets in [0, 1], resharded like logits; or, given weight, each row's positive column, none if
-            below 0, where one of cols or more makes the loss NaN.
+        labels: Targets in [0, 1], resharded like logits; or, given weight, the positive column of each row. A column
+            below 0 means none, and a column of cols or more makes the loss NaN.
         weight: The weight that makes the logits, (cols, dim), or None.
-        mask: Which positions (given weight, rows) count.
-        chunk: Rows per device per step, given weight. None takes 2048, or on the ring path all of a device's rows
-            while their float32 logits against one shard of weight fit 1 GiB. Each step holds chunk rows' float32
-            logits against the columns held; bigger chunks make bigger matmuls, so run faster, and on the ring
-            path one step per turn hides the ring's transfers (9% of a 1.3B's step, vocab 128k, on a TPU v4-8).
-        ring_above: The size of weight past which it goes round a ring rather than being gathered.
+        mask: The positions (given weight, the rows) that count.
+        chunk: Given weight, the rows per device per step of fused_cross_entropy.
     """
     spec, shape = jax.typeof(logits).sharding.spec, logits.shape
     spec, shape = (spec, shape) if weight is None else (jax.P(*spec[:-1]), shape[:-1])
@@ -222,6 +209,6 @@ def sigmoid_cross_entropy(
     if weight is not None:
         labels = labels.astype(jnp.int32)
         invalid = jnp.where(jnp.any(m & (labels >= weight.shape[0])), jnp.nan, 0.0)
-        return _fused(logits, weight, labels, m, sigmoid=True, chunk=chunk, ring_above=ring_above) / count + invalid
+        return fused_cross_entropy(logits, weight, labels, m, sigmoid=True, chunk=chunk) / count + invalid
     z = logits.astype(jnp.float32)
     return jnp.sum(jnp.where(m, jax.nn.softplus(z) - labels.astype(jnp.float32) * z, 0.0)) / count

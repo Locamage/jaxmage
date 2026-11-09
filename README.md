@@ -143,11 +143,11 @@ h = blocks(h, jm.rope_tables(64, 32))
 
 **Losses.** Given a weight, `cross_entropy(x, labels, weight)` never builds the full logits. Each device
 works through its own rows `chunk` at a time and computes the gradients in the same pass. A bigger `chunk`
-runs faster and holds more float32 logits, `chunk` × vocab per device: on an H100, 4096 rows are 3–8% faster
-than 2048 (see [docs/performance.md](docs/performance.md)). The weight is gathered over the batch axes, or past
-`ring_above` elements its shards go round a ring, one held at a time. The default, `chunk=None`, takes 2048
-rows, or on the ring path all of a device's rows while their logits against one shard fit 1 GiB: one step per
-ring turn hides the ring's transfers (9% of a 1.3B's step, vocab 128k, on a TPU v4-8). The same call covers:
+holds more float32 logits, `chunk` × vocab per device, and in a full step is less than 1% faster (see
+[docs/performance.md](docs/performance.md)). The weight is gathered over the batch axes; above
+`jm.losses.RING_ABOVE` elements (2^27), its shards go round a ring instead, one at a time. The default,
+`chunk=None`, takes 2048 rows, or on the ring all the rows of a device while their logits against one shard fit
+1 GiB, so that the transfers of the ring run beside the matmuls. The same call covers:
 
 ```python
 w = jax.random.normal(jax.random.key(2), (1024, 256), out_sharding=jax.P("fsdp", None))
