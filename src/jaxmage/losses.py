@@ -1,8 +1,4 @@
-"""Softmax and sigmoid cross-entropy, from logits or fused with the matmul that makes them.
-
-RING_ABOVE is the size of a weight split over the batch axes above which fused_cross_entropy passes its shards
-round a ring, in place of a gather.
-"""
+"""Softmax and sigmoid cross-entropy, from logits or fused with the matmul that makes them."""
 
 import math
 
@@ -12,15 +8,13 @@ import jaxtyping as jt
 
 from jaxmage import sharding
 
-RING_ABOVE = 2**27
 
-
-def fused_cross_entropy(x: jt.Array, w: jt.Array, labels: jt.Array, mask: jt.Array, *, sigmoid: bool = False, z_loss: float = 0.0, chunk: int | None = None) -> jt.Array:
+def fused_cross_entropy(x: jt.Array, w: jt.Array, labels: jt.Array, mask: jt.Array, *, sigmoid: bool = False, z_loss: float = 0.0, chunk: int | None = None, ring: bool = False) -> jt.Array:
     """Returns the summed cross-entropy of the logits x w^T over the rows where mask, and never makes all the logits.
 
     Each device makes the logits of its rows and their gradients chunk rows at a time, in the forward pass. Over the
-    mesh axes that split the rows of x and of w, w is gathered; if w has more than RING_ABOVE elements, its shards go
-    round a ring instead, one at a time. Over the axes that split only the rows of w, the logsumexp is combined.
+    mesh axes that split the rows of x and of w, w is gathered, or with ring its shards go round a ring, one at a
+    time. Over the axes that split only the rows of w, the logsumexp is combined.
 
     Args:
         x: The features, (..., dim).
@@ -31,12 +25,14 @@ def fused_cross_entropy(x: jt.Array, w: jt.Array, labels: jt.Array, mask: jt.Arr
         z_loss: The weight of lse^2, for softmax.
         chunk: The rows per device per step. None takes 2048, or on the ring all the rows of a device while their
             float32 logits against one shard of w fit 1 GiB. A bigger chunk is faster and holds more logits.
+        ring: Pass the shards of w round a ring in place of a gather, so each device holds one shard at a time. Use
+            it for a large weight split over the batch axes, such as a big vocab under FSDP.
     """
     x_spec, w_spec, sizes = jax.typeof(x).sharding.spec, jax.typeof(w).sharding.spec, jax.typeof(x).sharding.mesh.shape
     rows, cols = sharding.mesh_axes(x_spec[:-1]), sharding.mesh_axes(w_spec[:1])
-    ring = tuple(a for a in sizes if a in cols and a in rows and sizes[a] > 1)
+    shared = tuple(a for a in sizes if a in cols and a in rows and sizes[a] > 1)
     vocab = tuple(a for a in cols if a not in rows and sizes[a] > 1)
-    n, use_ring = math.prod(sizes[a] for a in ring), bool(ring) and w.size > RING_ABOVE
+    n, use_ring = math.prod(sizes[a] for a in shared), ring and bool(shared)
     row_spec, w_out = jax.P(rows), jax.P(w_spec[0], None)
     x = jnp.reshape(x, (-1, x.shape[-1]), out_sharding=jax.P(rows, None))
     labels, mask = (jnp.reshape(a, (-1,), out_sharding=row_spec) for a in (labels, mask))
@@ -79,13 +75,13 @@ def fused_cross_entropy(x: jt.Array, w: jt.Array, labels: jt.Array, mask: jt.Arr
             return dw, dx, jnp.sum(sums), row_lse
 
         if not use_ring:
-            w, ids = (jax.lax.all_gather(a, ring, axis=0, tiled=True) for a in (w, ids))
+            w, ids = (jax.lax.all_gather(a, shared, axis=0, tiled=True) for a in (w, ids))
             dw, dx, total, lses = block(w, ids, jnp.zeros(w.shape, jnp.float32), dx, lses)
-            dw = jax.lax.psum_scatter(dw.astype(x.dtype), ring, scatter_dimension=0, tiled=True)
+            dw = jax.lax.psum_scatter(dw.astype(x.dtype), shared, scatter_dimension=0, tiled=True)
         else:
 
             def rotate[T](a: T) -> T:
-                return jax.lax.ppermute(a, ring, [(i, (i + 1) % n) for i in range(n)])
+                return jax.lax.ppermute(a, shared, [(i, (i + 1) % n) for i in range(n)])
 
             def maxes(w: jt.Array, top: jt.Array, s: jt.Array) -> tuple[jt.Array, jt.Array]:
                 """Returns the max and sum of exp(logits - max) of the rows, updated with the logits of the shard w."""
@@ -141,6 +137,7 @@ def cross_entropy(
     mask: jt.Bool[jt.Array, "*batch"] | bool = True,
     z_loss: float = 0.0,
     chunk: int | None = None,
+    ring: bool = False,
 ) -> jt.Float[jt.Array, ""]:
     """Returns the mean of lse - logits[label] + z_loss * lse^2 over the positions where mask, in float32.
 
@@ -155,6 +152,7 @@ def cross_entropy(
         mask: The positions that count.
         z_loss: The weight of lse^2.
         chunk: Given weight, the rows per device per step of fused_cross_entropy.
+        ring: Given weight, pass its shards round a ring (see fused_cross_entropy).
 
     Raises:
         ValueError: Given weight, labels that are probabilities.
@@ -172,7 +170,7 @@ def cross_entropy(
         invalid = jnp.where(jnp.any(m & (labels >= vocab)), jnp.nan, 0.0)
     count = jnp.maximum(jnp.sum(m, dtype=jnp.float32), 1.0)
     if weight is not None:
-        return fused_cross_entropy(logits, weight, labels, m, z_loss=z_loss, chunk=chunk) / count + invalid
+        return fused_cross_entropy(logits, weight, labels, m, z_loss=z_loss, chunk=chunk, ring=ring) / count + invalid
     lf = logits.astype(jnp.float32)
     lse = jax.nn.logsumexp(lf, axis=-1)
     target = labels if soft else jax.nn.one_hot(labels, vocab, out_sharding=spec)
@@ -188,6 +186,7 @@ def sigmoid_cross_entropy(
     *,
     mask: jt.Bool[jt.Array, "*shape"] | bool = True,
     chunk: int | None = None,
+    ring: bool = False,
 ) -> jt.Float[jt.Array, ""]:
     """Returns the mean of softplus(logits) - labels * logits over the positions where mask, in float32.
 
@@ -201,6 +200,7 @@ def sigmoid_cross_entropy(
         weight: The weight that makes the logits, (cols, dim), or None.
         mask: The positions (given weight, the rows) that count.
         chunk: Given weight, the rows per device per step of fused_cross_entropy.
+        ring: Given weight, pass its shards round a ring (see fused_cross_entropy).
     """
     spec, shape = jax.typeof(logits).sharding.spec, logits.shape
     spec, shape = (spec, shape) if weight is None else (jax.P(*spec[:-1]), shape[:-1])
@@ -209,6 +209,6 @@ def sigmoid_cross_entropy(
     if weight is not None:
         labels = labels.astype(jnp.int32)
         invalid = jnp.where(jnp.any(m & (labels >= weight.shape[0])), jnp.nan, 0.0)
-        return fused_cross_entropy(logits, weight, labels, m, sigmoid=True, chunk=chunk) / count + invalid
+        return fused_cross_entropy(logits, weight, labels, m, sigmoid=True, chunk=chunk, ring=ring) / count + invalid
     z = logits.astype(jnp.float32)
     return jnp.sum(jnp.where(m, jax.nn.softplus(z) - labels.astype(jnp.float32) * z, 0.0)) / count
