@@ -243,7 +243,7 @@ def test_sharded_training_matches_one_device() -> None:
         np.testing.assert_allclose(losses, ref, rtol=0, atol=2e-5)
         for a, b in zip(jax.tree.leaves(opt), jax.tree.leaves(ref_opt)):
             np.testing.assert_allclose(np.asarray(a), np.asarray(b), rtol=0, atol=1e-4)
-        assert opt.model.blocks.mlp.up.w.value.addressable_shards[0].data.shape[1] == DIM // shape[1]
+        assert opt.model.blocks.mlp.up.w.value.addressable_shards[0].data.shape[2] == DIM // shape[1]
 
 
 @cpu4
@@ -266,13 +266,13 @@ def test_rules_place_fsdp_and_tensor_parallel_as_one_device() -> None:
         radii = jax.reshard(hyperball, jm.specs(hyperball, tp)).state[0][1]
         with pytest.raises(ValueError, match=r"no rule for the logical axes \['hidden'\]"):
             jm.Linear(4, 4, jax.random.key(0), axes=("embed", "hidden"), rules=jm.FSDP)
-    for name, spec in (("fsdp", jax.P(None, "fsdp", None)), ("tp", jax.P(None, "fsdp", "tp"))):
+    for name, spec in (("fsdp", jax.P(None, None, "fsdp")), ("tp", jax.P(None, "tp", "fsdp"))):
         np.testing.assert_allclose(curves[name], want, rtol=0, atol=2e-5)
         assert jax.typeof(states[name].model.blocks.layers.mlp.up.w.value).sharding.spec == spec
         assert jax.typeof(states[name].model.blocks.layers.mlp.down.w.value).sharding.spec == jax.P(*spec[:1], *reversed(spec[1:]))
         assert jax.typeof(states[name].model.embed.w.value).sharding.spec == jax.P("fsdp", None)
     for state in moved:
-        assert jax.typeof(state.model.blocks.layers.attn.qkv.w.value).sharding.spec == jax.P(None, "fsdp", "tp")
+        assert jax.typeof(state.model.blocks.layers.attn.qkv.w.value).sharding.spec == jax.P(None, "tp", "fsdp")
         for a, b in zip(jax.tree.leaves(state), jax.tree.leaves(states["fsdp"])):
             np.testing.assert_array_equal(jax.device_get(a), jax.device_get(b))
     for a, b in zip(jax.tree.leaves(radii), jax.tree.leaves(hyperball.state[0][1])):
@@ -398,11 +398,11 @@ def optax_rules(name: str) -> tuple[tuple[jm.Rule | jm.Hyperball, ...], optax.Gr
         return optax.chain(optax.trace(0.9, nesterov=nesterov), optax.add_decayed_weights(0.01), optax.scale_by_learning_rate(sgd_lr_o))
 
     def muon(shape_scale: Callable[[int, int], float]) -> optax.GradientTransformation:
-        dims = functools.partial(jax.tree.map, lambda _: optax.contrib.MuonDimensionNumbers(reduction_axis=1, output_axis=2))
+        dims = functools.partial(jax.tree.map, lambda _: optax.contrib.MuonDimensionNumbers(reduction_axis=2, output_axis=1))
 
         def scale(u: jax.typing.ArrayLike, _: object) -> jax.Array:
             u = jnp.asarray(u)
-            return u * shape_scale(u.shape[-2], u.shape[-1])
+            return u * shape_scale(u.shape[-1], u.shape[-2])
 
         def labels(weights: dict[str, jax.Array]) -> dict[str, str]:
             return {k: "muon" if re.fullmatch("blocks/.*/w/value", k) else "adam" for k in weights}

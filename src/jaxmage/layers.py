@@ -25,10 +25,12 @@ class BatchStat(module.Variable):
 
 
 class Linear(module.Module):
-    """y = x w + b, with w of shape (din, dout) and axes named axes (unnamed, so replicated, by default), placed by rules.
+    """y = x w^T + b, with w stored (dout, din), as PyTorch stores it, so the backward pass writes dW in the stored order.
 
-    The call's out_sharding is y's PartitionSpec. None leaves it to jax, which needs it when w splits dout (an
-    FSDP second projection) or when x and w both split din (a tensor parallel row projection).
+    axes names (din, dout), in the order of the arguments (unnamed, so replicated, by default). w keeps the names in its
+    own order, and rules place them. w is the transpose of w_init's (din, dout) draw. The call's out_sharding is y's
+    PartitionSpec. None leaves it to jax, which needs it when w splits dout (an FSDP second projection) or when x and
+    w both split din (a tensor parallel row projection).
     """
 
     w: module.Param
@@ -50,14 +52,14 @@ class Linear(module.Module):
         param_dtype: jax.typing.DTypeLike = jnp.float32,
     ) -> None:
         kw, kb = jax.random.split(key)
-        self.w = module.Param(w_init(kw, (din, dout), param_dtype, out_sharding=sharding.spec(axes, rules)), axes=axes)
+        self.w = module.Param(w_init(kw, (din, dout), param_dtype, out_sharding=sharding.spec(axes, rules)).T, axes=axes[::-1])
         self.b = module.Param(b_init(kb, (dout,), param_dtype)) if bias else None
         self.dtype = dtype
 
     @jax.named_scope("Linear")
     def __call__(self, x: jt.Float[jt.Array, "*batch din"], out_sharding: jax.P | None = None) -> jt.Float[jt.Array, "*batch dout"]:
         x = jnp.asarray(x, self.dtype)
-        y = jnp.dot(x, self.w.value.astype(x.dtype), out_sharding=out_sharding)
+        y = jnp.dot(x, self.w.value.astype(x.dtype).T, out_sharding=out_sharding)
         return y if self.b is None else y + self.b.value.astype(x.dtype)
 
 
@@ -396,7 +398,7 @@ class Attention(module.Module):
         hd, lin = self.head_dim, self.qkv
         if (start, stop) != (0, self.heads + 2 * self.kv_heads):
             cols = slice(start * hd, stop * hd)
-            lin = lin.replace(w=module.Param(lin.w.value[:, cols]), b=None if lin.b is None else module.Param(lin.b.value[cols]))
+            lin = lin.replace(w=module.Param(lin.w.value[cols]), b=None if lin.b is None else module.Param(lin.b.value[cols]))
         return ad_checkpoint.checkpoint_name(lin(x), "qkv").reshape(*x.shape[:-1], stop - start, hd)
 
 

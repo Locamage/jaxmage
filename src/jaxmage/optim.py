@@ -277,8 +277,8 @@ class ConsistentRMS:
 class Muon(Rule):
     """Nesterov momentum, orthogonalized by Newton-Schulz (Jordan et al., 2024). The state is the momentum buffer.
 
-    wrt picks matrices: a leaf's last two axes are (fan_in, fan_out) and its leading axes stacked layers, so a stack
-    of vectors would be one matrix.
+    wrt picks matrices: a leaf's last two axes are (fan_out, fan_in), as jm.Linear stores them, and its leading axes
+    stacked layers, so a stack of vectors would be one matrix. A vector is one column: its fan in is 1.
 
     Attributes:
         lr_scale: lr_scale(fan_in, fan_out) scales each update: spectral_scale by default, or ConsistentRMS(rms)
@@ -304,7 +304,8 @@ class Muon(Rule):
             if self.bias_correction:
                 g, b = new * g / (1 - mu**t), b / (1 - mu ** (t + 1))
             u = newton_schulz(g + mu * b, self.ns_steps, dtype=self.dtype)
-            return u * self.lr_scale(*(1, 1, *g.shape)[-2:])
+            fan_out, fan_in = g.shape[-2:] if g.ndim >= 2 else (*g.shape, 1, 1)[:2]
+            return u * self.lr_scale(fan_in, fan_out)
 
         return jax.tree.map(orthogonal, g, s), s
 
