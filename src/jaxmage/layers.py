@@ -300,8 +300,8 @@ def apply_rope(x: jt.Float[jt.Array, "batch seq heads head_dim"], rope: Rope, la
 
     x is (batch, seq, heads, head_dim), or (batch, heads, seq, head_dim) with layout "bhtk".
 
-    The half turn is a roll, or on TPU an exact matmul with a 0/1 permutation at HIGHEST precision, which spares the
-    half-width slices TPU lays out in padded lanes.
+    The half turn is a roll, or on TPU a matmul with a 0/1 permutation, the activations at HIGHEST precision, which
+    spares the half-width slices TPU lays out in padded lanes.
     """
     half, xf = x.shape[-1] // 2, x.astype(jnp.float32)
     cos, sin = (r[..., : x.shape[1], None, :] if layout == "bthk" else r[..., None, : x.shape[2], :] for r in rope)
@@ -310,7 +310,8 @@ def apply_rope(x: jt.Float[jt.Array, "batch seq heads head_dim"], rope: Rope, la
         return jnp.roll(v, half, axis=-1)
 
     def permute(v: jt.Array) -> jt.Array:
-        return jnp.einsum("...d,de->...e", v, np.roll(np.eye(x.shape[-1], dtype=np.float32), half, axis=-1), precision=jax.lax.Precision.HIGHEST)
+        perm = np.roll(np.eye(x.shape[-1], dtype=np.float32), half, axis=-1)
+        return jax.lax.dot_general(v, perm, (((v.ndim - 1,), (0,)), ((), ())), precision=(jax.lax.Precision.HIGHEST, jax.lax.Precision.DEFAULT))
 
     return (xf * cos + jax.lax.platform_dependent(xf, tpu=permute, default=roll) * sin).astype(x.dtype)
 
