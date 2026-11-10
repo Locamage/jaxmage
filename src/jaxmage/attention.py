@@ -2,7 +2,8 @@
 
 A kernel is any function `impl(q, k, v, mask, segment_ids, kv_segment_ids, *, is_causal, scale)` of one device's
 shards. Attention runs it inside jax.shard_map, so it is local code, as Pallas kernels are. It takes q of shape
-(batch, q_seq, heads, head_dim); k and v of shape (batch, kv_seq, kv_heads, head_dim); an optional boolean mask
+(batch, q_seq, heads, head_dim); k and v of shape (batch, kv_seq, kv_heads, head_dim), or with the class attribute
+layout = "bhtk", (batch, heads, seq, head_dim), which Attention then projects straight into; an optional boolean mask
 broadcastable to (batch, heads, q_seq, kv_seq); and the segment ids of the queries (batch, q_seq) and of the keys
 (batch, kv_seq), both or neither, so that a query sees only its own segment's keys. It returns an array shaped
 like q. A kernel with options is a frozen dataclass, so that equal options make equal kernels.
@@ -10,11 +11,10 @@ like q. A kernel with options is a frozen dataclass, so that equal options make 
 
 import dataclasses
 import math
-from typing import Any, Literal
+from typing import Any, ClassVar, Literal
 
 import jax
 from jax.experimental.pallas.ops.tpu import splash_attention
-import jax.numpy as jnp
 import jaxtyping as jt
 
 type Mask = jt.Bool[jt.Array, "#batch #heads q_seq kv_seq"]
@@ -51,13 +51,14 @@ class Splash:
     """
 
     blocks: splash_attention.BlockSizes | None = None
+    layout: ClassVar[str] = "bhtk"
 
     def __call__(
         self, q: jt.Array, k: jt.Array, v: jt.Array, mask: Mask | None = None, segment_ids: jt.Array | None = None, kv_segment_ids: jt.Array | None = None, *, is_causal: bool, scale: float
     ) -> jt.Array:
         if mask is not None:
             raise NotImplementedError("splash attention takes is_causal and segment_ids, not mask")
-        n, m = q.shape[1], k.shape[1]
+        n, m = q.shape[2], k.shape[2]
         blocks = self.blocks or splash_attention.BlockSizes(
             block_q=math.gcd(n, 512),
             block_kv=math.gcd(m, 512),
@@ -69,7 +70,6 @@ class Splash:
             v_layout=splash_attention.QKVLayout.SEQ_MINOR,
         )
         head = splash_attention.CausalMask((n, m)) if is_causal else splash_attention.FullMask((n, m))
-        kernel: Any = splash_attention.make_splash_mha(splash_attention.MultiHeadMask([head] * q.shape[2]), block_sizes=blocks, head_shards=1, q_seq_shards=1)
+        kernel: Any = splash_attention.make_splash_mha(splash_attention.MultiHeadMask([head] * q.shape[1]), block_sizes=blocks, head_shards=1, q_seq_shards=1)
         segments = None if segment_ids is None or kv_segment_ids is None else splash_attention.SegmentIds(segment_ids, kv_segment_ids)
-        q, k, v = (jnp.swapaxes(t, 1, 2) for t in (q * scale, k, v))
-        return jnp.swapaxes(jax.vmap(kernel)(q, k, v, segment_ids=segments), 1, 2)
+        return jax.vmap(kernel)(q * scale, k, v, segment_ids=segments)

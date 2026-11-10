@@ -2,7 +2,7 @@
 
 CPU (4 host devices): sharded meshes against one device, resuming from a checkpoint halfway; gradient
 accumulation against the full batch, with integer leaves and outputs; unrolled scans against rolled; SGD, AdamW and Muon (with consistent RMS) against optax; a state made again on a step compiled ahead; each optimizer sharded; the losses, ignored labels and attention masks against plain JAX or masks; packed sequences against
-one per row; a kernel of the user's against Xla; CLIP and SigLIP losses against dense logits; float32 Newton-Schulz against float64 and optax (on any backend); attention given separate q, k and v against the fused projection; a vision model with cross-attention pooling; bf16 against
+one per row; a kernel of the user's, also head-major (layout "bhtk"), against Xla; CLIP and SigLIP losses against dense logits; float32 Newton-Schulz against float64 and optax (on any backend); attention given separate q, k and v against the fused projection; a vision model with cross-attention pooling; bf16 against
 float32; fine-tuning from a checkpoint; logging. GPU (JAX_PLATFORMS=cuda): cuDNN attention against XLA.
 TPU: an AOT compile for a v6e 2x2 slice, when libtpu is installed.
 """
@@ -19,7 +19,7 @@ import socket
 import subprocess
 import sys
 import tempfile
-from typing import Any
+from typing import Any, ClassVar
 
 import jax
 from jax.ad_checkpoint import checkpoint_name
@@ -167,6 +167,18 @@ def causal_attention(q: jax.Array, k: jax.Array, v: jax.Array, mask: Any = None,
     scores = jnp.einsum("bqhd,bkhd->bhqk", q * scale, k)
     scores = jnp.where(jnp.tril(jnp.ones(scores.shape[-2:], bool)), scores, -jnp.inf)
     return jnp.einsum("bhqk,bkhd->bqhd", jax.nn.softmax(scores), v)
+
+
+@dataclasses.dataclass(frozen=True)
+class HeadMajor:
+    """causal_attention as a kernel of layout "bhtk", as Splash is: q, k and v come as (batch, heads, seq, head_dim)."""
+
+    layout: ClassVar[str] = "bhtk"
+
+    def __call__(self, q: jax.Array, k: jax.Array, v: jax.Array, mask: Any = None, segment_ids: Any = None, kv_segment_ids: Any = None, *, is_causal: bool, scale: float) -> jax.Array:
+        scores = jnp.einsum("bhqd,bhkd->bhqk", q * scale, k)
+        scores = jnp.where(jnp.tril(jnp.ones(scores.shape[-2:], bool)), scores, -jnp.inf)
+        return jnp.einsum("bhqk,bhkd->bhqd", jax.nn.softmax(scores), v)
 
 
 def init(rule: str = "adamw", **gpt: Any) -> jm.Optimizer:
@@ -776,20 +788,22 @@ def test_accumulated_integer_leaves_and_counts_match_full_batch() -> None:
 
 
 @cpu4
-def test_custom_kernel_matches_xla() -> None:
+@pytest.mark.parametrize("impl", [causal_attention, HeadMajor()])
+def test_custom_kernel_matches_xla(impl: Callable[..., jax.Array]) -> None:
     with jax.set_mesh(jax.make_mesh((2, 2), ("data", "fsdp"))):
         want = train(jax.jit(init)(), tokens())[0]
-        got = train(jax.jit(functools.partial(init, attn=functools.partial(jm.Attention, impl=causal_attention)))(), tokens())[0]
+        got = train(jax.jit(functools.partial(init, attn=functools.partial(jm.Attention, impl=impl)))(), tokens())[0]
     assert want[-1] < 0.8 * want[0]
     np.testing.assert_allclose(got, want, rtol=0, atol=2e-5)
 
 
 @cpu4
 @pytest.mark.parametrize("attn", [SharedKV, SeparateQKV, ReshardedKV])
-def test_separate_qkv_inputs_match_fused(attn: type[jm.Attention]) -> None:
+@pytest.mark.parametrize("impl", [jm.attention.Xla(), HeadMajor()])
+def test_separate_qkv_inputs_match_fused(attn: type[jm.Attention], impl: Callable[..., jax.Array]) -> None:
     with jax.set_mesh(jax.make_mesh((2, 2), ("data", "fsdp"))):
         want = train(jax.jit(init)(), tokens())[0]
-        got = train(jax.jit(functools.partial(init, attn=attn))(), tokens())[0]
+        got = train(jax.jit(functools.partial(init, attn=functools.partial(attn, impl=impl)))(), tokens())[0]
     assert want[-1] < 0.8 * want[0]
     np.testing.assert_allclose(got, want, rtol=0, atol=2e-5)
 

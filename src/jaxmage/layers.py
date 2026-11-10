@@ -24,6 +24,12 @@ class BatchStat(module.Variable):
     """A running statistic of BatchNorm, which no optimizer trains."""
 
 
+def _feature_axes(x: jt.Array, w: jt.Array) -> tuple[str, ...] | None:
+    """The mesh axes of w's major axis that x's rows do not use: those that split the features of x w^T."""
+    rows = sharding.mesh_axes(jax.typeof(x).sharding.spec[:-1])
+    return tuple(a for a in sharding.mesh_axes(jax.typeof(w).sharding.spec[:1]) if a not in rows) or None
+
+
 class Linear(module.Module):
     """y = x w^T + b, with w stored (dout, din), as PyTorch stores it, so the backward pass writes dW in the stored order.
 
@@ -60,9 +66,8 @@ class Linear(module.Module):
     @jax.named_scope("Linear")
     def __call__(self, x: jt.Float[jt.Array, "*batch din"], out_sharding: jax.P | None = None) -> jt.Float[jt.Array, "*batch dout"]:
         x = jnp.asarray(x, self.dtype)
-        rows = jax.typeof(x).sharding.spec[:-1]
-        cols = tuple(a for a in sharding.mesh_axes(jax.typeof(self.w.value).sharding.spec[:1]) if a not in sharding.mesh_axes(rows))
-        y = jnp.dot(x, self.w.value.astype(x.dtype).T, out_sharding=jax.P(*rows, cols or None) if out_sharding is None else out_sharding)
+        default = jax.P(*jax.typeof(x).sharding.spec[:-1], _feature_axes(x, self.w.value))
+        y = jnp.dot(x, self.w.value.astype(x.dtype).T, out_sharding=default if out_sharding is None else out_sharding)
         return y if self.b is None else y + self.b.value.astype(x.dtype)
 
 
@@ -290,14 +295,16 @@ def rope_tables(seq: jt.Int[jt.Array, "*batch"] | int, head_dim: int, theta: flo
     return jnp.cos(angles), jnp.sin(angles) * jnp.repeat(jnp.array([-1.0, 1.0], jnp.float32), head_dim // 2)
 
 
-def apply_rope(x: jt.Float[jt.Array, "batch seq heads head_dim"], rope: Rope) -> jt.Float[jt.Array, "batch seq heads head_dim"]:
+def apply_rope(x: jt.Float[jt.Array, "batch seq heads head_dim"], rope: Rope, layout: str = "bthk") -> jt.Float[jt.Array, "batch seq heads head_dim"]:
     """Returns x rotated by the first seq positions of rope's tables, computed in float32 and cast back.
+
+    x is (batch, seq, heads, head_dim), or (batch, heads, seq, head_dim) with layout "bhtk".
 
     The half turn is a roll, or on TPU an exact matmul with a 0/1 permutation at HIGHEST precision, which spares the
     half-width slices TPU lays out in padded lanes.
     """
     half, xf = x.shape[-1] // 2, x.astype(jnp.float32)
-    cos, sin = (r[..., : x.shape[1], None, :] for r in rope)
+    cos, sin = (r[..., : x.shape[1], None, :] if layout == "bthk" else r[..., None, : x.shape[2], :] for r in rope)
 
     def roll(v: jt.Array) -> jt.Array:
         return jnp.roll(v, half, axis=-1)
@@ -315,7 +322,8 @@ class Attention(module.Module):
     device. Without k, it is self-attention in one matmul; without v, k gives both keys and values. segment_ids
     are the queries' and kv_segment_ids the keys' (by default the queries' in self-attention), both or neither.
     k, v, the segment ids and mask are resharded to q's batch and heads. rope's tables cover the longer of q and
-    k. impl is the kernel (see jaxmage.attention). Scores are scaled by head_dim**-0.5. The weights' axes are named
+    k. impl is the kernel (see jaxmage.attention); for an impl of layout "bhtk", as Splash, the projections write
+    (batch, heads, seq, head_dim) directly. Scores are scaled by head_dim**-0.5. The weights' axes are named
     ("embed", "heads") and ("heads", "embed"), and the output is sharded like q. "qkv", "context" and "out_proj"
     name its values for remat policies.
     """
@@ -364,7 +372,7 @@ class Attention(module.Module):
         is_causal: bool = False,
         rope: Rope | None = None,
     ) -> jt.Float[jt.Array, "batch q_seq dim"]:
-        shape, spec, h, kv = q.shape, jax.typeof(q).sharding.spec, self.heads, self.kv_heads
+        shape, spec, h, kv, layout = q.shape, jax.typeof(q).sharding.spec, self.heads, self.kv_heads, getattr(self.impl, "layout", "bthk")
         if spec[1] or (k is not None and jax.typeof(k).sharding.spec[1]):
             raise NotImplementedError("attention needs whole sequences on each device")
         if k is None and kv_segment_ids is None:
@@ -372,20 +380,20 @@ class Attention(module.Module):
         if (segment_ids is None) != (kv_segment_ids is None):
             raise ValueError("cross-attention takes segment_ids and kv_segment_ids together")
         if k is None:
-            q, k, v = jnp.split(self._project(q, 0, h + 2 * kv), [h, h + kv], axis=2)
+            q, k, v = jnp.split(self._project(q, 0, h + 2 * kv), [h, h + kv], axis=layout.index("h"))
         elif v is None:
-            q, (k, v) = self._project(q, 0, h), jnp.split(self._project(k, h, h + 2 * kv), [kv], axis=2)
+            q, (k, v) = self._project(q, 0, h), jnp.split(self._project(k, h, h + 2 * kv), [kv], axis=layout.index("h"))
         else:
             q, k, v = self._project(q, 0, h), self._project(k, h, h + kv), self._project(v, h + kv, h + 2 * kv)
         if self.q_norm is not None and self.k_norm is not None:
             q, k = self.q_norm(q), self.k_norm(k)
         if rope is not None:
-            q, k = apply_rope(q, rope), apply_rope(k, rope)
+            q, k = apply_rope(q, rope, layout), apply_rope(k, rope, layout)
         q_spec = jax.typeof(q).sharding.spec
         per_row = (k, v, segment_ids, kv_segment_ids)
         k, v, segment_ids, kv_segment_ids = jax.tree.map(lambda t: jax.reshard(t, jax.P(q_spec[0], *jax.typeof(t).sharding.spec[1:])), per_row)
         if mask is not None:
-            batch_heads_q_kv = (q_spec[0], q_spec[2], None, None)
+            batch_heads_q_kv = (q_spec[0], q_spec[layout.index("h")], None, None)
             mask = jax.reshard(mask, jax.P(*(a if n > 1 else None for a, n in zip(batch_heads_q_kv[4 - mask.ndim :], mask.shape))))
 
         @jax.shard_map(out_specs=q_spec, check_vma=False)
@@ -393,16 +401,27 @@ class Attention(module.Module):
             return self.impl(q, k, v, mask, segment_ids, kv_segment_ids, is_causal=is_causal, scale=self.head_dim**-0.5)
 
         context = attend(q, k, v, mask, segment_ids, kv_segment_ids)
-        context = ad_checkpoint.checkpoint_name(context.reshape(*shape[:-1], h * self.head_dim), "context")
-        return ad_checkpoint.checkpoint_name(self.out(context, out_sharding=spec), "out_proj")
+        if layout == "bthk":
+            context = ad_checkpoint.checkpoint_name(context.reshape(*shape[:-1], h * self.head_dim), "context")
+            return ad_checkpoint.checkpoint_name(self.out(context, out_sharding=spec), "out_proj")
+        context, lin = ad_checkpoint.checkpoint_name(jnp.asarray(context, self.out.dtype), "context"), self.out
+        y = jnp.einsum("bhtk,dhk->btd", context, lin.w.value.astype(context.dtype).reshape(-1, h, self.head_dim), out_sharding=spec)
+        return ad_checkpoint.checkpoint_name(y if lin.b is None else y + lin.b.value.astype(y.dtype), "out_proj")
 
     def _project(self, x: jt.Float[jt.Array, "batch seq dim"], start: int, stop: int) -> jt.Array:
-        """Returns x through the fused weight's columns of heads start to stop, as (batch, seq, heads, head_dim)."""
+        """Returns x through the fused weight's columns of heads start to stop, as (batch, seq, heads, head_dim), or
+        straight into (batch, heads, seq, head_dim) for an impl of layout "bhtk"."""
         hd, lin = self.head_dim, self.qkv
         if (start, stop) != (0, self.heads + 2 * self.kv_heads):
             cols = slice(start * hd, stop * hd)
             lin = lin.replace(w=module.Param(lin.w.value[cols]), b=None if lin.b is None else module.Param(lin.b.value[cols]))
-        return ad_checkpoint.checkpoint_name(lin(x), "qkv").reshape(*x.shape[:-1], stop - start, hd)
+        if getattr(self.impl, "layout", "bthk") == "bthk":
+            return ad_checkpoint.checkpoint_name(lin(x), "qkv").reshape(*x.shape[:-1], stop - start, hd)
+        x = jnp.asarray(x, lin.dtype)
+        batch, seq, _ = jax.typeof(x).sharding.spec
+        w = lin.w.value.astype(x.dtype).reshape(stop - start, hd, x.shape[-1])
+        y = jnp.einsum("btd,hkd->bhtk", x, w, out_sharding=jax.P(batch, _feature_axes(x, lin.w.value), seq, None))
+        return ad_checkpoint.checkpoint_name(y if lin.b is None else y + lin.b.value.astype(y.dtype).reshape(stop - start, 1, hd), "qkv")
 
 
 class Block(module.Module):
