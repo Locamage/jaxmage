@@ -22,9 +22,12 @@ jax.config.update("jax_persistent_cache_min_compile_time_secs", 0)
 - **Async all-gathers and all-to-alls (TPU).** The step time decreases by 4% for models of GPT base size and larger.
   The flags use 0.4 GB to 1.9 GB more memory. For smaller models, the gain is less than 1%. Do not use the flags
   for these models.
-- **Compilation cache with a 0 s minimum.** Most jaxmage compiles take less than the default minimum of 1 s. With
-  all of these settings, the first step starts 6.1 s after the program starts (13.4 s without them). With a full
-  cache, it starts after 3.6 s.
+- **Compilation cache with a 0 s minimum.** Most jaxmage compiles take less than the default minimum of 1 s, so
+  set the minimum to 0. A second run then loads each program from the cache and does not compile it again. On a run
+  with more than one host, only process 0 writes cache entries. Thus, put the cache directory on storage that all
+  hosts share. A directory on a local disk is warm only on host 0. The cache key includes the program, the versions
+  of jaxlib and the backend, the XLA and libtpu flags and the device topology. A change to one of these compiles the
+  program again. To find the cause of a miss, set `jax_explain_cache_misses`.
 - **Autotune level 0 (GPU, optional).** Add `--xla_gpu_autotune_level=0` to `XLA_FLAGS`. The compile time decreases
   from 4.0 s to 2.6 s. The step time stays the same for GPT base. Measure it for your model.
 
