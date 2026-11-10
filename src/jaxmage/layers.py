@@ -477,8 +477,10 @@ class Stacked[L: Callable[..., jt.Array]](module.Module):
     """n layers from make(key), stacked on a leading axis and run in a lax.scan.
 
     The leading axis is the layer axis Muon treats as a stack, and named "layers" for rules. Each layer's weights split over
-    the input's batch axes (as FSDP's "fsdp", not tensor parallelism's) are gathered once in its step, in their own dtype,
-    and named "weights"; the layer casts them to its compute dtype. A call's key is split into one key per layer,
+    the input's batch axes (as FSDP's "fsdp", not tensor parallelism's) are gathered once in its step and named "weights".
+    The code gathers each in its own dtype, and the layer casts it to its compute dtype after. The backend can move the
+    cast before the gather: on TPU the gather and the gradient's reduction run in the compute dtype, and only the
+    optimizer's state and update stay in the parameter dtype. A call's key is split into one key per layer,
     passed to each as key (as for dropout; make it from the step, as Dropout describes); its other arguments go to every layer.
 
     Attributes:
