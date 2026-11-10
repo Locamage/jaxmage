@@ -243,7 +243,7 @@ def test_sharded_training_matches_one_device() -> None:
         np.testing.assert_allclose(losses, ref, rtol=0, atol=2e-5)
         for a, b in zip(jax.tree.leaves(opt), jax.tree.leaves(ref_opt)):
             np.testing.assert_allclose(np.asarray(a), np.asarray(b), rtol=0, atol=1e-4)
-        assert opt.model.blocks.mlp.up.w.value.addressable_shards[0].data.shape[2] == DIM // shape[1]
+        assert opt.model.blocks.mlp.up.w.value.addressable_shards[0].data.shape[1] == 4 * DIM // shape[1]
 
 
 @cpu4
@@ -251,7 +251,7 @@ def test_rules_place_fsdp_and_tensor_parallel_as_one_device() -> None:
     """A Stacked GPT trained under jm.FSDP and under FSDP with tensor parallelism on a (data, fsdp, tp) mesh matches
     one device, its weights split as their names and the rules say. The FSDP state loads, and reshards with
     jm.specs, onto the tensor-parallel rules bit for bit, as does a Hyperball state, whose norms keep axes of size 1. A name with no rule raises."""
-    tp = (*jm.FSDP, ("mlp", "tp"), ("heads", "tp"))
+    tp = (("mlp", "tp"), ("heads", "tp"), *jm.FSDP)
     with jax.set_mesh(jax.make_mesh((1, 1), ("data", "fsdp"), devices=jax.devices()[:1])):
         want = train(jax.jit(functools.partial(init, stack=jm.Stacked))(), tokens())[0]
     curves, states = {}, {}
@@ -266,10 +266,10 @@ def test_rules_place_fsdp_and_tensor_parallel_as_one_device() -> None:
         radii = jax.reshard(hyperball, jm.specs(hyperball, tp)).state[0][1]
         with pytest.raises(ValueError, match=r"no rule for the logical axes \['hidden'\]"):
             jm.Linear(4, 4, jax.random.key(0), axes=("embed", "hidden"), rules=jm.FSDP)
-    for name, spec in (("fsdp", jax.P(None, None, "fsdp")), ("tp", jax.P(None, "tp", "fsdp"))):
+    for name, up, down in (("fsdp", jax.P(None, "fsdp", None), jax.P(None, "fsdp", None)), ("tp", jax.P(None, "tp", "fsdp"), jax.P(None, "fsdp", "tp"))):
         np.testing.assert_allclose(curves[name], want, rtol=0, atol=2e-5)
-        assert jax.typeof(states[name].model.blocks.layers.mlp.up.w.value).sharding.spec == spec
-        assert jax.typeof(states[name].model.blocks.layers.mlp.down.w.value).sharding.spec == jax.P(*spec[:1], *reversed(spec[1:]))
+        assert jax.typeof(states[name].model.blocks.layers.mlp.up.w.value).sharding.spec == up
+        assert jax.typeof(states[name].model.blocks.layers.mlp.down.w.value).sharding.spec == down
         assert jax.typeof(states[name].model.embed.w.value).sharding.spec == jax.P("fsdp", None)
     for state in moved:
         assert jax.typeof(state.model.blocks.layers.attn.qkv.w.value).sharding.spec == jax.P(None, "tp", "fsdp")

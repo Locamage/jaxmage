@@ -65,7 +65,7 @@ Do not use these settings:
 - **Precision.** Set `dtype=jnp.bfloat16` and keep `param_dtype` as float32. The norms, softmaxes and losses
   calculate in float32.
 - **Sharding.** Give the layers `rules=jm.FSDP`. For tensor parallelism, use
-  `(*jm.FSDP, ("mlp", "tp"), ("heads", "tp"))`. A vocab-sharded `Embed` sends ids and rows, not the table. On 256
+  `(("mlp", "tp"), ("heads", "tp"), *jm.FSDP)`. A vocab-sharded `Embed` sends ids and rows, not the table. On 256
   TPU v6e chips with a vocab of 128k, it sends 34 MB of all-to-alls. Without it, the step gathers 525 MB and
   all-reduces a 1.05 GB gradient.
 - **Muon.** Give Muon the weight matrices, for example `wrt="blocks/.*/w"`. Muon treats the leading axes as

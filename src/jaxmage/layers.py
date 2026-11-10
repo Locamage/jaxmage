@@ -29,8 +29,8 @@ class Linear(module.Module):
 
     axes names (din, dout), in the order of the arguments (unnamed, so replicated, by default). w keeps the names in its
     own order, and rules place them. w is the transpose of w_init's (din, dout) draw. The call's out_sharding is y's
-    PartitionSpec. None leaves it to jax, which needs it when w splits dout (an FSDP second projection) or when x and
-    w both split din (a tensor parallel row projection).
+    PartitionSpec. By default y is split like x's rows, and its dout by w's dout mesh axes that x does not use (tensor
+    parallelism), so an FSDP weight is gathered.
     """
 
     w: module.Param
@@ -52,14 +52,17 @@ class Linear(module.Module):
         param_dtype: jax.typing.DTypeLike = jnp.float32,
     ) -> None:
         kw, kb = jax.random.split(key)
-        self.w = module.Param(w_init(kw, (din, dout), param_dtype, out_sharding=sharding.spec(axes, rules)).T, axes=axes[::-1])
+        out, inp = sharding.spec(axes[::-1], rules)
+        self.w = module.Param(w_init(kw, (din, dout), param_dtype, out_sharding=jax.P(inp, out)).T, axes=axes[::-1])
         self.b = module.Param(b_init(kb, (dout,), param_dtype)) if bias else None
         self.dtype = dtype
 
     @jax.named_scope("Linear")
     def __call__(self, x: jt.Float[jt.Array, "*batch din"], out_sharding: jax.P | None = None) -> jt.Float[jt.Array, "*batch dout"]:
         x = jnp.asarray(x, self.dtype)
-        y = jnp.dot(x, self.w.value.astype(x.dtype).T, out_sharding=out_sharding)
+        rows = jax.typeof(x).sharding.spec[:-1]
+        cols = tuple(a for a in sharding.mesh_axes(jax.typeof(self.w.value).sharding.spec[:1]) if a not in sharding.mesh_axes(rows))
+        y = jnp.dot(x, self.w.value.astype(x.dtype).T, out_sharding=jax.P(*rows, cols or None) if out_sharding is None else out_sharding)
         return y if self.b is None else y + self.b.value.astype(x.dtype)
 
 

@@ -2,6 +2,7 @@
 
 Layers name their weights' axes: "vocab", "embed", "mlp", "heads", "conv_in", "conv_out", and "layers" for Stacked's
 leading axis. Rules list (name, mesh axes) pairs in priority order; add pairs for other names, as a custom layer's.
+List tensor-parallel pairs before FSDP's, as (("mlp", "tp"), ("heads", "tp"), *FSDP), so that they win.
 """
 
 from typing import Any
@@ -13,7 +14,7 @@ from jaxmage import module
 type Rules = tuple[tuple[str, str | tuple[str, ...] | None], ...]
 
 REPLICATED: Rules = (("vocab", None), ("embed", None), ("mlp", None), ("heads", None), ("conv_in", None), ("conv_out", None), ("layers", None))
-FSDP: Rules = (*REPLICATED, ("vocab", "fsdp"), ("embed", "fsdp"))
+FSDP: Rules = (*REPLICATED, ("vocab", "fsdp"), ("embed", "fsdp"), ("mlp", "fsdp"), ("heads", "fsdp"))
 
 
 def mesh_axes(spec: jax.P | tuple[Any, ...]) -> tuple[str, ...]:
@@ -24,23 +25,20 @@ def mesh_axes(spec: jax.P | tuple[Any, ...]) -> tuple[str, ...]:
 def spec(names: tuple[str | None, ...], rules: Rules) -> jax.P:
     """Returns the PartitionSpec of an array whose axes are named names (None for an unnamed axis).
 
-    Each rule, in order, gives its name's axis its mesh axes if that axis has none yet and no other axis took them,
-    as Flax's logical_to_mesh_axes does, except that a None rule only declares its name: REPLICATED declares every
-    built-in name, and the rules after it place them. So FSDP splits the embedding table ("vocab", "embed") by vocab
-    and the projections by embed.
+    Each axis, from the first (major) to the last, takes the mesh axes of the first rule for its name whose mesh axes
+    no earlier axis took. A None rule only declares its name: REPLICATED declares every built-in name, and the rules
+    after it place them. So FSDP splits each weight's major named axis: the embedding table ("vocab", "embed") by
+    vocab, and each jm.Linear weight, stored (dout, din), by dout, which TPUs gather inside their matmuls.
 
     Raises:
         ValueError: A name has no rule.
     """
     if missing := [n for n in names if n is not None and n not in dict(rules)]:
         raise ValueError(f"no rule for the logical axes {missing}: add (name, mesh axes) pairs for them")
-    entries: list[str | tuple[str, ...] | None] = [None] * len(names)
-    for name, mesh in rules:
-        if name not in names:
-            continue
-        i = names.index(name)
-        if entries[i] is None and set(mesh_axes((mesh,))).isdisjoint(mesh_axes(tuple(entries))):
-            entries[i] = mesh
+    entries: list[str | tuple[str, ...] | None] = []
+    for name in names:
+        taken = set(mesh_axes(tuple(entries)))
+        entries.append(next((m for n, m in rules if n == name and m is not None and taken.isdisjoint(mesh_axes((m,)))), None))
     return jax.P(*entries)
 
 

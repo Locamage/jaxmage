@@ -73,9 +73,11 @@ a function.
 `("embed", "mlp")` and `("mlp", "embed")`, `Attention`'s `("embed", "heads")` and `("heads", "embed")`,
 `Stacked`'s leading `"layers"`), and `rules` maps names to mesh axes with `(name, mesh axes)` pairs in
 priority order, like MaxText's and Flax's logical axis rules: `jm.REPLICATED` by default, `jm.FSDP` for
-`("data", "fsdp")` meshes, and `(*jm.FSDP, ("mlp", "tp"), ("heads", "tp"))` for tensor parallelism too. A rule
-gives its name's axis its mesh axes if no other axis of the weight took them, and a `None` rule only declares
-its name, so `jm.FSDP` splits the embedding table by vocab and the projections by embed. A name with no
+`("data", "fsdp")` meshes, and `(("mlp", "tp"), ("heads", "tp"), *jm.FSDP)` for tensor parallelism too
+(tensor-parallel pairs first, so they win). Each axis of a weight, major first, takes the mesh axes of the first
+rule for its name that no earlier axis took, and a `None` rule only declares its name. So `jm.FSDP` splits each
+weight's major axis: the embedding table by vocab, and each `Linear` weight, stored `(dout, din)` as in
+PyTorch, by `dout`. A name with no
 rule raises, and `jm.specs(tree, rules)` gives a tree's specs under other rules, for `jax.reshard`. Layers
 shard their outputs like their inputs, and a mesh is always required (`jax.set_mesh`). There are no
 fallbacks: an impossible layout raises JAX's error instead of quietly running slowly.
@@ -100,8 +102,8 @@ statistics in float32.
 **Meshes.** Use a `("data", "fsdp")` mesh and `rules=jm.FSDP`. On TPU, FSDP over the whole slice works. On
 GPU clusters, keep FSDP inside a node and data parallelism across nodes, e.g.
 `jax.make_mesh((32, 8), ("data", "fsdp"))` for 32 nodes of 8 GPUs. A third `"tp"` axis with
-`(*jm.FSDP, ("mlp", "tp"), ("heads", "tp"))` gives tensor parallelism: an up projection split `("fsdp", "tp")`
-and a down projection split `("tp", "fsdp")`.
+`(("mlp", "tp"), ("heads", "tp"), *jm.FSDP)` gives tensor parallelism: an up projection's `(dout, din)` weight
+split `("tp", "fsdp")` and a down projection's split `("fsdp", "tp")`.
 
 **Attention kernels.** A kernel is any function `impl(q, k, v, mask, segment_ids, kv_segment_ids, *, is_causal, scale)` of
 one device's `(batch, seq, heads, head_dim)` shards. `Attention` runs it inside `jax.shard_map`, so yours
