@@ -57,8 +57,8 @@ class Splash:
     """Splash attention for TPU, which never builds the scores. It takes is_causal and segment ids, not a mask.
 
     Attributes:
-        blocks: The forward and backward tiles, or None for the largest power of two up to 512 that divides each
-            sequence length, with the fused backward's q and kv tiles up to 1024, and k and v laid out sequence-minor,
+        blocks: The forward and backward tiles, or None for the largest power of two up to 1024 that divides each
+            sequence length, with the fused backward's kv compute tile up to 512, and k and v laid out sequence-minor,
             which spares XLA's layout copies at head_dim 64.
     """
 
@@ -72,8 +72,8 @@ class Splash:
             raise NotImplementedError("splash attention takes is_causal and segment_ids, not mask")
         n, m = q.shape[2], k.shape[2]
         blocks = self.blocks or splash_attention.BlockSizes(
-            block_q=math.gcd(n, 512),
-            block_kv=math.gcd(m, 512),
+            block_q=math.gcd(n, 1024),
+            block_kv=math.gcd(m, 1024),
             block_q_dkv=math.gcd(n, 1024),
             block_kv_dkv=math.gcd(m, 1024),
             block_kv_dkv_compute=math.gcd(m, 512),
