@@ -1,9 +1,10 @@
 """Attention kernels for jaxmage.Attention: Xla, the default, and Splash, for TPU.
 
-A kernel is any function `impl(q, k, v, mask, segment_ids, kv_segment_ids, *, is_causal, scale)` of one device's
-shards. Attention runs it inside jax.shard_map, so it is local code, as Pallas kernels are. It takes q of shape
-(batch, q_seq, heads, head_dim); k and v of shape (batch, kv_seq, kv_heads, head_dim), or with the class attribute
-layout = "bhtk", (batch, heads, seq, head_dim), which Attention then projects straight into; an optional boolean mask
+A kernel is a callable `impl(q, k, v, mask, segment_ids, kv_segment_ids, *, is_causal, scale)` of one device's
+shards, with a class attribute layout: "bthk" or "bhtk". Attention runs it inside jax.shard_map, so it is local code,
+as Pallas kernels are. It takes q of shape (batch, q_seq, heads, head_dim), and k and v of shape (batch, kv_seq,
+kv_heads, head_dim), for layout "bthk"; or each with its heads before its sequence for "bhtk", the layout Attention
+then projects straight into. It also takes an optional boolean mask
 broadcastable to (batch, heads, q_seq, kv_seq); and the segment ids of the queries (batch, q_seq) and of the keys
 (batch, kv_seq), both or neither, so that a query sees only its own segment's keys. It returns an array shaped
 like q. A kernel with options is a frozen dataclass, so that equal options make equal kernels.
@@ -11,13 +12,23 @@ like q. A kernel with options is a frozen dataclass, so that equal options make 
 
 import dataclasses
 import math
-from typing import Any, ClassVar, Literal
+from typing import Any, ClassVar, Literal, Protocol
 
 import jax
 from jax.experimental.pallas.ops.tpu import splash_attention
 import jaxtyping as jt
 
 type Mask = jt.Bool[jt.Array, "#batch #heads q_seq kv_seq"]
+
+
+class Kernel(Protocol):
+    """The type of a kernel: its call, and its layout as a class attribute."""
+
+    layout: ClassVar[str]
+
+    def __call__(
+        self, q: jt.Array, k: jt.Array, v: jt.Array, mask: Mask | None = None, segment_ids: jt.Array | None = None, kv_segment_ids: jt.Array | None = None, *, is_causal: bool, scale: float
+    ) -> jt.Array: ...
 
 
 @dataclasses.dataclass(frozen=True)
@@ -30,6 +41,7 @@ class Xla:
     """
 
     implementation: Literal["xla", "cudnn"] = "xla"
+    layout: ClassVar[str] = "bthk"
 
     def __call__(
         self, q: jt.Array, k: jt.Array, v: jt.Array, mask: Mask | None = None, segment_ids: jt.Array | None = None, kv_segment_ids: jt.Array | None = None, *, is_causal: bool, scale: float

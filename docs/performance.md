@@ -37,9 +37,9 @@ Do not use these settings:
 
 - **Attention.** Use a kernel: `Attention(impl=jm.attention.Xla("cudnn"))` on GPU, and `jm.attention.Splash()` on
   TPU. The default `Xla()` keeps the full attention scores in memory. On GPT base, cuDNN decreases the step from
-  73.3 ms to 52.8 ms and the memory from 14.8 GB to 5.1 GB. You can also give your own kernel: a function
-  `impl(q, k, v, mask, segment_ids, kv_segment_ids, *, is_causal, scale)`. `Attention` runs it on the shard of
-  each device.
+  73.3 ms to 52.8 ms and the memory from 14.8 GB to 5.1 GB. You can also give your own kernel: a frozen dataclass
+  with a `layout` class attribute and a call `impl(q, k, v, mask, segment_ids, kv_segment_ids, *, is_causal, scale)`.
+  `Attention` runs it on the shard of each device.
 - **Scan.** Use `Stacked(..., unroll=True)` for the fastest step. A rolled scan compiles faster and uses less
   memory. With the `minimal` remat, a rolled scan is as fast as an unrolled scan. Do not unroll part of the scan:
   `unroll=2` to 8 is slower than both.

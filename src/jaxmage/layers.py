@@ -335,7 +335,7 @@ class Attention(module.Module):
     heads: int = jax.tree.static()
     kv_heads: int = jax.tree.static()
     head_dim: int = jax.tree.static()
-    impl: Callable[..., jt.Array] = jax.tree.static()
+    impl: attention.Kernel = jax.tree.static()
 
     def __init__(
         self,
@@ -347,7 +347,7 @@ class Attention(module.Module):
         head_dim: int,
         qk_norm: bool = False,
         bias: bool = False,
-        impl: Callable[..., jt.Array] = attention.Xla(),
+        impl: attention.Kernel = attention.Xla(),
         rules: sharding.Rules = sharding.REPLICATED,
         dtype: jax.typing.DTypeLike = jnp.float32,
         param_dtype: jax.typing.DTypeLike = jnp.float32,
@@ -372,7 +372,7 @@ class Attention(module.Module):
         is_causal: bool = False,
         rope: Rope | None = None,
     ) -> jt.Float[jt.Array, "batch q_seq dim"]:
-        shape, spec, h, kv, layout = q.shape, jax.typeof(q).sharding.spec, self.heads, self.kv_heads, getattr(self.impl, "layout", "bthk")
+        shape, spec, h, kv, layout = q.shape, jax.typeof(q).sharding.spec, self.heads, self.kv_heads, self.impl.layout
         if spec[1] or (k is not None and jax.typeof(k).sharding.spec[1]):
             raise NotImplementedError("attention needs whole sequences on each device")
         if k is None and kv_segment_ids is None:
@@ -415,7 +415,7 @@ class Attention(module.Module):
         if (start, stop) != (0, self.heads + 2 * self.kv_heads):
             cols = slice(start * hd, stop * hd)
             lin = lin.replace(w=module.Param(lin.w.value[cols]), b=None if lin.b is None else module.Param(lin.b.value[cols]))
-        if getattr(self.impl, "layout", "bthk") == "bthk":
+        if self.impl.layout == "bthk":
             return ad_checkpoint.checkpoint_name(lin(x), "qkv").reshape(*x.shape[:-1], stop - start, hd)
         x = jnp.asarray(x, lin.dtype)
         batch, seq, _ = jax.typeof(x).sharding.spec

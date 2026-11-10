@@ -162,16 +162,21 @@ class SeparateQKV(jm.Attention):
         return super().__call__(q, q + 0, q + 0, **kwargs)
 
 
-def causal_attention(q: jax.Array, k: jax.Array, v: jax.Array, mask: Any = None, segment_ids: Any = None, kv_segment_ids: Any = None, *, is_causal: bool, scale: float) -> jax.Array:
+@dataclasses.dataclass(frozen=True)
+class CausalAttention:
     """A kernel of the user's, causal attention in jnp, as on one device."""
-    scores = jnp.einsum("bqhd,bkhd->bhqk", q * scale, k)
-    scores = jnp.where(jnp.tril(jnp.ones(scores.shape[-2:], bool)), scores, -jnp.inf)
-    return jnp.einsum("bhqk,bkhd->bqhd", jax.nn.softmax(scores), v)
+
+    layout: ClassVar[str] = "bthk"
+
+    def __call__(self, q: jax.Array, k: jax.Array, v: jax.Array, mask: Any = None, segment_ids: Any = None, kv_segment_ids: Any = None, *, is_causal: bool, scale: float) -> jax.Array:
+        scores = jnp.einsum("bqhd,bkhd->bhqk", q * scale, k)
+        scores = jnp.where(jnp.tril(jnp.ones(scores.shape[-2:], bool)), scores, -jnp.inf)
+        return jnp.einsum("bhqk,bkhd->bqhd", jax.nn.softmax(scores), v)
 
 
 @dataclasses.dataclass(frozen=True)
 class HeadMajor:
-    """causal_attention as a kernel of layout "bhtk", as Splash is: q, k and v come as (batch, heads, seq, head_dim)."""
+    """CausalAttention as a kernel of layout "bhtk", as Splash is: q, k and v come as (batch, heads, seq, head_dim)."""
 
     layout: ClassVar[str] = "bhtk"
 
@@ -788,8 +793,8 @@ def test_accumulated_integer_leaves_and_counts_match_full_batch() -> None:
 
 
 @cpu4
-@pytest.mark.parametrize("impl", [causal_attention, HeadMajor()])
-def test_custom_kernel_matches_xla(impl: Callable[..., jax.Array]) -> None:
+@pytest.mark.parametrize("impl", [CausalAttention(), HeadMajor()])
+def test_custom_kernel_matches_xla(impl: jm.attention.Kernel) -> None:
     with jax.set_mesh(jax.make_mesh((2, 2), ("data", "fsdp"))):
         want = train(jax.jit(init)(), tokens())[0]
         got = train(jax.jit(functools.partial(init, attn=functools.partial(jm.Attention, impl=impl)))(), tokens())[0]
@@ -800,7 +805,7 @@ def test_custom_kernel_matches_xla(impl: Callable[..., jax.Array]) -> None:
 @cpu4
 @pytest.mark.parametrize("attn", [SharedKV, SeparateQKV, ReshardedKV])
 @pytest.mark.parametrize("impl", [jm.attention.Xla(), HeadMajor()])
-def test_separate_qkv_inputs_match_fused(attn: type[jm.Attention], impl: Callable[..., jax.Array]) -> None:
+def test_separate_qkv_inputs_match_fused(attn: type[jm.Attention], impl: jm.attention.Kernel) -> None:
     with jax.set_mesh(jax.make_mesh((2, 2), ("data", "fsdp"))):
         want = train(jax.jit(init)(), tokens())[0]
         got = train(jax.jit(functools.partial(init, attn=functools.partial(attn, impl=impl)))(), tokens())[0]

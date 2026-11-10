@@ -105,21 +105,29 @@ GPU clusters, keep FSDP inside a node and data parallelism across nodes, e.g.
 `(("mlp", "tp"), ("heads", "tp"), *jm.FSDP)` gives tensor parallelism: an up projection's `(dout, din)` weight
 split `("tp", "fsdp")` and a down projection's split `("fsdp", "tp")`.
 
-**Attention kernels.** A kernel is any function `impl(q, k, v, mask, segment_ids, kv_segment_ids, *, is_causal, scale)` of
-one device's `(batch, seq, heads, head_dim)` shards. `Attention` runs it inside `jax.shard_map`, so yours
-needs no sharding code:
+**Attention kernels.** A kernel is a callable `impl(q, k, v, mask, segment_ids, kv_segment_ids, *, is_causal, scale)` of
+one device's shards, with a class attribute `layout`: `"bthk"` for `(batch, seq, heads, head_dim)`, or `"bhtk"`
+for heads before the sequence, which Splash takes. `Attention` projects into that layout and runs the kernel inside
+`jax.shard_map`, so yours needs no sharding code:
 
 ```python
+import dataclasses
+from typing import ClassVar
+
 import jax.numpy as jnp
 
 
-def causal(q, k, v, mask=None, segment_ids=None, kv_segment_ids=None, *, is_causal, scale):
-    scores = jnp.einsum("bqhd,bkhd->bhqk", q * scale, k)
-    scores = jnp.where(jnp.tril(jnp.ones(scores.shape[-2:], bool)), scores, -jnp.inf)
-    return jnp.einsum("bhqk,bkhd->bqhd", jax.nn.softmax(scores), v)
+@dataclasses.dataclass(frozen=True)
+class Causal:
+    layout: ClassVar[str] = "bthk"
+
+    def __call__(self, q, k, v, mask=None, segment_ids=None, kv_segment_ids=None, *, is_causal, scale):
+        scores = jnp.einsum("bqhd,bkhd->bhqk", q * scale, k)
+        scores = jnp.where(jnp.tril(jnp.ones(scores.shape[-2:], bool)), scores, -jnp.inf)
+        return jnp.einsum("bhqk,bkhd->bqhd", jax.nn.softmax(scores), v)
 
 
-attn = jm.Attention(256, jax.random.key(1), heads=8, kv_heads=8, head_dim=32, impl=causal, rules=jm.FSDP)
+attn = jm.Attention(256, jax.random.key(1), heads=8, kv_heads=8, head_dim=32, impl=Causal(), rules=jm.FSDP)
 h = attn(jm.global_array(rng.standard_normal((8, 64, 256), np.float32)))
 ```
 
