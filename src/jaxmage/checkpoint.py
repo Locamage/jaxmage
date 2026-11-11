@@ -52,7 +52,7 @@ class Checkpoints:
     """The checkpoints of a run, with Orbax v1's Checkpointer: saves a train state (any pytree, such as an Optimizer) and loads it back.
 
     Call close when done: it commits the saves in flight, which are lost if Python exits without it. An eval job
-    opens the run too and calls reload to see the steps saved since.
+    opens the run too and calls orbax.reload to see the steps saved since.
 
     Args:
         directory: An absolute path or a gs:// URL.
@@ -66,6 +66,9 @@ class Checkpoints:
             before the first save. Set it in the training job only: a job that only reads, such as an eval job, must
             leave it False, or it deletes the saves in flight.
         context: Orbax's options.
+
+    Attributes:
+        orbax: The Orbax Checkpointer, for reload, wait, should_save and the rest of its API.
     """
 
     def __init__(
@@ -90,7 +93,7 @@ class Checkpoints:
 
     @property
     def latest(self) -> int | None:
-        """The latest step this saved or found on disk (as of opening or the last reload), or None before the first."""
+        """The latest step this saved or found on disk (as of opening or the last orbax.reload), or None before the first."""
         found = self.orbax.latest
         return None if found is None else found.step
 
@@ -143,14 +146,6 @@ class Checkpoints:
         """Returns the metadata dict saved with the latest checkpoint (or step's), or None if there is none."""
         found = self._find(step)
         return None if found is None else cast(dict[str, Any] | None, found.custom_metadata or None)
-
-    def reload(self) -> None:
-        """Lists the steps on disk again, to see those saved since opening."""
-        self.orbax.reload()
-
-    def wait(self) -> None:
-        """Blocks until every save in flight is committed."""
-        self.orbax.wait()
 
     def close(self) -> None:
         """Waits for the saves in flight to commit, and closes the Checkpointer."""

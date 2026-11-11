@@ -156,7 +156,7 @@ h = blocks(h, jm.rope_tables(64, 32))
 works through its own rows `chunk` at a time and computes the gradients in the same pass. A bigger `chunk`
 holds more float32 logits, `chunk` × vocab per device, and in a full step is less than 1% faster (see
 [docs/performance.md](docs/performance.md)). The weight is gathered, except over an axis that splits only its vocab, such as a
-tensor-parallel one. The gradients stay partial sums on each device and are summed once, after the last chunk. The default, `chunk=None`, takes up to 2048 rows. The same call covers:
+tensor-parallel one. The gradients stay partial sums on each device and are summed once, after the last chunk. The default `chunk` is 2048 rows. The same call covers:
 
 ```python
 w = jax.random.normal(jax.random.key(2), (1024, 256), out_sharding=jax.P("fsdp", None))
@@ -314,7 +314,7 @@ placed like a fresh state, so the compiled step is reused; `latest` is None befo
 Saves happen every `every` steps, plus at a preemption (pick `every` from your step time: there is no
 time-based interval, see [docs/performance.md](docs/performance.md)), or now with `force=True`; the
 `max_to_keep` latest stay, and those at multiples of `keep_every` stay for good. `ckpt.orbax.should_save(step)`
-says ahead of time whether `save` will save, so you can validate first, and `wait()` blocks until the saves are committed. `close()`
+says ahead of time whether `save` will save, so you can validate first, and `ckpt.orbax.wait()` blocks until the saves are committed. `close()`
 commits the saves in flight: call it when training ends. As with Orbax's own `Checkpointer`, a process that
 exits without it, after an uncaught exception too, hangs on Orbax's commit threads and loses those saves.
 To keep at most N checkpoints over a run of T steps (exactly N when N divides T), use `every=ceil(T / N)` and
@@ -348,7 +348,7 @@ To keep at most N checkpoints over a run of T steps (exactly N when N divides T)
   saved = ckpt.load({"model": jax.eval_shape(lambda: model)}, partial=True)["model"]
   model = jax.tree.map(lambda s, m: m if isinstance(s, jax.ShapeDtypeStruct) else s, saved, model)
   ```
-- An eval job opens the same directory with `jm.Checkpoints` and calls `reload()` to see the steps saved
+- An eval job opens the same directory with `jm.Checkpoints` and calls `orbax.reload()` to see the steps saved
   since, then `load`s them.
 
 Directories are absolute paths or `gs://` URLs. For `gs://`, install `jaxmage[gcs]` (gcsfs), unless

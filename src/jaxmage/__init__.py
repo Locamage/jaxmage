@@ -27,5 +27,4 @@ from jaxmage.optim import (
     warmup_cosine,
     wsd,
 )
-from jaxmage.runtime import global_array
-from jaxmage.sharding import FSDP, REPLICATED, TP, TP_VOCAB, Rules, spec, specs
+from jaxmage.sharding import FSDP, REPLICATED, TP, TP_VOCAB, Rules, global_array, spec, specs

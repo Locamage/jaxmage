@@ -272,7 +272,7 @@ def test_sharded_training_matches_one_device() -> None:
             assert data == {"batch": 2 * quarter, "cursor": [3, 4], "fingerprint": "a\nb"} and metadata == {"part": 1}
             rest, opt = train(resumed, batches[data["batch"] :])
             ck.save(STEPS, opt)
-            ck.wait()
+            ck.orbax.wait()
             ck.orbax.reload()
             assert [c.step for c in ck.orbax.checkpoints] == [2 * quarter, STEPS]
             ck.close()
@@ -369,7 +369,7 @@ import jax.numpy as jnp
 import jaxmage as jm
 ckpt = jm.Checkpoints(sys.argv[1], every=1)
 ckpt.save(1, {"w": jnp.zeros(4)}, force=True)
-ckpt.wait()
+ckpt.orbax.wait()
 ckpt.save(2, {"w": jnp.zeros((4096, 4096))}, force=True)
 os._exit(1)
 """
@@ -900,7 +900,7 @@ def test_eval_job_reads_what_training_saved() -> None:
                 saved[step] = jax.device_get(opt.model)
         ck.close()
         assert reader.orbax.latest is None
-        reader.reload()
+        reader.orbax.reload()
         assert sorted(map(int, os.listdir(d))) == list(saved)
         abstract = {"model": jax.eval_shape(init).model}
         for step, model in saved.items():

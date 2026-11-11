@@ -46,7 +46,7 @@ def sigmoid_loss(z: jt.Float[jt.Array, "*rows cols"], hot: jt.Bool[jt.Array, "*r
     return jnp.sum(jax.nn.softplus(away), axis=-1), jnp.where(hot, -1.0, 1.0) * jax.nn.sigmoid(away)
 
 
-def fused_cross_entropy(x: jt.Array, w: jt.Array, labels: jt.Array, mask: jt.Array, row_loss: Callable[[jt.Array, jt.Array], tuple[jt.Array, jt.Array]], *, chunk: int | None = None) -> jt.Array:
+def fused_cross_entropy(x: jt.Array, w: jt.Array, labels: jt.Array, mask: jt.Array, row_loss: Callable[[jt.Array, jt.Array], tuple[jt.Array, jt.Array]], *, chunk: int = 2048) -> jt.Array:
     """Returns the summed cross-entropy of the logits x w^T over the rows where mask, and never makes all the logits.
 
     w is gathered, except over the mesh axes that split only its columns (a tensor-parallel vocab). Then each device
@@ -62,19 +62,14 @@ def fused_cross_entropy(x: jt.Array, w: jt.Array, labels: jt.Array, mask: jt.Arr
         mask: The rows that count.
         row_loss: row_loss(z, hot) gives each row's loss and its gradient to z, for a chunk's float32 logits z and
             the mask hot of each row's label: softmax_loss with its z_loss bound, or sigmoid_loss.
-        chunk: The most rows per device per step, 2048 if None. A bigger chunk is faster and holds more float32 logits.
-
-    Raises:
-        ValueError: chunk is less than 1.
+        chunk: The most rows per device per step. A bigger chunk is faster and holds more float32 logits.
     """
     mesh = jax.typeof(x).sharding.mesh.shape
     rows, vocab = sharding.mesh_axes(jax.typeof(x).sharding.spec[:-1]), sharding.feature_axes(x, w)
     x = jnp.reshape(x, (-1, x.shape[-1]), out_sharding=jax.P(rows, None))
     labels, mask = (jnp.reshape(a, (-1,), out_sharding=jax.P(rows)) for a in (labels, mask))
-    if chunk is not None and chunk < 1:
-        raise ValueError(f"chunk must be at least 1, not {chunk}")
     (n, d), shards = x.shape, math.prod(mesh[a] for a in rows)
-    steps = math.ceil(n // shards / (2048 if chunk is None else chunk))
+    steps = math.ceil(n // shards / chunk)
     size = math.ceil(n // shards / steps)
     ids = jnp.arange(w.shape[0], out_sharding=jax.P(vocab))
 
@@ -125,7 +120,7 @@ def cross_entropy(
     *,
     mask: jt.Bool[jt.Array, "*batch"] | bool = True,
     z_loss: float = 0.0,
-    chunk: int | None = None,
+    chunk: int = 2048,
 ) -> jt.Float[jt.Array, ""]:
     """Returns the mean of lse - logits[label] + z_loss * lse^2 over the positions where mask, in float32.
 
@@ -179,7 +174,7 @@ def sigmoid_cross_entropy(
     weight: jt.Float[jt.Array, "cols dim"] | None = None,
     *,
     mask: jt.Bool[jt.Array, "*shape"] | bool = True,
-    chunk: int | None = None,
+    chunk: int = 2048,
 ) -> jt.Float[jt.Array, ""]:
     """Returns the mean of softplus(logits) - labels * logits over the positions where mask, in float32.
 

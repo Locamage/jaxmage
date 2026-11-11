@@ -32,6 +32,11 @@ def feature_axes(x: jt.Array, w: jt.Array) -> tuple[str, ...] | None:
     return tuple(a for a in mesh_axes(jax.typeof(w).sharding.spec[:1]) if a not in rows) or None
 
 
+def global_array(rows: jt.PyTree, spec: jax.P = jax.P(("data", "fsdp"))) -> Any:
+    """Returns the global arrays of this process's rows, split by spec over the mesh of jax.set_mesh."""
+    return jax.tree.map(lambda r: jax.make_array_from_process_local_data(spec, r), rows)
+
+
 def spec(names: tuple[str | None, ...], rules: Rules) -> jax.P:
     """Returns the PartitionSpec of an array whose axes are named names (None for an unnamed axis).
 
