@@ -8,10 +8,11 @@ also head-major (layout "bhtk"), against Xla; CLIP and SigLIP losses against den
 float64 and optax (on any backend); attention given separate q, k and v against the fused projection; a vision model
 with cross-attention pooling; bf16 against float32; fine-tuning from a checkpoint; logging; the losses' values and
 gradients at large margins and at ties against float64, NaN for labels past the vocab, and logits of -inf and masked NaN
-rows, also for the sigmoid loss, against float64; LayerNorm, and BatchNorm in a shard_map, at a large mean against
-float64; Optimizer.grad_norm and Optimizer.clip against a float64 loop over the leaves that train; Muon on conv weights
-against float64 Newton-Schulz on each layer's (out, in * kernel) matrix; Muon and Hyperball on a jm.Stacked against a
-loop over its layers; the rules jm.FSDP, jm.TP and jm.TP_VOCAB against one device, with each weight's spec.
+rows, also for the sigmoid loss, and masked NaN features in the fused losses, against float64; LayerNorm, and BatchNorm
+in a shard_map, at a large mean against float64; Optimizer.grad_norm and Optimizer.clip against a float64 loop over the
+leaves that train; Muon on conv weights against float64 Newton-Schulz on each layer's (out, in * kernel) matrix; Muon
+and Hyperball on a jm.Stacked against a loop over its layers; the rules jm.FSDP, jm.TP and jm.TP_VOCAB against one
+device, with each weight's spec.
 GPU (JAX_PLATFORMS=cuda): cuDNN attention against XLA.
 TPU: an AOT compile for a v6e 2x2 slice, when libtpu is installed.
 """
@@ -1306,13 +1307,12 @@ def identity_sigmoid(z: jax.Array, t: jax.Array) -> jax.Array:
     return jm.sigmoid_cross_entropy(z, t, jnp.eye(z.shape[-1]), chunk=5)
 
 
-def on_meshes(loss: Callable[..., jax.Array], *args: np.ndarray) -> list[tuple[np.ndarray, np.ndarray]]:
+def on_meshes(loss: Callable[..., jax.Array], *args: Any) -> list[tuple[np.ndarray, Any]]:
     """The loss and its gradient to its first argument, on one device and on four."""
     out = []
     for shape in ((1, 1), (2, 2)):
         with jax.set_mesh(jax.make_mesh(shape, ("data", "fsdp"), devices=jax.devices()[: math.prod(shape)])):
-            value, grad = jax.jit(jax.value_and_grad(loss))(*jm.global_array(args))
-            out.append((np.asarray(value), np.asarray(grad)))
+            out.append(jax.tree.map(np.asarray, jax.jit(jax.value_and_grad(loss))(*jm.global_array(args))))
     return out
 
 
@@ -1429,6 +1429,38 @@ def test_sigmoid_cross_entropy_from_logits_takes_masked_nans() -> None:
         np.testing.assert_allclose(value, want, rtol=1e-6)
         np.testing.assert_allclose(grad[1:], inner, rtol=2e-5)
         np.testing.assert_array_equal(grad[0], 0.0)
+
+
+def masked_fused_softmax(xw: tuple[jax.Array, jax.Array], t: jax.Array) -> jax.Array:
+    """The fused softmax loss of the features and the weight xw, in chunks of 5 rows. A label below 0 masks its row."""
+    return jm.cross_entropy(xw[0], t, xw[1], chunk=5)
+
+
+def masked_fused_sigmoid(xw: tuple[jax.Array, jax.Array], t: jax.Array) -> jax.Array:
+    """The fused sigmoid loss of the features and the weight xw, in chunks of 5 rows. A label below 0 masks its row."""
+    return jm.sigmoid_cross_entropy(xw[0], t, xw[1], mask=t >= 0, chunk=5)
+
+
+@cpu4
+@pytest.mark.parametrize(("loss", "reference"), [(masked_fused_softmax, standard), (masked_fused_sigmoid, standard_sigmoid)])
+def test_fused_cross_entropy_takes_masked_nan_features(loss: Callable[..., jax.Array], reference: Callable[..., jax.Array]) -> None:
+    """8 rows of 4 features and a weight of 8 classes: row 0 is NaN, with its label below 0. The fused loss and its
+    gradients to the features and to the weight, on one device and on four, match float64 without that row (the
+    gradients within 2e-5, or 1e-7 where their terms cancel), and the gradient to it is 0."""
+    r = np.random.default_rng(0)
+    x, w, t = r.standard_normal((8, 4)).astype(np.float32), r.standard_normal((8, 4)).astype(np.float32), r.integers(0, 8, 8).astype(np.int32)
+    x[0], t[0] = np.nan, -100
+
+    def want(xw: tuple[jax.Array, jax.Array], t: jax.Array) -> jax.Array:
+        return reference(xw[0] @ xw[1].T, t)
+
+    with jax.enable_x64(True):
+        value64, (dx64, dw64) = jax.value_and_grad(want)((jnp.asarray(x[1:], jnp.float64), jnp.asarray(w, jnp.float64)), jnp.asarray(t[1:]))
+    for value, (dx, dw) in on_meshes(loss, (x, w), t):
+        np.testing.assert_allclose(value, value64, rtol=1e-6)
+        np.testing.assert_allclose(dx[1:], dx64, rtol=2e-5, atol=1e-7)
+        np.testing.assert_allclose(dw, dw64, rtol=2e-5, atol=1e-7)
+        np.testing.assert_array_equal(dx[0], 0.0)
 
 
 def layer_norm(x: jax.Array) -> jax.Array:

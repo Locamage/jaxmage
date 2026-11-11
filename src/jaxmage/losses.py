@@ -41,7 +41,9 @@ def fused_cross_entropy(x: jt.Array, w: jt.Array, labels: jt.Array, mask: jt.Arr
     w is gathered, except over the mesh axes that split only its columns (a tensor-parallel vocab). Then each device
     makes the logits of its own rows and their gradients, chunk rows at a time, in the forward pass. The gradients
     stay partial sums on each device (unreduced) until after the last chunk, where one reduction sums each. The softmax
-    loss and gradients are accurate at any margin of the label's logit over the others (see softmax_loss).
+    loss and gradients are accurate at any margin of the label's logit over the others (see softmax_loss). The
+    features of a row outside mask are taken as zeros, so the row adds nothing to the loss or to the gradients,
+    even when it is NaN.
 
     Args:
         x: The features, (..., dim).
@@ -82,6 +84,7 @@ def fused_cross_entropy(x: jt.Array, w: jt.Array, labels: jt.Array, mask: jt.Arr
         def step(carry: tuple[jt.Array, jt.Array], c: tuple[jt.Array, ...]) -> tuple[tuple[jt.Array, jt.Array], jt.Array]:
             dw, total = carry
             xc, yc, mc = c
+            xc = jnp.where(mc[:, None], xc, 0.0)
             z = jnp.dot(xc, whole.T, preferred_element_type=jnp.float32, out_sharding=jax.P(rows, vocab))
             hot = yc[:, None] == ids
             if sigmoid:
@@ -128,7 +131,8 @@ def cross_entropy(
     gradient are accurate at any margin of the label's logit over the others, and without z_loss the gradient of each
     position sums to zero over the classes, up to rounding (see softmax_loss); with target probabilities it is the
     standard form. From logits, a class whose logit is -inf drops out of a position whose label is another class, or
-    gives it no probability, and a masked position's logits get no gradient, even when they are NaN.
+    gives it no probability. A masked position's logits (given weight, its features) get no gradient, even when
+    they are NaN.
 
     Args:
         logits: The logits or, given weight, the features x, whose logits are x weight^T.
@@ -179,7 +183,8 @@ def sigmoid_cross_entropy(
     Given weight, the loss never makes all the logits (see fused_cross_entropy). This is the SigLIP loss: the sum over
     the columns of each row, averaged over the rows. It is computed as labels * softplus(-logits) + (1 - labels) *
     softplus(logits), so the loss and its gradient stay accurate when a logit is far on its label's side, where
-    softplus(logits) - logits rounds to 0. From logits, a masked position's logit gets no gradient, even when it is NaN.
+    softplus(logits) - logits rounds to 0. A masked position's logit (given weight, a masked row's features) gets
+    no gradient, even when it is NaN.
 
     Args:
         logits: The logits or, given weight, the features x, whose logits are x weight^T.
