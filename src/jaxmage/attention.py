@@ -58,11 +58,14 @@ class Splash:
 
     Attributes:
         blocks: The forward and backward tiles, or None for the largest power of two up to 1024 that divides each
-            sequence length, with the fused backward's kv compute tile up to 512, and k and v laid out sequence-minor,
-            which spares XLA's layout copies at head_dim 64.
+            sequence length, with the fused backward's kv compute tile up to 512, and q, k and v laid out
+            sequence-minor, which spares XLA's layout copies at head_dim 64. These tiles take a q length that is a
+            multiple of 128, or a power of two up to 1024.
+        interpret: True runs the kernel in Pallas's interpreter, on any backend. It is slow: use it to test off TPU.
     """
 
     blocks: splash_attention.BlockSizes | None = None
+    interpret: bool = False
     layout: ClassVar[str] = "bhtk"
 
     def __call__(
@@ -78,10 +81,11 @@ class Splash:
             block_kv_dkv=math.gcd(m, 1024),
             block_kv_dkv_compute=math.gcd(m, 512),
             use_fused_bwd_kernel=True,
+            q_layout=splash_attention.QKVLayout.SEQ_MINOR,
             k_layout=splash_attention.QKVLayout.SEQ_MINOR,
             v_layout=splash_attention.QKVLayout.SEQ_MINOR,
         )
         head = splash_attention.CausalMask((n, m)) if is_causal else splash_attention.FullMask((n, m))
-        kernel: Any = splash_attention.make_splash_mha(splash_attention.MultiHeadMask([head] * q.shape[1]), block_sizes=blocks, head_shards=1, q_seq_shards=1)
+        kernel: Any = splash_attention.make_splash_mha(splash_attention.MultiHeadMask([head] * q.shape[1]), block_sizes=blocks, head_shards=1, q_seq_shards=1, interpret=self.interpret)
         segments = None if segment_ids is None or kv_segment_ids is None else splash_attention.SegmentIds(segment_ids, kv_segment_ids)
         return jax.vmap(kernel)(q * scale, k, v, segment_ids=segments)

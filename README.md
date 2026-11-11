@@ -132,7 +132,8 @@ h = attn(jm.global_array(rng.standard_normal((8, 64, 256), np.float32)))
 ```
 
 Use `jm.attention.Xla("cudnn")` on GPU and `jm.attention.Splash()` on TPU; both avoid building the
-(seq × seq) scores. `Splash(blocks=...)` takes a `splash_attention.BlockSizes` as is. Packed sequences
+(seq × seq) scores. `Splash(blocks=...)` takes a `splash_attention.BlockSizes` as is, and
+`Splash(interpret=True)` runs in Pallas's interpreter, to test off TPU. Packed sequences
 pass `segment_ids`; in cross-attention, `kv_segment_ids` gives the keys' segments too. `heads`,
 `kv_heads` and `head_dim` are always given, as in a model's config (`kv_heads=heads` for multi-head
 attention), and scores are scaled by `head_dim**-0.5`; a kernel takes another scale by scaling q.

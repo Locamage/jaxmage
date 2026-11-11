@@ -4,15 +4,16 @@ CPU (4 host devices): sharded meshes against one device, resuming from a checkpo
 against the full batch, with integer leaves and outputs; unrolled scans against rolled; SGD, AdamW and Muon (with
 consistent RMS) against optax; a state made again on a step compiled ahead; each optimizer sharded; the losses, ignored
 labels and attention masks against plain JAX or masks; packed sequences against one per row; a kernel of the user's,
-also head-major (layout "bhtk"), against Xla; CLIP and SigLIP losses against dense logits; float32 Newton-Schulz against
-float64 and optax (on any backend); attention given separate q, k and v against the fused projection; a vision model
-with cross-attention pooling; bf16 against float32; fine-tuning from a checkpoint; logging; the losses' values and
-gradients at large margins and at ties against float64, NaN for labels past the vocab, and logits of -inf and masked NaN
-rows, also for the sigmoid loss, and masked NaN features in the fused losses, against float64; LayerNorm, and BatchNorm
-in a shard_map, at a large mean against float64; Optimizer.grad_norm and Optimizer.clip against a float64 loop over the
-leaves that train; Muon on conv weights against float64 Newton-Schulz on each layer's (out, in * kernel) matrix; Muon
-and Hyperball on a jm.Stacked, and on one inside another, against a loop over the layers; the rules jm.FSDP, jm.TP and
-jm.TP_VOCAB against one device, with each weight's spec.
+also head-major (layout "bhtk"), against Xla; Splash with its default tiles, in Pallas's interpreter, against Xla; CLIP
+and SigLIP losses against dense logits; float32 Newton-Schulz against float64 and optax (on any backend); attention
+given separate q, k and v against the fused projection; a vision model with cross-attention pooling; bf16 against
+float32; fine-tuning from a checkpoint; logging; the losses' values and gradients at large margins and at ties against
+float64, NaN for labels past the vocab, and logits of -inf and masked NaN rows, also for the sigmoid loss, and masked
+NaN features in the fused losses, against float64; LayerNorm, and BatchNorm in a shard_map, at a large mean against
+float64; Optimizer.grad_norm and Optimizer.clip against a float64 loop over the leaves that train; Muon on conv weights
+against float64 Newton-Schulz on each layer's (out, in * kernel) matrix; Muon and Hyperball on a jm.Stacked, and on one
+inside another, against a loop over the layers; the rules jm.FSDP, jm.TP and jm.TP_VOCAB against one device, with each
+weight's spec.
 GPU (JAX_PLATFORMS=cuda): cuDNN attention against XLA.
 TPU: an AOT compile for a v6e 2x2 slice, when libtpu is installed.
 """
@@ -221,12 +222,12 @@ def train_step(opt: jm.Optimizer, batch: jax.Array, loss: Loss = fused) -> tuple
     return opt.update(opt.clip(grads, 1.0)), value
 
 
-def tokens(steps: int = STEPS) -> list[jax.Array]:
+def tokens(steps: int = STEPS, seq: int = SEQ) -> list[jax.Array]:
     """Batches of a learnable stream: each token is the last one plus 1, mod VOCAB, with 10% noise."""
     r = np.random.default_rng(0)
-    t = np.empty((steps, BATCH, SEQ + 1), np.int32)
+    t = np.empty((steps, BATCH, seq + 1), np.int32)
     t[..., 0] = r.integers(0, VOCAB, (steps, BATCH))
-    for i in range(SEQ):
+    for i in range(seq):
         t[..., i + 1] = np.where(r.random((steps, BATCH)) < 0.9, (t[..., i] + 1) % VOCAB, r.integers(0, VOCAB, (steps, BATCH)))
     return [jm.global_array(b) for b in t]
 
@@ -821,6 +822,17 @@ def test_custom_kernel_matches_xla(impl: jm.attention.Kernel) -> None:
     with jax.set_mesh(jax.make_mesh((2, 2), ("data", "fsdp"))):
         want = train(jax.jit(init)(), tokens())[0]
         got = train(jax.jit(functools.partial(init, attn=functools.partial(jm.Attention, impl=impl)))(), tokens())[0]
+    assert want[-1] < 0.8 * want[0]
+    np.testing.assert_allclose(got, want, rtol=0, atol=2e-5)
+
+
+@cpu4
+def test_splash_matches_xla() -> None:
+    """Splash with its default tiles, in Pallas's interpreter, trains as Xla does: 8 steps on rows of 128 tokens, the least
+    that Splash's tiles take."""
+    with jax.set_mesh(jax.make_mesh((2, 2), ("data", "fsdp"))):
+        want = train(jax.jit(init)(), tokens(8, 128))[0]
+        got = train(jax.jit(functools.partial(init, attn=functools.partial(jm.Attention, impl=jm.attention.Splash(interpret=True))))(), tokens(8, 128))[0]
     assert want[-1] < 0.8 * want[0]
     np.testing.assert_allclose(got, want, rtol=0, atol=2e-5)
 
