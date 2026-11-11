@@ -302,14 +302,11 @@ def apply_rope(x: jt.Float[jt.Array, "batch seq heads head_dim"], rope: Rope, la
     half, xf = x.shape[-1] // 2, x.astype(jnp.float32)
     cos, sin = (r[..., : x.shape[1], None, :] if layout == "bthk" else r[..., None, : x.shape[2], :] for r in rope)
 
-    def roll(v: jt.Array) -> jt.Array:
-        return jnp.roll(v, half, axis=-1)
-
     def permute(v: jt.Array) -> jt.Array:
         perm = np.roll(np.eye(x.shape[-1], dtype=np.float32), half, axis=-1)
         return jax.lax.dot_general(v, perm, (((v.ndim - 1,), (0,)), ((), ())), precision=(jax.lax.Precision.HIGHEST, jax.lax.Precision.DEFAULT))
 
-    return (xf * cos + jax.lax.platform_dependent(xf, tpu=permute, default=roll) * sin).astype(x.dtype)
+    return (xf * cos + jax.lax.platform_dependent(xf, tpu=permute, default=lambda v: jnp.roll(v, half, axis=-1)) * sin).astype(x.dtype)
 
 
 class Attention(module.Module):

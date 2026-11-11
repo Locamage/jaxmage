@@ -2,6 +2,7 @@
 
 import asyncio
 from collections.abc import Awaitable
+import contextlib
 import json
 from typing import Any, cast
 
@@ -122,9 +123,7 @@ class Checkpoints:
                 a saved Optimizer's weights when fine-tuning. Leaves the checkpoint lacks come back as abstract's.
         """
         target: Any = abstract
-        if not partial:
-            return cast(T, self.orbax.load(step, target))
-        with self._partial:
+        with self._partial if partial else contextlib.nullcontext():
             return cast(T, self.orbax.load(step, target))
 
     def data(self, step: int | None = None, into: ocp.StatefulCheckpointable | None = None) -> Any:

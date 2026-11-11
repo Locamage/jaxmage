@@ -175,7 +175,7 @@ def accumulate[M, B, T](f: Callable[..., T], steps: int, weight: Callable[[B], j
                 return np.zeros(s.shape, s.dtype)
             return jnp.zeros(s.shape, s.dtype if jnp.issubdtype(s.dtype, jnp.inexact) else jnp.float32, out_sharding=s.sharding.spec)
 
-        out = jax.eval_shape(call, jax.tree.map(lambda x: x[0], micro), None if key is None else key)
+        out = jax.eval_shape(call, jax.tree.map(lambda x: x[0], micro), key)
         zero = jax.tree.map(zeros, out)
         return jax.lax.scan(add, zero, (micro, weights, keys))[0]
 

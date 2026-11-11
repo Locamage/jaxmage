@@ -111,8 +111,7 @@ def split[T](tree: T, *filters: Filter) -> tuple[T, ...]:
     """
     leaves, treedef = jax.tree.flatten_with_path(tree, is_leaf=is_variable)
     groups = [next((i for i, f in enumerate(filters) if _match(f, p, x)), len(filters)) for p, x in leaves]
-    parts = range(len(filters) + 1)
-    return tuple(treedef.unflatten(x if g == i else None for (_, x), g in zip(leaves, groups)) for i in parts)
+    return tuple(treedef.unflatten(x if g == i else None for (_, x), g in zip(leaves, groups)) for i in range(len(filters) + 1))
 
 
 def merge[T](*trees: T) -> T:
