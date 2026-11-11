@@ -59,14 +59,23 @@ class GPT(jm.Module):
     head_dim: int = jax.tree.static()
 
     def __init__(
-        self, key: jax.Array, *, attn: Any = jm.Attention, kv_heads: int = HEADS, head_dim: int = DIM // HEADS, stack: Any = None, rules: jm.Rules = jm.FSDP, dtype: jax.typing.DTypeLike = jnp.float32
+        self,
+        key: jax.Array,
+        *,
+        attn: Any = jm.Attention,
+        dim: int = DIM,
+        kv_heads: int = HEADS,
+        head_dim: int = DIM // HEADS,
+        stack: Any = None,
+        rules: jm.Rules = jm.FSDP,
+        dtype: jax.typing.DTypeLike = jnp.float32,
     ) -> None:
         k1, k2 = jax.random.split(key)
-        self.embed = jm.Embed(VOCAB, DIM, k1, rules=rules, dtype=dtype, param_dtype=jnp.float32)
+        self.embed = jm.Embed(VOCAB, dim, k1, rules=rules, dtype=dtype, param_dtype=jnp.float32)
         make = functools.partial(
             jm.Block,
-            DIM,
-            4 * DIM,
+            dim,
+            4 * dim,
             norm=jm.RMSNorm,
             attn=functools.partial(attn, heads=HEADS, kv_heads=kv_heads, head_dim=head_dim),
             ffn=functools.partial(jm.MLP, act=jax.nn.silu, gated=True),
@@ -75,7 +84,7 @@ class GPT(jm.Module):
             param_dtype=jnp.float32,
         )
         self.blocks = jax.tree.map(layered, jax.vmap(make)(jax.random.split(k2, DEPTH)), is_leaf=jm.module.is_variable) if stack is None else stack(make, DEPTH, k2)
-        self.norm = jm.RMSNorm(DIM, dtype=dtype, param_dtype=jnp.float32)
+        self.norm = jm.RMSNorm(dim, dtype=dtype, param_dtype=jnp.float32)
         self.head_dim = head_dim
 
     def __call__(self, ids: jax.Array, mask: jax.Array | None = None, segment_ids: jax.Array | None = None, positions: jax.Array | None = None) -> jax.Array:
@@ -1671,7 +1680,8 @@ def test_cudnn_matches_xla() -> None:
 @pytest.mark.parametrize("impl", ["xla", "splash", "splash_blocks"])
 def test_tpu_v6e_train_step_compiles_sharded(impl: str) -> None:
     """The train step of packed rows compiles for 4 v6e chips, and FSDP holds at most half of what data parallelism
-    does: its arguments are a quarter of the state plus the padding of this narrow model's shards to TPU tiles."""
+    does: its arguments are near a quarter of the state. The model has dim 128, because TPU pads the shards of a
+    narrower weight to tiles of 128 lanes."""
     from jax.experimental import topologies
     from jax.experimental.pallas.ops.tpu import splash_attention as splash
 
@@ -1681,7 +1691,7 @@ def test_tpu_v6e_train_step_compiles_sharded(impl: str) -> None:
     args = []
     for shape in ((1, 4), (4, 1)):
         with jax.set_mesh(jax.make_mesh(shape, ("data", "fsdp"), devices=devices)):
-            state = jax.eval_shape(functools.partial(init, attn=functools.partial(jm.Attention, impl=kernel), dtype=jnp.bfloat16))
+            state = jax.eval_shape(functools.partial(init, attn=functools.partial(jm.Attention, impl=kernel), dim=128, head_dim=32, dtype=jnp.bfloat16))
             batch = jax.ShapeDtypeStruct((BATCH, 257), jnp.int32, sharding=jax.P(("data", "fsdp")))
             memory = train_step.lower(state, batch, packed).compile().memory_analysis()
         assert memory is not None
