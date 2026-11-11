@@ -45,7 +45,7 @@ def spec(names: tuple[str | None, ...], rules: Rules) -> jax.P:
 def specs[T](tree: T, rules: Rules) -> T:
     """Returns tree with each named Variable's value replaced by its PartitionSpec under rules.
 
-    An axis of size 1, as of Hyperball's per-matrix norms, stays unsplit. Variables that name no axes and other leaves
+    An axis of size 1, as of Hyperball's norms, stays unsplit. Variables that name no axes and other leaves
     get their current specs. The result goes to jax.reshard, to jit's out_shardings, or to shard_map's specs, as to
     move a train state onto other rules.
     """

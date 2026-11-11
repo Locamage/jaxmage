@@ -10,7 +10,8 @@ with cross-attention pooling; bf16 against float32; fine-tuning from a checkpoin
 gradients at large margins and at ties against float64, NaN for labels past the vocab, and logits of -inf and masked NaN
 rows against float64; LayerNorm, and BatchNorm in a shard_map, at a large mean against float64; Optimizer.grad_norm
 and Optimizer.clip against a float64 loop over the leaves that train; Muon on conv weights against float64
-Newton-Schulz on each layer's (out, in * kernel) matrix.
+Newton-Schulz on each layer's (out, in * kernel) matrix; Muon and Hyperball on a jm.Stacked against a loop over its
+layers.
 GPU (JAX_PLATFORMS=cuda): cuDNN attention against XLA.
 TPU: an AOT compile for a v6e 2x2 slice, when libtpu is installed.
 """
@@ -43,8 +44,8 @@ cpu4 = pytest.mark.skipif(jax.device_count() < 4 or jax.default_backend() != "cp
 
 
 def layered(x: Any) -> Any:
-    """Names the leading axis of a Variable stacked by hand "layers", as jm.Stacked does, so Muon takes one matrix per layer."""
-    return x.replace(axes=("layers", *x.axes)) if isinstance(x, jm.Variable) else x
+    """Names the leading axis of a Variable stacked by hand "layers", as jm.Stacked does, so Muon and Hyperball take it per layer."""
+    return x.replace(axes=("layers", *(x.axes or (None,) * (x.value.ndim - 1)))) if isinstance(x, jm.Variable) else x
 
 
 class GPT(jm.Module):
@@ -534,8 +535,9 @@ def test_state_made_again_runs_on_the_step_compiled_ahead() -> None:
 
 
 def norms(opt: jm.Optimizer, where: jm.Filter) -> np.ndarray:
-    """The norm of each matrix (or vector) of the Params that where picks."""
-    return np.concatenate([np.ravel(jm.optim._norm(w)) for w in jax.tree.leaves(jm.split(opt.model, where)[0])])
+    """The norm of each Param that where picks, one per layer of a leading "layers" axis."""
+    leaves = jax.tree.leaves(jm.split(opt.model, where)[0], is_leaf=jm.module.is_variable)
+    return np.concatenate([np.ravel(jm.optim._norm(w.value, jm.optim._layers(w))) for w in leaves])
 
 
 @cpu4
@@ -1513,6 +1515,44 @@ def test_muon_takes_a_conv_weight_as_one_matrix_per_layer() -> None:
     np.testing.assert_allclose(after.conv.w.value, conv_muon64(before.conv.w.value), rtol=0, atol=1e-5)
     for got, w in zip(after.stack.layers.w.value, before.stack.layers.w.value, strict=True):
         np.testing.assert_allclose(got, conv_muon64(w), rtol=0, atol=1e-5)
+
+
+def layer(stack: Any, i: int) -> Any:
+    """Layer i of a jm.Stacked's layers, or of their grads, as one made alone: without the "layers" axis."""
+    return jax.tree.map(lambda x: x.replace(value=x.value[i], axes=x.axes[1:]), stack, is_leaf=jm.module.is_variable)
+
+
+def stacked_and_looped(batch: jax.Array) -> tuple[jm.Block, list[jm.Block]]:
+    """The layers of a jm.Stacked after one step, Hyperball(Muon) on their weights and Hyperball(SGD) on their norms' scale
+    vectors, and each layer alone after the same step on its own grads."""
+    muon, sgd = jm.Hyperball(jm.Muon(jm.constant(0.02), wrt=".*/w")), jm.Hyperball(jm.SGD(jm.constant(0.3), wrt=".*/scale"))
+    opt = jm.Optimizer(GPT(jax.random.key(0), stack=jm.Stacked), jm.Frozen(wrt="embed/w|norm/scale"), muon, sgd)
+    grads = jax.grad(fused)(opt.model, batch[:, :-1], batch[:, 1:])
+    loop = [jm.Optimizer(layer(opt.model.blocks.layers, i), muon, sgd).update(layer(grads.blocks.layers, i)).model for i in range(DEPTH)]
+    return opt.update(grads).model.blocks.layers, loop
+
+
+def stacked_muon_vector() -> jm.Optimizer:
+    """An Optimizer whose Muon picks the norm scales of a jm.Stacked, which are one vector per layer."""
+    return jm.Optimizer(GPT(jax.random.key(0), stack=jm.Stacked), jm.Muon(jm.constant(0.02), wrt="blocks/.*"), jm.AdamW(jm.constant(3e-2), wrt=jm.Param))
+
+
+@cpu4
+def test_muon_and_hyperball_step_each_layer_of_a_stacked_as_a_loop_does() -> None:
+    """Each layer of a jm.Stacked steps as that layer alone does in a Python loop: Muon orthogonalizes one matrix per layer,
+    and Hyperball holds one norm per layer, also of the norms' scale vectors, which name no axes and whose grads differ in
+    norm from layer to layer. Muon raises on those stacked vectors."""
+    with jax.set_mesh(jax.make_mesh((2, 2), ("data", "fsdp"))):
+        stacked, loop = jax.device_get(jax.jit(stacked_and_looped)(tokens(1)[0]))
+        with pytest.raises(ValueError, match=r"picks the vectors \['blocks/layers/norm1/scale', 'blocks/layers/norm2/scale'\]"):
+            jax.eval_shape(stacked_muon_vector)
+    assert stacked.norm1.scale.axes == ("layers", None)
+    for i, alone in enumerate(loop):
+        for got, want in zip(jax.tree.leaves(stacked), jax.tree.leaves(alone), strict=True):
+            np.testing.assert_allclose(got[i], want, rtol=1e-5, atol=1e-6)
+    scale = np.linalg.norm(stacked.norm1.scale.value, axis=1)
+    np.testing.assert_allclose(scale, math.sqrt(DIM), rtol=1e-6)
+    assert np.abs(stacked.norm1.scale.value - 1).max() > 1e-3
 
 
 def test_newton_schulz_float32_matches_float64_and_optax() -> None:

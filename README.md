@@ -138,7 +138,7 @@ pass `segment_ids`; in cross-attention, `kv_segment_ids` gives the keys' segment
 attention), and scores are scaled by `head_dim**-0.5`; a kernel takes another scale by scaling q.
 
 **Layers in a scan.** `jm.Stacked(make, n, key)` builds `n` layers with `jax.lax.map` over `n` keys,
-so each weight gets a leading layer axis, and runs them in one `jax.lax.scan`. Each layer casts its own
+so each Variable gets a leading axis named `"layers"`, and runs them in one `jax.lax.scan`. Each layer casts its own
 weights to its compute dtype. `remat` names the values each layer's backward keeps (see
 [docs/performance.md](docs/performance.md)), and `unroll=True` runs faster on GPU and TPU:
 
@@ -179,7 +179,7 @@ runs it in float32 and sends whole matrices to the devices that split them, so t
 out rather than repeated. A leading axis named `"layers"`, as `Stacked` names it, gives one matrix per layer.
 A weight with more axes, such as a conv's `(*kernel, in, out)`, is the matrix `(out, in × kernel)`. Muon raises
 on a vector: list a rule for it, such as AdamW, first. Hyperball (Wen et al., 2026) wraps any rule and holds
-each matrix at its initial norm in place of weight decay:
+each Variable, or each layer of a stacked one, at its initial norm in place of weight decay:
 
 ```python
 model = Net(jax.random.key(3))
@@ -370,9 +370,9 @@ TensorFlow is installed: epath then goes through its `gfile`, or through gcsfs w
 
 - Attention needs whole sequences on each device: there's no context parallelism yet.
 - `Embed`'s `dim` must divide the number of devices its table is split over.
-- Muon makes one matrix per layer only when the leading axis is named `"layers"`. `Stacked` names it; on a model you
-  stack by hand (`jax.vmap(make)(keys)`), name it yourself, or Muon takes the stack as one conv weight.
-- Hyperball treats a leaf's last two axes as the matrix, so a stack of vectors handed to it is one matrix.
+- Muon and Hyperball take a leading axis as layers only when it is named `"layers"`. `Stacked` names it on every
+  Variable. Name it yourself on a model you stack by hand (`jax.vmap(make)(keys)`). If you do not, Muon takes the
+  stack as one conv weight, and Hyperball holds one norm for it.
 - No `s3://`: Orbax (0.12.9) builds TensorStore's array storage only for local paths and `gs://`, and
   TensorFlow's `gfile` has no S3 either. Checkpoint to GCS or to a shared filesystem.
 - Type checkers give a `Module` subclass without an `__init__` a dataclass `__init__` of every field, though

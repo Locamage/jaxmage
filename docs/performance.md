@@ -71,7 +71,7 @@ Do not use these settings:
 - **Muon.** Give Muon the weight matrices, for example `wrt="blocks/.*/w"`. Muon makes one matrix for each
   layer of a `Stacked`. It makes the matrix `(out, in × kernel)` from a conv weight. Muon raises an error for a
   vector: give the vectors to AdamW. Train the embedding with AdamW, because its norm sets the scale of the
-  logits. To hold each matrix at its initial norm in place of weight decay, use `jm.Hyperball`.
+  logits. To hold each weight of each layer at its initial norm in place of weight decay, use `jm.Hyperball`.
 - **Gated MLP.** The gate and up projections are two matmuls, so Muon orthogonalizes them as two matrices. One
   fused matmul was up to 5% slower on GPU and on TPU.
 - **Host-bound steps (small models).** Add `--xla_gpu_enable_command_buffer=+WHILE

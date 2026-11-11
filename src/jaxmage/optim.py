@@ -92,9 +92,9 @@ def _layers(x: module.Variable) -> int:
     return int(x.axes[:1] == ("layers",))
 
 
-def _norm(x: jt.Array) -> jt.Array:
-    """Returns the float32 Frobenius norm of each matrix of x (a vector's or scalar's own), as axes of size 1."""
-    return jnp.linalg.norm(x.astype(jnp.float32), axis=tuple(range(-min(x.ndim, 2), 0)) or None, keepdims=True)
+def _norm(x: jt.Array, lead: int) -> jt.Array:
+    """Returns the float32 L2 norm of x over the axes after its first lead ones, as axes of size 1."""
+    return jnp.linalg.vector_norm(x.astype(jnp.float32), axis=tuple(range(lead, x.ndim)), keepdims=True)
 
 
 @jax.named_scope("newton_schulz")
@@ -117,7 +117,7 @@ def newton_schulz(grad: jt.Float[jt.Array, "*stack m n"], steps: int, *, dtype: 
     x = jnp.reshape(rows.astype(dtype), (-1, *rows.shape[-2:]), out_sharding=jax.P(None, *spec[-2:]))
     count = x.shape[0]
     x = jax.reshard(jnp.pad(x, [(0, -count % math.prod(sizes[a] for a in axes)), (0, 0), (0, 0)]), jax.P(axes))
-    x = (x / (_norm(x) + 1e-7)).astype(dtype)
+    x = (x / (_norm(x, 1) + 1e-7)).astype(dtype)
     if tall := x.shape[-2] > x.shape[-1]:
         x = x.mT
     for _ in range(steps):
@@ -338,10 +338,11 @@ class Muon(Rule):
 
 
 class Hyperball(module.Module):
-    """rule with each matrix held at its norm R at init, in place of weight decay (Wen et al., 2026).
+    """rule with each Variable held at its norm R at init, in place of weight decay (Wen et al., 2026).
 
-    A matrix is a leaf's last two axes, and a vector its own. p steps lr * R along rule's direction u / |u| and
-    returns to norm R. A leaf that is zero at init stays zero: list a plain rule for it before the Hyperball.
+    A Variable whose leading axis is named "layers", as jm.Stacked names it, holds one norm per layer, as a loop over
+    the layers does. p steps lr * R along rule's direction u / |u| and returns to norm R. A Variable (or a layer of
+    one) that is zero at init stays zero: list a plain rule for it before the Hyperball.
 
     Raises:
         ValueError: rule has weight decay.
@@ -358,17 +359,18 @@ class Hyperball(module.Module):
         return self.rule.wrt
 
     def init(self, p: jt.PyTree) -> tuple[jt.PyTree, jt.PyTree]:
-        return self.rule.init(p), jax.tree.map(_norm, p)
+        return self.rule.init(p), jax.tree.map(lambda x: x.replace(value=_norm(x.value, _layers(x))), p, is_leaf=module.is_variable)
 
     def apply(self, p: jt.PyTree, g: jt.PyTree, s: jt.PyTree, step: Count) -> tuple[jt.PyTree, jt.PyTree]:
         u, inner = self.rule.direction(g, s[0], step)
         lr = self.rule.lr(step)
 
-        def project(p: jt.Array, u: jt.Array, radius: jt.Array) -> jt.Array:
-            w = p - lr * radius * u / jnp.maximum(_norm(u), 1e-30)
-            return (radius * w / jnp.maximum(_norm(w), 1e-30)).astype(p.dtype)
+        def project(p: module.Variable, u: module.Variable, radius: module.Variable) -> module.Variable:
+            n, r = _layers(p), radius.value
+            w = p.value - lr * r * u.value / jnp.maximum(_norm(u.value, n), 1e-30)
+            return p.replace(value=(r * w / jnp.maximum(_norm(w, n), 1e-30)).astype(p.value.dtype))
 
-        return jax.tree.map(project, p, u, s[1]), (inner, s[1])
+        return jax.tree.map(project, p, u, s[1], is_leaf=module.is_variable), (inner, s[1])
 
 
 class Frozen(module.Module):
