@@ -7,6 +7,7 @@ os.environ.setdefault("TF_CPP_MIN_LOG_LEVEL", "3")
 os.environ.setdefault("TF_ENABLE_ONEDNN_OPTS", "0")
 os.environ["XLA_FLAGS"] = os.environ.get("XLA_FLAGS", "") + " --xla_gpu_enable_triton_gemm=false"
 
+from collections.abc import Callable, Iterator
 from typing import Any
 
 import jax
@@ -70,27 +71,43 @@ def eval_step(model: ViT, batch: tuple[jt.Array, jt.Array]) -> jm.Metrics:
     return loss_and_metrics(model.train(False), batch)[1]
 
 
-def main(
-    steps: int = 1000,
-    batch_size: int = 256,
-    ckpt_dir: str = "tmp/checkpoints/mnist",
-) -> None:
+def _setup() -> None:
+    """Sets the compilation cache, the mesh and the rules."""
     jax.config.update("jax_compilation_cache_dir", os.path.expanduser("~/.cache/jax"))
     jax.config.update("jax_persistent_cache_min_compile_time_secs", 0)
     jax.config.update("jax_threefry_gpu_kernel_lowering", True)
     jax.set_mesh(jax.make_mesh((1, jax.device_count()), ("data", "fsdp")))
     jm.rules(jm.FSDP)
 
-    def load_split(split: str, *, training: bool = False) -> Any:
-        ds: Any = tfds.load("mnist", split=split, as_supervised=True)
-        ds = ds.cache()
-        if training:
-            ds = ds.repeat().shuffle(10_000, seed=0, reshuffle_each_iteration=False)
-        ds = ds.batch(batch_size, drop_remainder=True).prefetch(tf.data.AUTOTUNE)
-        return lambda skip=0: map(jm.global_array, ds.skip(skip).as_numpy_iterator())
 
-    train_ds = load_split("train[:90%]", training=True)
-    val_ds, test_ds = load_split("train[90%:]"), load_split("test")
+def _load_split(split: str, batch_size: int, *, training: bool = False) -> Callable[..., Iterator[Any]]:
+    """Returns the split's batches of images and labels, as a function of the number of batches to skip."""
+    ds: Any = tfds.load("mnist", split=split, as_supervised=True)
+    ds = ds.cache()
+    if training:
+        ds = ds.repeat().shuffle(10_000, seed=0, reshuffle_each_iteration=False)
+    ds = ds.batch(batch_size, drop_remainder=True).prefetch(tf.data.AUTOTUNE)
+
+    def batches(skip: int = 0) -> Iterator[Any]:
+        return map(jm.global_array, ds.skip(skip).as_numpy_iterator())
+
+    return batches
+
+
+def _evaluate(split: str, model: ViT, ds: Callable[..., Iterator[Any]]) -> jm.Metrics:
+    """Returns the mean of each metric over the split's batches."""
+    means = jax.tree.map(lambda *v: np.mean(v), *[eval_step(model, b) for b in ds()])
+    return {f"{split}/{k}": v for k, v in means.items()}
+
+
+def main(
+    steps: int = 1000,
+    batch_size: int = 256,
+    ckpt_dir: str = "tmp/checkpoints/mnist",
+) -> None:
+    _setup()
+    train_ds = _load_split("train[:90%]", batch_size, training=True)
+    val_ds, test_ds = _load_split("train[90%:]", batch_size), _load_split("test", batch_size)
     ckpt = jm.Checkpoints(os.path.abspath(ckpt_dir), every=500)
     muon_lr = jm.warmup_cosine(peak=0.02, warmup=100, steps=steps)
     adam_lr = jm.warmup_cosine(peak=2e-3, warmup=100, steps=steps, end=1e-5)
@@ -103,11 +120,6 @@ def main(
         )
 
     opt = jax.jit(init)() if ckpt.latest is None else ckpt.load(jax.eval_shape(init))
-
-    def evaluate(split: str, model: ViT, ds: Any) -> jm.Metrics:
-        means = jax.tree.map(lambda *v: np.mean(v), *[eval_step(model, b) for b in ds()])
-        return {f"{split}/{k}": v for k, v in means.items()}
-
     logger = jm.Logger(jm.Print(), should_log=jax.process_index() == 0, lr=adam_lr)
     stop = False
     for step, batch in zip(range(int(opt.step) + 1, steps + 1), train_ds(int(opt.step))):
@@ -115,9 +127,9 @@ def main(
         if step % 100 == 0:
             logger(step, metrics)
         if step % 500 == 0 or step == steps:
-            logger(step, evaluate("val", opt.model, val_ds))
+            logger(step, _evaluate("val", opt.model, val_ds))
         if step == steps:
-            logger(step, evaluate("test", opt.model, test_ds))
+            logger(step, _evaluate("test", opt.model, test_ds))
         ckpt.save(step, opt, force=step == steps)
         if stop := multihost_utils.reached_preemption_sync_point(step):
             break

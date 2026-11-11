@@ -1,9 +1,4 @@
-"""Softmax and sigmoid cross-entropy, from logits or fused with the matmul that makes them.
-
-The softmax loss of class ids is that of "A Fix for Softmax and Cross-Entropy" (Barron, Gnanapragasam and Tschannen,
-arXiv:2610.31642): it never adds 1 to the small sum of the other classes, so the loss and the gradient stay accurate
-when the target's logit is far above the others, where the standard form rounds both to 0 (Softmax Collapse).
-"""
+"""Softmax and sigmoid cross-entropy, from logits or fused with the matmul that makes them."""
 
 from collections.abc import Callable
 import functools
@@ -19,8 +14,9 @@ from jaxmage import sharding
 def softmax_loss(z: jt.Float[jt.Array, "*rows vocab"], hot: jt.Bool[jt.Array, "*rows vocab"], z_loss: float) -> tuple[jt.Array, jt.Array]:
     """Returns each row's lse - z[target] + z_loss * lse^2 and its gradient to z, for float32 z and the target's mask hot.
 
-    Both are accurate at any margin of the target over the other logits, and without z_loss each row of the gradient
-    sums to zero, up to rounding (arXiv:2610.31642). With top the largest logit and b = top - z[target], the sum s of
+    Both are accurate at any margin of the target over the other logits, where the standard form rounds them to 0, and
+    without z_loss each row of the gradient sums to zero, up to rounding ("A Fix for Softmax and Cross-Entropy", Barron,
+    Gnanapragasam and Tschannen, arXiv:2610.31642). With top the largest logit and b = top - z[target], the sum s of
     exp(z - top) leaves the target out, so the loss is b + log1p(s + expm1(-b)), and the target's gradient is -s over
     1 + s + expm1(-b). A row with no target takes b = 0, so it stays finite. The where that does so, unlike a maximum,
     passes the whole gradient at b = 0, where the target ties the largest logit.
@@ -46,6 +42,47 @@ def sigmoid_loss(z: jt.Float[jt.Array, "*rows cols"], hot: jt.Bool[jt.Array, "*r
     return jnp.sum(jax.nn.softplus(away), axis=-1), jnp.where(hot, -1.0, 1.0) * jax.nn.sigmoid(away)
 
 
+def _chunks(a: jt.Array, rows: tuple[str, ...], shards: int, steps: int, size: int) -> jt.Array:
+    """Returns a as steps chunks of size rows of each device: each device pads its own rows, so no row moves."""
+    per, tail, rest = a.shape[0] // shards, a.shape[1:], [None] * (a.ndim - 1)
+    a = jnp.reshape(a, (shards, per, *tail), out_sharding=jax.P(rows, None, *rest))
+    a = jnp.pad(a, [(0, 0), (0, steps * size - per)] + [(0, 0)] * len(tail))
+    a = jnp.reshape(a, (shards, steps, size, *tail), out_sharding=jax.P(rows, None, None, *rest))
+    return jnp.reshape(jnp.swapaxes(a, 0, 1), (steps, shards * size, *tail), out_sharding=jax.P(None, rows, *rest))
+
+
+def _unchunks(a: jt.Array, rows: tuple[str, ...], shards: int, n: int) -> jt.Array:
+    """Returns the n rows whose _chunks are a, without the padding."""
+    steps, size, d = a.shape[0], a.shape[1] // shards, a.shape[2]
+    a = jnp.swapaxes(jnp.reshape(jax.reshard(a, jax.P(None, rows, None)), (steps, shards, size, d), out_sharding=jax.P(None, rows, None, None)), 0, 1)
+    return jnp.reshape(jnp.reshape(a, (shards, steps * size, d))[:, : n // shards], (n, d), out_sharding=jax.P(rows, None))
+
+
+def _fused_forward(x: jt.Array, w: jt.Array, y: jt.Array, m: jt.Array, row_loss: Callable[[jt.Array, jt.Array], tuple[jt.Array, jt.Array]], chunk: int) -> tuple[jt.Array, tuple[jt.Array, jt.Array]]:
+    """Returns the summed loss of the flat rows x with labels y where m, and its gradients to x and to w."""
+    rows, vocab = sharding.mesh_axes(jax.typeof(x).sharding.spec[:-1]), sharding.feature_axes(x, w)
+    n, shards = x.shape[0], math.prod(jax.typeof(x).sharding.mesh.shape[a] for a in rows)
+    steps = math.ceil(n // shards / chunk)
+    size = math.ceil(n // shards / steps)
+    ids = jnp.arange(w.shape[0], out_sharding=jax.P(vocab))
+    whole = jax.reshard(w, jax.P(vocab, None)).astype(x.dtype)
+
+    def step(carry: tuple[jt.Array, jt.Array], c: tuple[jt.Array, ...]) -> tuple[tuple[jt.Array, jt.Array], jt.Array]:
+        dw, total = carry
+        xc, yc, mc = c
+        xc = jnp.where(mc[:, None], xc, 0.0)
+        z = jnp.dot(xc, whole.T, preferred_element_type=jnp.float32, out_sharding=jax.P(rows, vocab))
+        loss, g = row_loss(z, yc[:, None] == ids)
+        dl = jnp.where(mc[:, None], g, 0.0).astype(x.dtype)
+        dw = dw + jnp.dot(dl.T, xc, preferred_element_type=jnp.float32, out_sharding=jax.P(vocab, None, unreduced=set(rows)))
+        dx = jnp.dot(dl, whole, preferred_element_type=jnp.float32, out_sharding=jax.P(rows, None, unreduced=set(vocab or ())))
+        return (dw, total + jnp.sum(jnp.where(mc, loss, 0.0))), dx
+
+    zero = jnp.zeros(w.shape, jnp.float32, out_sharding=jax.P(vocab, None, unreduced=set(rows)))
+    (dw, total), dx = jax.lax.scan(step, (zero, jnp.float32(0.0)), tuple(_chunks(a, rows, shards, steps, size) for a in (x, y, m)))
+    return total, (_unchunks(dx, rows, shards, n).astype(x.dtype), jax.reshard(dw, jax.typeof(w).sharding.spec))
+
+
 def fused_cross_entropy(x: jt.Array, w: jt.Array, labels: jt.Array, mask: jt.Array, row_loss: Callable[[jt.Array, jt.Array], tuple[jt.Array, jt.Array]], *, chunk: int = 2048) -> jt.Array:
     """Returns the summed cross-entropy of the logits x w^T over the rows where mask, and never makes all the logits.
 
@@ -58,48 +95,19 @@ def fused_cross_entropy(x: jt.Array, w: jt.Array, labels: jt.Array, mask: jt.Arr
     Args:
         x: The features, (..., dim).
         w: The weight, (cols, dim).
-        labels: The class id of each row of x. It does not mask or check them: cross_entropy and sigmoid_cross_entropy do.
+        labels: The class id of each row of x. It does not mask or check them: cross_entropy and
+            sigmoid_cross_entropy do.
         mask: The rows that count.
         row_loss: row_loss(z, hot) gives each row's loss and its gradient to z, for a chunk's float32 logits z and
             the mask hot of each row's label: softmax_loss with its z_loss bound, or sigmoid_loss.
         chunk: The most rows per device per step. A bigger chunk is faster and holds more float32 logits.
     """
-    mesh = jax.typeof(x).sharding.mesh.shape
-    rows, vocab = sharding.mesh_axes(jax.typeof(x).sharding.spec[:-1]), sharding.feature_axes(x, w)
+    rows = sharding.mesh_axes(jax.typeof(x).sharding.spec[:-1])
     x = jnp.reshape(x, (-1, x.shape[-1]), out_sharding=jax.P(rows, None))
     labels, mask = (jnp.reshape(a, (-1,), out_sharding=jax.P(rows)) for a in (labels, mask))
-    (n, d), shards = x.shape, math.prod(mesh[a] for a in rows)
-    steps = math.ceil(n // shards / chunk)
-    size = math.ceil(n // shards / steps)
-    ids = jnp.arange(w.shape[0], out_sharding=jax.P(vocab))
-
-    def chunks(a: jt.Array) -> jt.Array:
-        """a as steps chunks of size rows of each device: each device pads its own rows, so no row moves."""
-        tail, rest = a.shape[1:], [None] * (a.ndim - 1)
-        a = jnp.reshape(a, (shards, n // shards, *tail), out_sharding=jax.P(rows, None, *rest))
-        a = jnp.pad(a, [(0, 0), (0, steps * size - n // shards)] + [(0, 0)] * len(tail))
-        a = jnp.reshape(a, (shards, steps, size, *tail), out_sharding=jax.P(rows, None, None, *rest))
-        return jnp.reshape(jnp.swapaxes(a, 0, 1), (steps, shards * size, *tail), out_sharding=jax.P(None, rows, *rest))
 
     def forward(x: jt.Array, w: jt.Array, y: jt.Array, m: jt.Array) -> tuple[jt.Array, tuple[jt.Array, jt.Array]]:
-        whole = jax.reshard(w, jax.P(vocab, None)).astype(x.dtype)
-
-        def step(carry: tuple[jt.Array, jt.Array], c: tuple[jt.Array, ...]) -> tuple[tuple[jt.Array, jt.Array], jt.Array]:
-            dw, total = carry
-            xc, yc, mc = c
-            xc = jnp.where(mc[:, None], xc, 0.0)
-            z = jnp.dot(xc, whole.T, preferred_element_type=jnp.float32, out_sharding=jax.P(rows, vocab))
-            loss, g = row_loss(z, yc[:, None] == ids)
-            dl = jnp.where(mc[:, None], g, 0.0).astype(x.dtype)
-            dw = dw + jnp.dot(dl.T, xc, preferred_element_type=jnp.float32, out_sharding=jax.P(vocab, None, unreduced=set(rows)))
-            dx = jnp.dot(dl, whole, preferred_element_type=jnp.float32, out_sharding=jax.P(rows, None, unreduced=set(vocab or ())))
-            return (dw, total + jnp.sum(jnp.where(mc, loss, 0.0))), dx
-
-        zero = jnp.zeros(w.shape, jnp.float32, out_sharding=jax.P(vocab, None, unreduced=set(rows)))
-        (dw, total), dx = jax.lax.scan(step, (zero, jnp.float32(0.0)), (chunks(x), chunks(y), chunks(m)))
-        dx = jnp.swapaxes(jnp.reshape(jax.reshard(dx, jax.P(None, rows, None)), (steps, shards, size, d), out_sharding=jax.P(None, rows, None, None)), 0, 1)
-        dx = jnp.reshape(jnp.reshape(dx, (shards, steps * size, d))[:, : n // shards], (n, d), out_sharding=jax.P(rows, None))
-        return total, (dx.astype(x.dtype), jax.reshard(dw, jax.typeof(w).sharding.spec))
+        return _fused_forward(x, w, y, m, row_loss, chunk)
 
     @jax.custom_vjp
     def run(x: jt.Array, w: jt.Array, y: jt.Array, m: jt.Array) -> jt.Array:

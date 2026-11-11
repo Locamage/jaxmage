@@ -1,22 +1,4 @@
-"""End-to-end training runs, each compared against a reference run.
-
-CPU (4 host devices): sharded meshes against one device, resuming from a checkpoint halfway; gradient accumulation
-against the full batch, with integer leaves and outputs; unrolled scans against rolled; SGD, AdamW and Muon (with
-consistent RMS) against optax; a state made again on a step compiled ahead; each optimizer sharded; the losses, ignored
-labels and attention masks against plain JAX or masks; packed sequences against one per row; a kernel of the user's,
-also head-major (layout "bhtk"), against Xla; Splash with its default tiles, in Pallas's interpreter, against Xla; CLIP
-and SigLIP losses against dense logits; float32 Newton-Schulz against float64 and optax (on any backend); attention
-given separate q, k and v against the fused projection; a vision model with cross-attention pooling; bf16 against
-float32; fine-tuning from a checkpoint; logging; the losses' values and gradients at large margins and at ties against
-float64, NaN for labels past the vocab, and logits of -inf and masked NaN rows, also for the sigmoid loss, and masked
-NaN features in the fused losses, against float64; LayerNorm, and BatchNorm in a shard_map, at a large mean against
-float64; Optimizer.grad_norm and Optimizer.clip against a float64 loop over the leaves that train; Muon on conv weights
-against float64 Newton-Schulz on each layer's (out, in * kernel) matrix; Muon and Hyperball on a jm.Stacked, and on one
-inside another, against a loop over the layers; the rules jm.FSDP, jm.TP and jm.TP_VOCAB against one device, with each
-weight's spec.
-GPU (JAX_PLATFORMS=cuda): cuDNN attention against XLA.
-TPU: an AOT compile for a v6e 2x2 slice, when libtpu is installed.
-"""
+"""End-to-end training runs, each compared against a reference run."""
 
 from collections.abc import Callable
 import dataclasses
@@ -33,7 +15,7 @@ import tempfile
 from typing import Any, ClassVar
 
 import jax
-from jax.ad_checkpoint import checkpoint_name
+from jax import ad_checkpoint
 import jax.numpy as jnp
 import numpy as np
 import optax
@@ -535,7 +517,10 @@ def test_state_made_again_runs_on_the_step_compiled_ahead() -> None:
     trace makes its own, so the states differ and the compiled step rejects the second."""
 
     def made(lr_scale: Callable[[], Callable[[int, int], float]]) -> Callable[[], jm.Optimizer[GPT]]:
-        return lambda: jm.Optimizer(GPT(jax.random.key(0)), jm.Muon(jm.constant(0.02), wrt="blocks/.*/w", lr_scale=lr_scale()), jm.AdamW(jm.constant(3e-3), wrt=jm.Param))
+        def init() -> jm.Optimizer[GPT]:
+            return jm.Optimizer(GPT(jax.random.key(0)), jm.Muon(jm.constant(0.02), wrt="blocks/.*/w", lr_scale=lr_scale()), jm.AdamW(jm.constant(3e-3), wrt=jm.Param))
+
+        return init
 
     def rms() -> Callable[[int, int], float]:
         return jm.ConsistentRMS(0.2)
@@ -1092,7 +1077,7 @@ def gather(x: jax.Array, spec: jax.P) -> jax.Array:
     for axis, names in enumerate(spec):
         for name in (names,) if isinstance(names, str) else names or ():
             x = jax.lax.all_gather(x, name, axis=axis, tiled=True)
-    return checkpoint_name(x, "weights")
+    return ad_checkpoint.checkpoint_name(x, "weights")
 
 
 class Gathered(jm.Module):

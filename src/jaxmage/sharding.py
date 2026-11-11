@@ -1,14 +1,4 @@
-"""Logical axis rules, as MaxText and Flax write them: (name, mesh axes) pairs that place the named axes of weights
-and activations.
-
-Layers name their weights' axes: "vocab", "embed", "mlp", "heads", "conv_in", "conv_out", and "layers" for Stacked's
-leading axis. They name their activations' axes apart from them: "batch", "length", "act_embed", "act_mlp", "act_heads"
-and "act_vocab". Rules list (name, mesh axes) pairs: DP (the default) splits only the batch, over ("data", "fsdp"); FSDP
-also splits the weights over "fsdp"; TP is tensor parallelism on a third "tp" axis; and TP_VOCAB is TP with the vocab over
-("tp", "fsdp") too. A name takes one placement: add pairs for other names, as a custom layer's (a Linear whose dout is
-named "hidden" also needs a pair for "act_hidden", its output), and build other placements from REPLICATED, which
-splits nothing.
-"""
+"""Logical axis rules, as MaxText and Flax write them: (name, mesh axes) pairs that place the named axes of arrays."""
 
 import threading
 from typing import Any
@@ -35,12 +25,18 @@ _STATE = _State()
 
 
 class rules:
-    """Sets this thread's rules, which the layers and the losses read through logical, as jax.set_mesh sets the mesh:
-    as a call or as a context manager.
+    """Sets this thread's rules, as jax.set_mesh sets the mesh: as a call or as a context manager.
 
-    Layers read the rules when they make their weights and when they run. A jitted function reads them when it traces,
-    and keeps them for inputs of the same shardings. Inside a shard_map over the batch's mesh axes, enter
-    rules(REPLICATED): there each device holds whole arrays.
+    Layers name their weights' axes: "vocab", "embed", "mlp", "heads", "conv_in", "conv_out", and "layers" for Stacked's
+    leading axis. They name their activations' axes apart from them: "batch", "length", "act_embed", "act_mlp",
+    "act_heads" and "act_vocab". DP (the default) splits only the batch, over ("data", "fsdp"); FSDP also splits the
+    weights over "fsdp"; TP is tensor parallelism on a third "tp" axis; and TP_VOCAB is TP with the vocab over ("tp",
+    "fsdp") too. Add pairs for other names, as a custom layer's: a Linear whose dout is named "hidden" also needs a pair
+    for "act_hidden", its output. Build other placements from REPLICATED, which splits nothing.
+
+    Layers and losses read the rules through logical: layers when they make their weights and when they run. A jitted
+    function reads them when it traces, and keeps them for inputs of the same shardings. Inside a shard_map over the
+    batch's mesh axes, enter rules(REPLICATED): there each device holds whole arrays.
     """
 
     def __init__(self, rules: Rules) -> None:

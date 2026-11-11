@@ -1,14 +1,4 @@
-"""Attention kernels for jaxmage.Attention: Xla, the default, and Splash, for TPU.
-
-A kernel is a callable `impl(q, k, v, mask, segment_ids, kv_segment_ids, *, is_causal, scale)` of one device's
-shards, with a class attribute layout: "bthk" or "bhtk". Attention runs it inside jax.shard_map, so it is local code,
-as Pallas kernels are. It takes q of shape (batch, q_seq, heads, head_dim), and k and v of shape (batch, kv_seq,
-kv_heads, head_dim), for layout "bthk"; or each with its heads before its sequence for "bhtk", the layout Attention
-then projects straight into. It also takes an optional boolean mask
-broadcastable to (batch, heads, q_seq, kv_seq); and the segment ids of the queries (batch, q_seq) and of the keys
-(batch, kv_seq), both or neither, so that a query sees only its own segment's keys. It returns an array shaped
-like q. A kernel with options is a frozen dataclass, so that equal options make equal kernels.
-"""
+"""Attention kernels for jaxmage.Attention: Xla, the default, and Splash, for TPU."""
 
 import dataclasses
 import math
@@ -22,7 +12,14 @@ type Mask = jt.Bool[jt.Array, "#batch #heads q_seq kv_seq"]
 
 
 class Kernel(Protocol):
-    """The type of a kernel: its call, and its layout as a class attribute."""
+    """A kernel: local code for one device's shards, which Attention runs inside jax.shard_map.
+
+    For layout "bthk", q is (batch, q_seq, heads, head_dim), and k and v are (batch, kv_seq, kv_heads, head_dim). For
+    "bhtk", each has its heads before its sequence, and Attention projects straight into that layout. The segment ids
+    of the queries, (batch, q_seq), and of the keys, (batch, kv_seq), come both or neither: with them, a query sees
+    only its own segment's keys. The call returns an array shaped like q. A kernel with options is a frozen dataclass,
+    so that equal options make equal kernels.
+    """
 
     layout: ClassVar[str]
 

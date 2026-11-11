@@ -21,11 +21,11 @@ type Count = jt.Int[jt.Array, ""] | int
 
 @dataclasses.dataclass(frozen=True)
 class Schedule:
-    """fn(xp, step, **params) of the step: in jax.numpy when called (as optimizers do, on the traced step) and in
-    numpy by np, so the Logger computes it on the host without pulling a value off the accelerator.
+    """fn(xp, step, **params) of the step, in jax.numpy when called.
 
-    Schedules of the same fn and params are equal, however the params were passed, so a train state made again
-    (by a restore, or jax.eval_shape to compile ahead) reuses the compiled step.
+    Optimizers call it on the traced step, and the Logger computes it by np on the host, without pulling a value off
+    the accelerator. Schedules of the same fn and params are equal, however the params were passed, so a train state
+    made again (by a restore, or jax.eval_shape to compile ahead) reuses the compiled step.
     """
 
     fn: Callable[..., Scalar]
@@ -141,12 +141,12 @@ def accumulate[M, B, T](f: Callable[..., T], steps: int, weight: Callable[[B], j
         weight: weight(microbatch) weights the mean, as the number of labels the loss averages over: then a loss
             that masks labels gets the mean over all of the batch's labels, as without accumulation.
 
-    Raises:
-        ValueError: Each device's rows of the batch do not divide into steps microbatches.
-
     Returns:
         run(model, batch, key=None): the weighted mean of f's outputs, with integer outputs (as counts) averaged in
         float32 and the float0 grads of integer leaves passed through.
+
+    Raises:
+        ValueError: Each device's rows of the batch do not divide into steps microbatches.
     """
 
     def split(x: jt.Array) -> jt.Array:
@@ -175,8 +175,7 @@ def accumulate[M, B, T](f: Callable[..., T], steps: int, weight: Callable[[B], j
                 return np.zeros(s.shape, s.dtype)
             return jnp.zeros(s.shape, s.dtype if jnp.issubdtype(s.dtype, jnp.inexact) else jnp.float32, out_sharding=s.sharding.spec)
 
-        out = jax.eval_shape(call, jax.tree.map(lambda x: x[0], micro), key)
-        zero = jax.tree.map(zeros, out)
+        zero = jax.tree.map(zeros, jax.eval_shape(call, jax.tree.map(lambda x: x[0], micro), key))
         return jax.lax.scan(add, zero, (micro, weights, keys))[0]
 
     return run
@@ -192,15 +191,19 @@ def grad_norm(grads: jt.PyTree) -> jt.Float[jt.Array, ""]:
 def _clip[T: jt.PyTree](grads: T, total: jt.Float[jt.Array, ""], max_norm: float) -> T:
     """Returns the floating grads scaled by min(1, max_norm / total)."""
     scale = jnp.minimum(1.0, max_norm / jnp.where(total == 0.0, 1.0, total))
-    return jax.tree.map(lambda g: (g * scale).astype(g.dtype) if jnp.issubdtype(g.dtype, jnp.inexact) else g, grads)
+
+    def scaled(g: jt.Array) -> jt.Array:
+        return (g * scale).astype(g.dtype) if jnp.issubdtype(g.dtype, jnp.inexact) else g
+
+    return jax.tree.map(scaled, grads)
 
 
 @jax.named_scope("clip_grad_norm")
 def clip_grad_norm[T: jt.PyTree](grads: T, max_norm: float) -> T:
     """Returns the floating grads scaled so their global L2 norm, grad_norm(grads), is at most max_norm.
 
-    It counts every floating leaf of a plain tree. For a model's grads, use Optimizer.clip, which counts only the Variables
-    that train.
+    It counts every floating leaf of a plain tree. For a model's grads, use Optimizer.clip, which counts only the
+    Variables that train.
     """
     return _clip(grads, grad_norm(grads), max_norm)
 
@@ -294,9 +297,6 @@ class Muon(Rule):
     jm.Stacked names one, and each jm.Stacked around it one more. Two axes are (fan_out, fan_in), as jm.Linear stores
     them. More axes, as jm.Conv's (*kernel, in, out), are the matrix (out, in * kernel): the last axis is the fan out.
 
-    Raises:
-        ValueError: wrt picks a vector or a scalar.
-
     Attributes:
         lr_scale: lr_scale(fan_in, fan_out) scales each update: spectral_scale by default, or ConsistentRMS(rms)
             for updates of that RMS. It is static, so make it a module-level function or a frozen dataclass: a
@@ -304,6 +304,9 @@ class Muon(Rule):
         bias_correction: The mean momentum m = mu m + (1 - mu) g, debiased as in optax's scale_by_muon, rather than
             the sum m = mu m + g.
         dtype: The dtype of Newton-Schulz. bfloat16 is faster and less accurate.
+
+    Raises:
+        ValueError: wrt picks a vector or a scalar.
     """
 
     momentum: float = jax.tree.static(default=0.95, kw_only=True)
@@ -434,7 +437,8 @@ class Optimizer[M](module.Module):
     def grad_norm(self, grads: M) -> jt.Float[jt.Array, ""]:
         """Returns the global L2 norm of the grads of the Variables that train, in float32.
 
-        The grads of Frozen's Variables, and of the Variables no rule picks (such as BatchNorm's statistics), add nothing.
+        The grads of Frozen's Variables, and of the Variables no rule picks (such as BatchNorm's statistics), add
+        nothing.
         """
         *parts, _ = module.split(grads, *(r.wrt for r in self.rules))
         return grad_norm([part for r, part in zip(self.rules, parts) if not isinstance(r, Frozen)])

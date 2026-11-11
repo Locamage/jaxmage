@@ -7,7 +7,7 @@ os.environ.setdefault("TF_CPP_MIN_LOG_LEVEL", "3")
 os.environ.setdefault("TF_ENABLE_ONEDNN_OPTS", "0")
 os.environ["XLA_FLAGS"] = os.environ.get("XLA_FLAGS", "") + " --xla_gpu_enable_triton_gemm=false"
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from typing import Any
 
 import jax
@@ -34,7 +34,7 @@ class GPT(jm.Module):
         heads: int,
         key: jt.Key[jt.Array, ""],
         *,
-        impl: Callable[..., jt.Array] = jm.attention.Xla(),
+        impl: jm.attention.Kernel = jm.attention.Xla(),
         unroll: bool = False,
     ) -> None:
         k1, k2 = jax.random.split(key)
@@ -70,36 +70,53 @@ def eval_step(model: GPT, tokens: jt.Int[jt.Array, "batch seq"]) -> jm.Metrics:
     return {"loss": model.train(False)(tokens[:, :-1], tokens[:, 1:])}
 
 
-def main(
-    steps: int = 500,
-    batch_size: int = 64,
-    seq_len: int = 256,
-    ckpt_dir: str = "tmp/checkpoints/gpt",
-) -> None:
+def _setup() -> None:
+    """Sets the compilation cache, the mesh and the rules."""
     jax.config.update("jax_compilation_cache_dir", os.path.expanduser("~/.cache/jax"))
     jax.config.update("jax_persistent_cache_min_compile_time_secs", 0)
     jax.config.update("jax_threefry_gpu_kernel_lowering", True)
     jax.set_mesh(jax.make_mesh((1, jax.device_count()), ("data", "fsdp")))
     jm.rules(jm.FSDP)
-    backend = jax.default_backend()
-    kernels: dict[str, Callable[..., jt.Array]] = {"gpu": jm.attention.Xla("cudnn"), "tpu": jm.attention.Splash()}
-    impl = kernels.get(backend, jm.attention.Xla())
+
+
+def _load_split(split: str, batch_size: int, seq_len: int, *, training: bool = False) -> Callable[..., Iterator[Any]]:
+    """Returns the split's batches of byte sequences, as a function of the number of batches to skip."""
 
     def to_seqs(x: Any) -> Any:
         raw = tf.io.decode_raw(x["text"], tf.uint8)
         n = (tf.size(raw) // (seq_len + 1)) * (seq_len + 1)
         return tf.data.Dataset.from_tensor_slices(tf.reshape(raw[:n], (-1, seq_len + 1)))
 
-    def load_split(split: str, *, training: bool = False) -> Any:
-        ds: Any = tfds.load("tiny_shakespeare", split=split)
-        ds = ds.flat_map(to_seqs).cache()
-        if training:
-            ds = ds.repeat().shuffle(2_000, seed=0, reshuffle_each_iteration=False)
-        ds = ds.batch(batch_size, drop_remainder=True).prefetch(tf.data.AUTOTUNE)
-        return lambda skip=0: map(jm.global_array, ds.skip(skip).as_numpy_iterator())
+    ds: Any = tfds.load("tiny_shakespeare", split=split)
+    ds = ds.flat_map(to_seqs).cache()
+    if training:
+        ds = ds.repeat().shuffle(2_000, seed=0, reshuffle_each_iteration=False)
+    ds = ds.batch(batch_size, drop_remainder=True).prefetch(tf.data.AUTOTUNE)
 
-    train_ds = load_split("train", training=True)
-    val_ds, test_ds = load_split("validation"), load_split("test")
+    def batches(skip: int = 0) -> Iterator[Any]:
+        return map(jm.global_array, ds.skip(skip).as_numpy_iterator())
+
+    return batches
+
+
+def _evaluate(split: str, model: GPT, ds: Callable[..., Iterator[Any]]) -> jm.Metrics:
+    """Returns the mean of each metric over the split's batches."""
+    means = jax.tree.map(lambda *v: np.mean(v), *[eval_step(model, b) for b in ds()])
+    return {f"{split}/{k}": v for k, v in means.items()}
+
+
+def main(
+    steps: int = 500,
+    batch_size: int = 64,
+    seq_len: int = 256,
+    ckpt_dir: str = "tmp/checkpoints/gpt",
+) -> None:
+    _setup()
+    backend = jax.default_backend()
+    kernels: dict[str, jm.attention.Kernel] = {"gpu": jm.attention.Xla("cudnn"), "tpu": jm.attention.Splash()}
+    impl = kernels.get(backend, jm.attention.Xla())
+    train_ds = _load_split("train", batch_size, seq_len, training=True)
+    val_ds, test_ds = _load_split("validation", batch_size, seq_len), _load_split("test", batch_size, seq_len)
     ckpt = jm.Checkpoints(os.path.abspath(ckpt_dir), every=250)
     muon_lr = jm.warmup_cosine(peak=0.02, warmup=50, steps=steps)
     adam_lr = jm.warmup_cosine(peak=3e-3, warmup=50, steps=steps, end=1e-4)
@@ -112,11 +129,6 @@ def main(
         )
 
     opt = jax.jit(init)() if ckpt.latest is None else ckpt.load(jax.eval_shape(init))
-
-    def evaluate(split: str, model: GPT, ds: Any) -> jm.Metrics:
-        means = jax.tree.map(lambda *v: np.mean(v), *[eval_step(model, b) for b in ds()])
-        return {f"{split}/{k}": v for k, v in means.items()}
-
     logger = jm.Logger(jm.Print(), should_log=jax.process_index() == 0, lr=adam_lr)
     stop = False
     for step, batch in zip(range(int(opt.step) + 1, steps + 1), train_ds(int(opt.step))):
@@ -124,9 +136,9 @@ def main(
         if step % 50 == 0:
             logger(step, metrics)
         if step % 250 == 0 or step == steps:
-            logger(step, evaluate("val", opt.model, val_ds))
+            logger(step, _evaluate("val", opt.model, val_ds))
         if step == steps:
-            logger(step, evaluate("test", opt.model, test_ds))
+            logger(step, _evaluate("test", opt.model, test_ds))
         ckpt.save(step, opt, force=step == steps)
         if stop := multihost_utils.reached_preemption_sync_point(step):
             break

@@ -1,9 +1,4 @@
-"""Neural network layers.
-
-Every layer takes dtype, the dtype it computes in, and param_dtype, the dtype of its parameters; both default to
-float32. Norms compute their statistics in float32. Weights and activations name their axes, and the rules of jm.rules
-(jaxmage.sharding) map the names to mesh axes. Attention kernels are in jaxmage.attention.
-"""
+"""Neural network layers: one with parameters takes dtype, the dtype it computes in, and param_dtype, the dtype it stores."""
 
 from collections.abc import Callable
 from typing import Any, Self
@@ -316,14 +311,14 @@ def apply_rope(x: jt.Float[jt.Array, "batch seq heads head_dim"], rope: Rope, la
 class Attention(module.Module):
     """Multi-head attention with one fused QKV weight, whose columns are [q | k | v], each head-major.
 
-    The call attends q's queries to k's keys and v's values, each (batch, seq, dim) with whole sequences on each
-    device. Without k, it is self-attention in one matmul; without v, k gives both keys and values. segment_ids
-    are the queries' and kv_segment_ids the keys' (by default the queries' in self-attention), both or neither.
-    The rules place the projections' batch and heads, and the segment ids and mask are resharded to them. rope's
-    tables cover the longer of q and k. impl is the kernel (see jaxmage.attention); for an impl of layout "bhtk", as
-    Splash, the projections write (batch, heads, seq, head_dim) directly. Scores are scaled by head_dim**-0.5. The
-    weights' axes are named ("embed", "heads") and ("heads", "embed"), and the rules place the output's ("batch",
-    "length", "act_embed"). "qkv", "context" and "out_proj" name its values for remat policies.
+    Without k, the call is self-attention in one matmul; without v, k gives both keys and values. kv_segment_ids are
+    the keys' segment ids, by default the queries' in self-attention. impl is the kernel (see jaxmage.attention),
+    scores are scaled by head_dim**-0.5, and rope's tables cover the longer of q and k. "qkv", "context" and
+    "out_proj" name its values for remat policies.
+
+    Raises:
+        NotImplementedError: The rules or the inputs split the sequence axis.
+        ValueError: Cross-attention gets only one of segment_ids and kv_segment_ids.
     """
 
     qkv: Linear
@@ -369,13 +364,29 @@ class Attention(module.Module):
         is_causal: bool = False,
         rope: Rope | None = None,
     ) -> jt.Float[jt.Array, "batch q_seq dim"]:
-        shape, h, kv, layout = q.shape, self.heads, self.kv_heads, self.impl.layout
+        rows = sharding.logical(("batch", "length"))
         if sharding.logical(("length",))[0] or jax.typeof(q).sharding.spec[1] or (k is not None and jax.typeof(k).sharding.spec[1]):
             raise NotImplementedError("attention needs whole sequences on each device")
         if k is None and kv_segment_ids is None:
             kv_segment_ids = segment_ids
         if (segment_ids is None) != (kv_segment_ids is None):
             raise ValueError("cross-attention takes segment_ids and kv_segment_ids together")
+        q, k, v = self._heads(q, k, v, rope)
+        q_spec = sharding.logical(("batch", "length", "act_heads", None) if self.impl.layout == "bthk" else ("batch", "act_heads", "length", None))
+        segment_ids, kv_segment_ids = jax.tree.map(lambda t: jax.reshard(t, rows), (segment_ids, kv_segment_ids))
+        if mask is not None:
+            batch_heads_q_kv = sharding.logical(("batch", "act_heads", None, None))
+            mask = jax.reshard(mask, jax.P(*(a if n > 1 else None for a, n in zip(batch_heads_q_kv[4 - mask.ndim :], mask.shape))))
+
+        @jax.shard_map(out_specs=q_spec, check_vma=False)
+        def attend(q: jt.Array, k: jt.Array, v: jt.Array, mask: attention.Mask | None, segment_ids: jt.Array | None, kv_segment_ids: jt.Array | None) -> jt.Array:
+            return self.impl(q, k, v, mask, segment_ids, kv_segment_ids, is_causal=is_causal, scale=self.head_dim**-0.5)
+
+        return self._merge(attend(q, k, v, mask, segment_ids, kv_segment_ids))
+
+    def _heads(self, q: jt.Array, k: jt.Array | None, v: jt.Array | None, rope: Rope | None) -> tuple[jt.Array, jt.Array, jt.Array]:
+        """Returns the heads of the queries, the keys and the values, after the norms and rope."""
+        h, kv, layout = self.heads, self.kv_heads, self.impl.layout
         if k is None:
             q, k, v = jnp.split(self._project(q, 0, h + 2 * kv), [h, h + kv], axis=layout.index("h"))
         elif v is None:
@@ -386,27 +397,23 @@ class Attention(module.Module):
             q, k = self.q_norm(q), self.k_norm(k)
         if rope is not None:
             q, k = apply_rope(q, rope, layout), apply_rope(k, rope, layout)
-        q_spec = sharding.logical(("batch", "length", "act_heads", None) if layout == "bthk" else ("batch", "act_heads", "length", None))
-        segment_ids, kv_segment_ids = jax.tree.map(lambda t: jax.reshard(t, sharding.logical(("batch", "length"))), (segment_ids, kv_segment_ids))
-        if mask is not None:
-            batch_heads_q_kv = sharding.logical(("batch", "act_heads", None, None))
-            mask = jax.reshard(mask, jax.P(*(a if n > 1 else None for a, n in zip(batch_heads_q_kv[4 - mask.ndim :], mask.shape))))
+        return q, k, v
 
-        @jax.shard_map(out_specs=q_spec, check_vma=False)
-        def attend(q: jt.Array, k: jt.Array, v: jt.Array, mask: attention.Mask | None, segment_ids: jt.Array | None, kv_segment_ids: jt.Array | None) -> jt.Array:
-            return self.impl(q, k, v, mask, segment_ids, kv_segment_ids, is_causal=is_causal, scale=self.head_dim**-0.5)
-
-        context = attend(q, k, v, mask, segment_ids, kv_segment_ids)
-        if layout == "bthk":
-            context = ad_checkpoint.checkpoint_name(context.reshape(*shape[:-1], h * self.head_dim), "context")
-            return ad_checkpoint.checkpoint_name(self.out(context), "out_proj")
-        context, lin = ad_checkpoint.checkpoint_name(jnp.asarray(context, self.out.dtype), "context"), self.out
+    def _merge(self, context: jt.Array) -> jt.Array:
+        """Returns the output projection of the heads' context, as (batch, seq, dim)."""
+        h, lin = self.heads, self.out
+        if self.impl.layout == "bthk":
+            context = ad_checkpoint.checkpoint_name(context.reshape(*context.shape[:2], h * self.head_dim), "context")
+            return ad_checkpoint.checkpoint_name(lin(context), "out_proj")
+        context = ad_checkpoint.checkpoint_name(jnp.asarray(context, lin.dtype), "context")
         y = jnp.einsum("bhtk,dhk->btd", context, lin.w.value.astype(context.dtype).reshape(-1, h, self.head_dim), out_sharding=sharding.logical(("batch", "length", "act_embed")))
         return ad_checkpoint.checkpoint_name(y if lin.b is None else y + lin.b.value.astype(y.dtype), "out_proj")
 
     def _project(self, x: jt.Float[jt.Array, "batch seq dim"], start: int, stop: int) -> jt.Array:
-        """Returns x through the fused weight's columns of heads start to stop, as (batch, seq, heads, head_dim), or
-        straight into (batch, heads, seq, head_dim) for an impl of layout "bhtk"."""
+        """Returns x through the fused weight's columns of heads start to stop, as (batch, seq, heads, head_dim).
+
+        An impl of layout "bhtk" gets (batch, heads, seq, head_dim), written directly.
+        """
         hd, lin = self.head_dim, self.qkv
         if (start, stop) != (0, self.heads + 2 * self.kv_heads):
             cols = slice(start * hd, stop * hd)
@@ -471,17 +478,15 @@ class Stacked[L: Callable[..., jt.Array]](module.Module):
 
     Every Variable's leading axis is named "layers", for rules and for Muon and Hyperball, which step each layer alone.
     Each layer's weights split over the batch's mesh axes (as FSDP's "fsdp", not tensor parallelism's) are gathered
-    once in its step and named "weights".
-    The code gathers each in its own dtype, and the layer casts it to its compute dtype after. The backend can move the
-    cast before the gather: on TPU the gather and the gradient's reduction run in the compute dtype, and only the
-    optimizer's state and update stay in the parameter dtype. A call's key is split into one key per layer,
-    passed to each as key (as for dropout; make it from the step, as Dropout describes); its other arguments go to every layer.
+    once in its step and named "weights". A call's key is split into one key per layer, passed to each as key (as for
+    dropout); its other arguments go to every layer.
 
     Attributes:
-        remat: The names of the values each layer's backward keeps ("qkv", "context", "out_proj", "mlp_up", "mlp_gate", "mlp_down",
-            "weights", or the caller's own checkpoint_name), recomputing the rest: () keeps none, and None turns remat off.
-            Keeping "weights", as None does, reuses the gathered weights in the backward, which costs the whole stack's
-            unsplit weights in memory; large models leave them out, and gather again.
+        remat: The names of the values each layer's backward keeps ("qkv", "context", "out_proj", "mlp_up",
+            "mlp_gate", "mlp_down", "weights", or the caller's own checkpoint_name), recomputing the rest: () keeps
+            none, and None turns remat off. Keeping "weights", as None does, reuses the gathered weights in the
+            backward, which costs the whole stack's unsplit weights in memory; large models leave them out, and
+            gather again.
         unroll: lax.scan's unroll, held as an int (True as n, False as 1) since jit caches compare True == 1.
             Unrolled runs faster on GPU and TPU; rolled compiles faster.
     """
@@ -503,8 +508,7 @@ class Stacked[L: Callable[..., jt.Array]](module.Module):
         def stacked(x: Any) -> Any:
             return x.replace(axes=("layers", *(x.axes or (None,) * (x.value.ndim - 1)))) if isinstance(x, module.Variable) else x
 
-        layers = jax.lax.map(make, jax.random.split(key, n))
-        self.layers = jax.tree.map(stacked, layers, is_leaf=module.is_variable)
+        self.layers = jax.tree.map(stacked, jax.lax.map(make, jax.random.split(key, n)), is_leaf=module.is_variable)
         self.n, self.remat = n, remat
         self.unroll = (n if unroll else 1) if isinstance(unroll, bool) else unroll
 

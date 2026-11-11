@@ -49,7 +49,7 @@ class PerProcess(ocp.StatefulCheckpointable):
 
 
 class Checkpoints:
-    """The checkpoints of a run, with Orbax v1's Checkpointer: saves a train state (any pytree, such as an Optimizer) and loads it back.
+    """The checkpoints of a run, with Orbax v1's Checkpointer: saves a train state (any pytree) and loads it back.
 
     Call close when done: it commits the saves in flight, which are lost if Python exits without it. An eval job
     opens the run too and calls orbax.reload to see the steps saved since.
