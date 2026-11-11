@@ -88,8 +88,8 @@ def wsd(xp: types.ModuleType, step: Count, *, peak: float, warmup: int, steps: i
 
 
 def _layers(x: module.Variable) -> int:
-    """Returns 1 if the leading axis of x is named "layers", as jm.Stacked's is, and 0 otherwise."""
-    return int(x.axes[:1] == ("layers",))
+    """Returns the number of leading axes of x named "layers": jm.Stacked names one, and each jm.Stacked around it one more."""
+    return next((i for i, a in enumerate(x.axes) if a != "layers"), len(x.axes))
 
 
 def _norm(x: jt.Array, lead: int) -> jt.Array:
@@ -290,9 +290,9 @@ class ConsistentRMS:
 class Muon(Rule):
     """Nesterov momentum, orthogonalized by Newton-Schulz (Jordan et al., 2024). The state is the momentum buffer.
 
-    wrt picks weights of two or more axes. Each is one matrix, or one per layer when its leading axis is named
-    "layers", as jm.Stacked names it. Two axes are (fan_out, fan_in), as jm.Linear stores them. More axes, as jm.Conv's
-    (*kernel, in, out), are the matrix (out, in * kernel): the last axis is the fan out.
+    wrt picks weights of two or more axes. Each is one matrix, or one per layer of its leading axes named "layers":
+    jm.Stacked names one, and each jm.Stacked around it one more. Two axes are (fan_out, fan_in), as jm.Linear stores
+    them. More axes, as jm.Conv's (*kernel, in, out), are the matrix (out, in * kernel): the last axis is the fan out.
 
     Raises:
         ValueError: wrt picks a vector or a scalar.
@@ -340,9 +340,10 @@ class Muon(Rule):
 class Hyperball(module.Module):
     """rule with each Variable held at its norm R at init, in place of weight decay (Wen et al., 2026).
 
-    A Variable whose leading axis is named "layers", as jm.Stacked names it, holds one norm per layer, as a loop over
-    the layers does. p steps lr * R along rule's direction u / |u| and returns to norm R. A Variable (or a layer of
-    one) that is zero at init stays zero: list a plain rule for it before the Hyperball.
+    A Variable holds one norm per layer of its leading axes named "layers", as a loop over the layers does: jm.Stacked
+    names one, and each jm.Stacked around it one more. p steps lr * R along rule's direction u / |u| and returns to
+    norm R. A Variable (or a layer of one) that is zero at init stays zero: list a plain rule for it before the
+    Hyperball.
 
     Raises:
         ValueError: rule has weight decay.
