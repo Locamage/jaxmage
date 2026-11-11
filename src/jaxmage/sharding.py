@@ -1,8 +1,9 @@
 """Logical axis rules, as MaxText and Flax write them: (name, mesh axes) pairs that place the weights' named axes.
 
 Layers name their weights' axes: "vocab", "embed", "mlp", "heads", "conv_in", "conv_out", and "layers" for Stacked's
-leading axis. Rules list (name, mesh axes) pairs in priority order; add pairs for other names, as a custom layer's.
-List tensor-parallel pairs before FSDP's, as (("mlp", "tp"), ("heads", "tp"), *FSDP), so that they win.
+leading axis. Rules list (name, mesh axes) pairs: FSDP for a ("data", "fsdp") mesh, TP for tensor parallelism on a
+third "tp" axis, and TP_VOCAB as TP with the vocab over ("tp", "fsdp") too. A name takes one placement: add pairs for
+other names, as a custom layer's, and build other placements from REPLICATED.
 """
 
 from typing import Any
@@ -15,6 +16,8 @@ type Rules = tuple[tuple[str, str | tuple[str, ...] | None], ...]
 
 REPLICATED: Rules = (("vocab", None), ("embed", None), ("mlp", None), ("heads", None), ("conv_in", None), ("conv_out", None), ("layers", None))
 FSDP: Rules = (*REPLICATED, ("vocab", "fsdp"), ("embed", "fsdp"), ("mlp", "fsdp"), ("heads", "fsdp"))
+TP: Rules = (*REPLICATED, ("vocab", "fsdp"), ("embed", "fsdp"), ("mlp", "tp"), ("heads", "tp"))
+TP_VOCAB: Rules = (*REPLICATED, ("vocab", ("tp", "fsdp")), ("embed", "fsdp"), ("mlp", "tp"), ("heads", "tp"))
 
 
 def mesh_axes(spec: jax.P | tuple[Any, ...]) -> tuple[str, ...]:
@@ -25,16 +28,20 @@ def mesh_axes(spec: jax.P | tuple[Any, ...]) -> tuple[str, ...]:
 def spec(names: tuple[str | None, ...], rules: Rules) -> jax.P:
     """Returns the PartitionSpec of an array whose axes are named names (None for an unnamed axis).
 
-    Each axis, from the first (major) to the last, takes the mesh axes of the first rule for its name whose mesh axes
-    no earlier axis took. A None rule only declares its name: REPLICATED declares every built-in name, and the rules
+    Each axis, from the first (major) to the last, takes the mesh axes its name's rule places it on, unless an earlier
+    axis took one of them. A None rule only declares its name: REPLICATED declares every built-in name, and the rules
     after it place them. So FSDP splits each weight's major named axis: the embedding table ("vocab", "embed") by
-    vocab, and each jm.Linear weight, stored (dout, din), by dout, which TPUs gather inside their matmuls.
+    vocab, and each jm.Linear weight, stored (dout, din), by dout, which TPUs gather inside their matmuls. TP splits
+    an up projection ("tp", "fsdp") and a down projection ("fsdp", "tp").
 
     Raises:
-        ValueError: A name has no rule.
+        ValueError: A name has no rule, or more than one rule that places it.
     """
     if missing := [n for n in names if n is not None and n not in dict(rules)]:
         raise ValueError(f"no rule for the logical axes {missing}: add (name, mesh axes) pairs for them")
+    placed = [n for n, m in rules if m is not None]
+    if twice := [n for n in dict.fromkeys(placed) if placed.count(n) > 1]:
+        raise ValueError(f"more than one placement for the logical axes {twice}: give each name one (name, mesh axes) pair, as jm.TP does")
     entries: list[str | tuple[str, ...] | None] = []
     for name in names:
         taken = set(mesh_axes(tuple(entries)))

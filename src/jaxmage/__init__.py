@@ -28,4 +28,4 @@ from jaxmage.optim import (
     wsd,
 )
 from jaxmage.runtime import global_array
-from jaxmage.sharding import FSDP, REPLICATED, Rules, spec, specs
+from jaxmage.sharding import FSDP, REPLICATED, TP, TP_VOCAB, Rules, spec, specs

@@ -11,7 +11,7 @@ gradients at large margins and at ties against float64, NaN for labels past the 
 rows against float64; LayerNorm, and BatchNorm in a shard_map, at a large mean against float64; Optimizer.grad_norm
 and Optimizer.clip against a float64 loop over the leaves that train; Muon on conv weights against float64
 Newton-Schulz on each layer's (out, in * kernel) matrix; Muon and Hyperball on a jm.Stacked against a loop over its
-layers.
+layers; the rules jm.FSDP, jm.TP and jm.TP_VOCAB against one device, with each weight's spec.
 GPU (JAX_PLATFORMS=cuda): cuDNN attention against XLA.
 TPU: an AOT compile for a v6e 2x2 slice, when libtpu is installed.
 """
@@ -276,34 +276,42 @@ def test_sharded_training_matches_one_device() -> None:
         assert opt.model.blocks.mlp.up.w.value.addressable_shards[0].data.shape[1] == 4 * DIM // shape[1]
 
 
+def weight_specs(model: GPT) -> list[jax.P]:
+    """The specs of the embedding table and of the blocks' up, gate, down, qkv and out weights."""
+    mlp, attn = model.blocks.layers.mlp, model.blocks.layers.attn
+    return [jax.typeof(w.value).sharding.spec for w in (model.embed.w, mlp.up.w, mlp.gate.w, mlp.down.w, attn.qkv.w, attn.out.w)]
+
+
 @cpu4
 def test_rules_place_fsdp_and_tensor_parallel_as_one_device() -> None:
-    """A Stacked GPT trained under jm.FSDP and under FSDP with tensor parallelism on a (data, fsdp, tp) mesh matches
-    one device, its weights split as their names and the rules say. The FSDP state loads, and reshards with
-    jm.specs, onto the tensor-parallel rules bit for bit, as does a Hyperball state, whose norms keep axes of size 1. A name with no rule raises."""
-    tp = (("mlp", "tp"), ("heads", "tp"), *jm.FSDP)
+    """A Stacked GPT trained under jm.FSDP, jm.TP and jm.TP_VOCAB on a (data, fsdp, tp) mesh matches one device, with
+    the table and each block's up, gate, down, qkv and out weights split as their names and the rules say. The FSDP
+    state loads, and reshards with jm.specs, onto jm.TP bit for bit, as does a Hyperball state, whose norms keep axes
+    of size 1. A name with no rule raises, as does a name with two placements."""
+    major, minor, table = jax.P(None, "tp", "fsdp"), jax.P(None, "fsdp", "tp"), jax.P("fsdp", None)
+    placed = {jm.FSDP: [table, *[jax.P(None, "fsdp", None)] * 5], jm.TP: [table, major, major, minor, major, minor], jm.TP_VOCAB: [jax.P(("tp", "fsdp"), None), major, major, minor, major, minor]}
     with jax.set_mesh(jax.make_mesh((1, 1), ("data", "fsdp"), devices=jax.devices()[:1])):
         want = train(jax.jit(functools.partial(init, stack=jm.Stacked))(), tokens())[0]
     curves, states = {}, {}
     with jax.set_mesh(jax.make_mesh((1, 2, 2), ("data", "fsdp", "tp"))), tempfile.TemporaryDirectory() as d:
-        for name, rules in (("fsdp", jm.FSDP), ("tp", tp)):
-            curves[name], states[name] = train(jax.jit(functools.partial(init, rules=rules, stack=jm.Stacked))(), tokens())
+        for rules in placed:
+            curves[rules], states[rules] = train(jax.jit(functools.partial(init, rules=rules, stack=jm.Stacked))(), tokens())
         ck = jm.Checkpoints(d, every=1)
-        ck.save(STEPS, states["fsdp"], force=True)
+        ck.save(STEPS, states[jm.FSDP], force=True)
         ck.close()
-        moved = (ck.load(jax.eval_shape(functools.partial(init, rules=tp, stack=jm.Stacked))), jax.reshard(states["fsdp"], jm.specs(states["fsdp"], tp)))
+        moved = (ck.load(jax.eval_shape(functools.partial(init, rules=jm.TP, stack=jm.Stacked))), jax.reshard(states[jm.FSDP], jm.specs(states[jm.FSDP], jm.TP)))
         hyperball = jax.jit(functools.partial(init, "hyperball", stack=jm.Stacked))()
-        radii = jax.reshard(hyperball, jm.specs(hyperball, tp)).state[0][1]
+        radii = jax.reshard(hyperball, jm.specs(hyperball, jm.TP)).state[0][1]
         with pytest.raises(ValueError, match=r"no rule for the logical axes \['hidden'\]"):
             jm.Linear(4, 4, jax.random.key(0), axes=("embed", "hidden"), rules=jm.FSDP)
-    for name, up, down in (("fsdp", jax.P(None, "fsdp", None), jax.P(None, "fsdp", None)), ("tp", jax.P(None, "tp", "fsdp"), jax.P(None, "fsdp", "tp"))):
-        np.testing.assert_allclose(curves[name], want, rtol=0, atol=2e-5)
-        assert jax.typeof(states[name].model.blocks.layers.mlp.up.w.value).sharding.spec == up
-        assert jax.typeof(states[name].model.blocks.layers.mlp.down.w.value).sharding.spec == down
-        assert jax.typeof(states[name].model.embed.w.value).sharding.spec == jax.P("fsdp", None)
+        with pytest.raises(ValueError, match=r"more than one placement for the logical axes \['mlp', 'heads'\]"):
+            jm.Linear(4, 4, jax.random.key(0), axes=("embed", "mlp"), rules=(("mlp", "tp"), ("heads", "tp"), *jm.FSDP))
+    for rules, specs in placed.items():
+        np.testing.assert_allclose(curves[rules], want, rtol=0, atol=2e-5)
+        assert weight_specs(states[rules].model) == specs
     for state in moved:
-        assert jax.typeof(state.model.blocks.layers.attn.qkv.w.value).sharding.spec == jax.P(None, "tp", "fsdp")
-        for a, b in zip(jax.tree.leaves(state), jax.tree.leaves(states["fsdp"])):
+        assert weight_specs(state.model) == placed[jm.TP]
+        for a, b in zip(jax.tree.leaves(state), jax.tree.leaves(states[jm.FSDP])):
             np.testing.assert_array_equal(jax.device_get(a), jax.device_get(b))
     for a, b in zip(jax.tree.leaves(radii), jax.tree.leaves(hyperball.state[0][1])):
         np.testing.assert_array_equal(jax.device_get(a), jax.device_get(b))

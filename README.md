@@ -71,16 +71,16 @@ a function.
 
 **Sharding** comes from names. Layers name their weights' axes (`Embed`'s `("vocab", "embed")`, `MLP`'s
 `("embed", "mlp")` and `("mlp", "embed")`, `Attention`'s `("embed", "heads")` and `("heads", "embed")`,
-`Stacked`'s leading `"layers"`), and `rules` maps names to mesh axes with `(name, mesh axes)` pairs in
-priority order, like MaxText's and Flax's logical axis rules: `jm.REPLICATED` by default, `jm.FSDP` for
-`("data", "fsdp")` meshes, and `(("mlp", "tp"), ("heads", "tp"), *jm.FSDP)` for tensor parallelism too
-(tensor-parallel pairs first, so they win). Each axis of a weight, major first, takes the mesh axes of the first
-rule for its name that no earlier axis took, and a `None` rule only declares its name. So `jm.FSDP` splits each
-weight's major axis: the embedding table by vocab, and each `Linear` weight, stored `(dout, din)` as in
-PyTorch, by `dout`. A name with no
-rule raises, and `jm.specs(tree, rules)` gives a tree's specs under other rules, for `jax.reshard`. Layers
-shard their outputs like their inputs, and a mesh is always required (`jax.set_mesh`). There are no
-fallbacks: an impossible layout raises JAX's error instead of quietly running slowly.
+`Stacked`'s leading `"layers"`), and `rules` maps names to mesh axes with `(name, mesh axes)` pairs, like
+MaxText's and Flax's logical axis rules: `jm.REPLICATED` by default, `jm.FSDP` for `("data", "fsdp")` meshes,
+`jm.TP` for tensor parallelism on a third `"tp"` axis, and `jm.TP_VOCAB` to split the vocab over
+`("tp", "fsdp")` too. Each axis of a weight, major first, takes its name's mesh axes unless an earlier axis took
+one of them, and a `None` rule only declares its name. So `jm.FSDP` splits each weight's major axis: the
+embedding table by vocab, and each `Linear` weight, stored `(dout, din)` as in PyTorch, by `dout`. A name with
+no rule raises, as does a name with two placements: build other placements from `jm.REPLICATED`.
+`jm.specs(tree, rules)` gives a tree's specs under other rules, for `jax.reshard`. Layers shard their outputs
+like their inputs, and a mesh is always required (`jax.set_mesh`). There are no fallbacks: an impossible layout
+raises JAX's error instead of quietly running slowly.
 
 **Precision** is `dtype` (what a layer computes in) and `param_dtype` (what it stores), both float32 by
 default. `dtype=jnp.bfloat16` gives bf16 compute with float32 weights. Norms and losses compute their
@@ -101,9 +101,9 @@ statistics in float32.
 
 **Meshes.** Use a `("data", "fsdp")` mesh and `rules=jm.FSDP`. On TPU, FSDP over the whole slice works. On
 GPU clusters, keep FSDP inside a node and data parallelism across nodes, e.g.
-`jax.make_mesh((32, 8), ("data", "fsdp"))` for 32 nodes of 8 GPUs. A third `"tp"` axis with
-`(("mlp", "tp"), ("heads", "tp"), *jm.FSDP)` gives tensor parallelism: an up projection's `(dout, din)` weight
-split `("tp", "fsdp")` and a down projection's split `("fsdp", "tp")`.
+`jax.make_mesh((32, 8), ("data", "fsdp"))` for 32 nodes of 8 GPUs. A third `"tp"` axis with `rules=jm.TP`
+gives tensor parallelism: an up projection's `(dout, din)` weight split `("tp", "fsdp")` and a down
+projection's split `("fsdp", "tp")`.
 
 **Attention kernels.** A kernel is a callable `impl(q, k, v, mask, segment_ids, kv_segment_ids, *, is_causal, scale)` of
 one device's shards, with a class attribute `layout`: `"bthk"` for `(batch, seq, heads, head_dim)`, or `"bhtk"`
