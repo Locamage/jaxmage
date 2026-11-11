@@ -588,10 +588,10 @@ def norms(opt: jm.Optimizer, where: jm.Filter) -> np.ndarray:
 def test_optimizer_sharded_matches_one_device(rule: str) -> None:
     """Each optimizer rule trains on (2, 2) and (1, 4) meshes as on one device.
 
-    (1, 4) splits the 2 stacked layers 4 ways: Muon pads them to 4 to orthogonalize. Muon's iterations run in float32
-    here, as bfloat16 ones turn the meshes' different sums into differences of 1e-3. hyperball_adamw also trains the
-    final norm's scale vector; Hyperball keeps the norm of every matrix and vector it trains. (Hyperball over the tied
-    embedding would hold the logits' scale down.)
+    On (1, 4), 4 devices split each weight: Muon pads the 2 layers' matrices to 4, one whole matrix for each device.
+    Muon's iterations run in float32 here, as bfloat16 ones turn the meshes' different sums into differences of 1e-3.
+    hyperball_adamw also trains the final norm's scale vector; Hyperball keeps the norm of every matrix and vector it
+    trains. (Hyperball over the tied embedding would hold the logits' scale down.)
     """
     curves, where = {}, {"hyperball": "blocks/.*/w", "hyperball_adamw": "blocks/.*/w|norm/scale"}.get(rule, jm.Param)
     for shape in ((1, 1), (2, 2), (1, 4)):
@@ -785,12 +785,12 @@ def temp_bytes(state: Callable[[], jm.Optimizer]) -> int:
 def test_stacked_matches_manual_scan() -> None:
     """jm.Stacked trains as GPT's own vmap and scan, rolled and unrolled, and its remat saves memory in both.
 
-    Rolled, with AdamW: without remat, keeping only the matmuls' outputs, and keeping nothing, which compiles a step
-    (of a bigger batch) with less temporary memory than no remat. Unrolled with unroll=True, with Muon, after the
-    rolled run in one process: jit caches compare True == 1, so the two differ in unroll alone, and the unrolled run
-    compiles with fewer loops only since True is held as the trip count. Unrolled, remat still saves memory: with no
-    loop around the recomputation, Stacked keeps the checkpoint's prevent_cse, so XLA does not merge it into the
-    forward pass.
+    Rolled, with AdamW: without remat, keeping the outputs of the matmuls and of attention, and keeping nothing,
+    which compiles a step (of a bigger batch) with less temporary memory than no remat. Unrolled with unroll=True,
+    with Muon, after the rolled run in one process: jit caches compare True == 1, so the two differ in unroll alone,
+    and the unrolled run compiles with fewer loops only since True is held as the trip count. Unrolled, remat still
+    saves memory: with no loop around the recomputation, Stacked keeps the checkpoint's prevent_cse, so XLA does not
+    merge it into the forward pass.
     """
     names = ("qkv", "context", "out_proj", "mlp_up", "mlp_gate", "mlp_down")
     batch = jax.ShapeDtypeStruct((BATCH, SEQ + 1), jnp.int32, sharding=jax.P(("data", "fsdp")))
@@ -1153,8 +1153,8 @@ def test_manual_fsdp_in_shard_map_trains_as_explicit() -> None:
 
     Each Stacked layer gathers its shards, tagged "weights" so remat keeps them and the backward gathers nothing again;
     the tied embedding is gathered whole; the user psums each grad over the axes its weight was not gathered on and
-    divides by the device count; update runs after the shard_map. The weights of bf16 layers are gathered in float32,
-    which the layers cast after.
+    divides by the device count; update runs after the shard_map. In the StableHLO, the weights of bf16 layers are
+    gathered in float32, and the layers cast them after: a backend can move the cast before the gather, as TPU does.
     """
     with jax.set_mesh(mesh()):
         batches = tokens()

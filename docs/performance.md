@@ -1,8 +1,8 @@
 # Performance
 
-This page tells you which settings and choices make training fast. The results come from an H100 NVL and a TPU v4-8
-with JAX 0.12 (November 2026). "GPT base" is a model with 12 layers, dim 1024, vocab 32768, sequence 1024 and batch 8.
-It uses bf16 compute and float32 parameters.
+This page tells you which settings and choices make training fast. The results come from an H100 NVL, a TPU v4-8
+and TPU v6e slices with JAX 0.12 (November 2026). "GPT base" is a model with 12 layers, dim 1024, vocab 32768,
+sequence 1024 and batch 8. It uses bf16 compute and float32 parameters.
 
 ## Settings
 
@@ -40,9 +40,7 @@ Do not use these settings:
 
 - **Attention.** Use a kernel: `Attention(impl=jm.attention.Xla("cudnn"))` on GPU, and `jm.attention.Splash()` on
   TPU. The default `Xla()` keeps the full attention scores in memory. On GPT base, cuDNN decreases the step from
-  73.3 ms to 52.8 ms and the memory from 14.8 GB to 5.1 GB. You can also give your own kernel: a frozen dataclass
-  with a `layout` class attribute and a call `impl(q, k, v, mask, segment_ids, kv_segment_ids, *, is_causal, scale)`.
-  `Attention` runs it on the shard of each device.
+  73.3 ms to 52.8 ms and the memory from 14.8 GB to 5.1 GB.
 - **Scan.** Use `Stacked(..., unroll=True)` for the fastest step. A rolled scan compiles faster and uses less
   memory. With the `minimal` remat, a rolled scan is as fast as an unrolled scan. Do not unroll part of the scan:
   `unroll=2` to 8 is slower than both.
@@ -55,26 +53,21 @@ Do not use these settings:
 
   An unrolled scan compiles more slowly: approximately 0.1 s more for each layer on GPU, and 1.2 s more on TPU.
   For example, 48 layers on a TPU v6e compile in 6.6 s rolled and 64.7 s unrolled.
-- **Remat.** `Stacked(remat=names)` keeps the named values for the backward pass and calculates the other values
-  again. The `minimal` names are `("qkv", "out_proj", "mlp_up", "mlp_gate", "mlp_down")`: the matmul outputs.
-  `remat=None` also keeps the gathered weights of each layer (`"weights"`). For large models, do not keep these
-  weights. The backward pass then gathers them again.
+- **Remat.** The `minimal` names are `("qkv", "out_proj", "mlp_up", "mlp_gate", "mlp_down")`: the matmul outputs.
+  The default `remat=None` keeps all values, including `"weights"`, the gathered weights of each layer. For large
+  models, give names without `"weights"`. The backward pass then gathers the weights again.
 - **Loss.** Give the head weight to the loss: `jm.cross_entropy(x, labels, weight)`. Do not make the logits
-  yourself. The loss never keeps all of the logits in memory. For vocab 50304 and 16k rows, the time decreases from
-  20.8 ms to 16.1 ms and the memory from 6.6 GB to 0.7 GB. Use the default `chunk`. Larger chunks give less than
-  1% in a full step and use more memory. To divide the memory of the gathered head weight, split the vocab over a
-  tensor-parallel axis: set `jm.rules(jm.TP_VOCAB)`. It lists that axis first, as `("vocab", ("tp", "fsdp"))`. The
-  other order adds a permute of the weight.
+  yourself. For vocab 50304 and 16k rows, the time decreases from 20.8 ms to 16.1 ms and the memory from 6.6 GB to
+  0.7 GB. Use the default `chunk`. Larger chunks give less than 1% in a full step and use more memory. To divide
+  the memory of the gathered head weight, split the vocab over a tensor-parallel axis: set
+  `jm.rules(jm.TP_VOCAB)`. It lists that axis first, as `("vocab", ("tp", "fsdp"))`. The other order adds a
+  permute of the weight.
 - **Precision.** Set `dtype=jnp.bfloat16` and keep `param_dtype` as float32. The norms, softmaxes and losses
   calculate in float32.
 - **Sharding.** Set `jm.rules(jm.FSDP)` next to `jax.set_mesh`. For tensor parallelism, set `jm.rules(jm.TP)`.
-  Give each name one placement: two placements for one name raise an error. A vocab-sharded `Embed` sends ids and rows, not the
-  table. On 256 TPU v6e chips with a vocab of 128k, it sends 34 MB of all-to-alls. Without it, the step gathers
-  525 MB and all-reduces a 1.05 GB gradient.
-- **Muon.** Give Muon the weight matrices, for example `wrt="blocks/.*/w"`. Muon makes one matrix for each
-  layer of a `Stacked`. It makes the matrix `(out, in × kernel)` from a conv weight. Muon raises an error for a
-  vector: give the vectors to AdamW. Train the embedding with AdamW, because its norm sets the scale of the
-  logits. To hold each weight of each layer at its initial norm in place of weight decay, use `jm.Hyperball`.
+- **Muon.** Give Muon the weight matrices, for example `wrt="blocks/.*/w"`, and give the vectors to AdamW. Also
+  train the embedding with AdamW, because its norm sets the scale of the logits. To hold each weight of each
+  layer at its initial norm in place of weight decay, use `jm.Hyperball`.
 - **Gated MLP.** The gate and up projections are two matmuls, so Muon orthogonalizes them as two matrices. One
   fused matmul was up to 5% slower on GPU and on TPU.
 - **Host-bound steps (small models).** Add `--xla_gpu_enable_command_buffer=+WHILE
@@ -87,8 +80,8 @@ Do not use these settings:
   are the `act` of `MLP`, the `lr_scale` of Muon, a function `wrt` and an attention `impl`. A lambda or a
   `functools.partial` is equal only to itself. When you make the state again (by a restore or `jax.eval_shape`),
   the step compiles again.
-- **Threads.** `jax.set_mesh` applies to one thread. In other threads, run your code inside
-  `with jax.set_mesh(mesh):`.
+- **Threads.** `jax.set_mesh` and `jm.rules` apply to one thread. In other threads, set the mesh and the rules
+  again.
 - **Checkpoints.** Calculate `every` from the step time. For example, a save every 10 minutes at 330 ms for each
   step is `every=1800`. Each process does this check alone, in 46 µs. Do not use a time interval: then each process
   waits for the coordinator at each step. This wait is approximately 1 ms, which is 74% of a host-bound step. For

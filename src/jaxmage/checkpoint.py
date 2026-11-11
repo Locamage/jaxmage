@@ -18,6 +18,9 @@ class PerProcess(ocp.StatefulCheckpointable):
     Each process writes and reads data/process_{i}-of-{n}.json, the layout of Grain's iterators. The value is taken
     when save is called.
 
+    Attributes:
+        value: This process's JSON value: what save writes, and what load read.
+
     Raises:
         FileNotFoundError: On load, if this process's file is missing: the process count changed, or the data was not
             saved as a PerProcess.
@@ -60,7 +63,8 @@ class Checkpoints:
             for why there is no time-based interval).
         max_to_keep: How many of the latest checkpoints stay.
         keep_every: Also keep for good the checkpoints of steps that are multiples of this, or None for none.
-        step_digits: Name the step folders with this many digits, zero-padded (000012), or None for plain numbers.
+        step_digits: Name the step folders with this many digits, zero-padded (000012), so that they sort as text, or
+            None for plain numbers.
             Every job that opens the run must give the same value: with another, it finds no checkpoints.
         cleanup_tmp: Delete the tmp folders of saves that never committed. Orbax starts this on opening and finishes it
             before the first save. Set it in the training job only: a job that only reads, such as an eval job, must
@@ -143,7 +147,7 @@ class Checkpoints:
         return self.orbax.load_checkpointables(found.step, {"data": into})["data"]
 
     def metadata(self, step: int | None = None) -> dict[str, Any] | None:
-        """Returns the metadata dict saved with the latest checkpoint (or step's), or None if there is none."""
+        """Returns the latest checkpoint's (or step's) metadata dict, without loading arrays, or None if there is none."""
         found = self._find(step)
         return None if found is None else cast(dict[str, Any] | None, found.custom_metadata or None)
 

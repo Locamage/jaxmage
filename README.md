@@ -2,7 +2,7 @@
 
 A small JAX library for training neural networks, from one GPU to a few hundred TPU or GPU devices.
 Models are plain dataclass pytrees, sharding is plain `jax.set_mesh` and logical axis rules, and there are
-no wrapper types between you and JAX. It's 985 lines of code (not counting docstrings, comments and blank lines),
+no wrapper types between you and JAX. It's 1,032 lines of code (not counting docstrings, comments and blank lines),
 against 6,650 for Flax Linen, 17,905 for Flax NNX, 8,601 for Equinox, 10,321 for Haliax and 64,074 for Levanter.
 
 ## Install
@@ -96,9 +96,9 @@ statistics in float32.
 | | |
 |---|---|
 | Layers | `Linear`, `Embed`, `Conv`, `LayerNorm`, `RMSNorm`, `BatchNorm`, `MLP` (optionally gated), `Dropout`, `Attention`, `Block`, `Stacked`, rotary embeddings |
-| Attention kernels | `jm.attention.Xla()` (or `Xla("cudnn")` on GPU), `Splash()` on TPU, or any function of your own |
+| Attention kernels | `jm.attention.Xla()` (or `Xla("cudnn")` on GPU), `Splash()` on TPU, or a kernel of your own |
 | Losses | `cross_entropy` and `sigmoid_cross_entropy`, from logits or fused with the matmul that makes them |
-| Optimizers | `SGD`, `AdamW`, `Muon`, and `Hyperball` around any of them; gradient clipping and accumulation |
+| Optimizers | `SGD`, `AdamW`, `Muon`, and `Hyperball` around any of them; `Optimizer.clip` and `accumulate` for gradient clipping and accumulation |
 | Schedules | `constant`, `linear`, `warmup_cosine`, `wsd`, each usable in a jitted step and on the host |
 | Training | `Checkpoints` (Orbax, local or `gs://`), `Logger` with `Print` and `WandB` sinks, preemption handling |
 
@@ -180,11 +180,12 @@ against 226 ms and 16.8 GB for building the logits. With 2M tokens on 256 TPU v6
 per chip.
 
 **Muon and Hyperball.** Muon orthogonalizes each matrix's momentum update with Newton–Schulz
-(`bias_correction=True` gives optax's debiased mean momentum, to rounding). jaxmage
-runs it in float32 and sends whole matrices to the devices that split them, so the work is spread
-out rather than repeated. A leading axis named `"layers"`, as `Stacked` names it, gives one matrix per layer.
-A `Stacked` inside a `Stacked` names two such axes, and gives one matrix per inner layer. A weight with more
-axes, such as a conv's `(*kernel, in, out)`, is the matrix `(out, in × kernel)`. Muon raises on a vector: list a
+(`bias_correction=True` gives optax's debiased mean momentum, to rounding). Newton–Schulz runs in the rule's
+`dtype`. The default is float32. `dtype=jnp.bfloat16` is faster and less accurate. jaxmage sends whole matrices
+to the devices that split them, so the work is spread out rather than repeated. A leading axis named `"layers"`,
+as `Stacked` names it, gives one matrix per layer. A `Stacked` inside a `Stacked` names two such axes, and gives
+one matrix per inner layer. A weight with more axes, such as a conv's `(*kernel, in, out)`, is the matrix
+`(out, in × kernel)`. Muon raises on a vector: list a
 rule for it, such as AdamW, first. Hyperball (Wen et al., 2026) wraps any rule and holds each Variable, or each
 layer of a stacked one, at its initial norm in place of weight decay:
 
@@ -204,16 +205,6 @@ they are with `jm.Frozen(wrt=...)`, listed before any rule that would also pick 
 a rule per group: `jm.AdamW(lr, wd=0.1, wrt="blocks/.*/w")` then `jm.AdamW(lr, wrt=jm.Param)` decays only
 the blocks' weight matrices. Hyperball keeps a zero-initialized matrix at zero, so list a plain rule for one,
 such as a zero-initialized output projection, before the Hyperball.
-
-**Gradient clipping.** `opt.update(opt.clip(grads, 1.0))` scales the grads so that `opt.grad_norm(grads)` is
-at most 1. That norm counts the Variables that train: not those of `jm.Frozen`, nor those no rule picks, such
-as BatchNorm's statistics. For a plain tree, `jm.clip_grad_norm` and `jm.grad_norm` count every floating leaf.
-
-**Gradient accumulation.** `jm.accumulate(jax.value_and_grad(loss), steps, weight=...)` runs microbatches
-one at a time. Pass `weight` (the number of labels in a microbatch) when the loss masks labels, so the
-result is the mean over the whole batch rather than a mean of means. Call it with a key, as
-`jm.accumulate(grad, 2)(model, batch, key)`, and `loss` gets `jax.random.fold_in(key, i)` for microbatch
-`i`, so each microbatch has its own dropout masks.
 
 **Randomness.** Keys are explicit, as in Equinox: layers take a `key` to initialize, and `Dropout` takes
 one per call while training (`model.train(False)` needs none). `Stacked` splits a call's key into one per
@@ -279,8 +270,9 @@ opt, loss = manual_step(opt, x, y)
 - In a `Stacked`, gather inside each layer instead, so only one layer's weights are whole at a time: wrap
   each layer in a module that keeps its weights' `jax.typeof(w).sharding.spec` from when it was made and
   gathers them when called, as `Gathered` in [tests/test_e2e.py](tests/test_e2e.py) does.
-  `remat=(..., "weights")` makes the backward reuse the gathered weights. The gathers and the gradients'
-  reduce-scatters stay float32, and each layer casts its weights after the gather.
+  `remat=(..., "weights")` makes the backward reuse the gathered weights. The gathers run in the weights'
+  `param_dtype`, and each layer casts its weights after the gather. On TPU, XLA moves the cast before the gather,
+  so the gathers and the gradient reductions run in the compute dtype.
 - `BatchNorm(axis_name=AXES)` makes its statistics the whole batch's.
 - Fold `jax.lax.axis_index(AXES)` into Dropout keys, so devices draw different masks.
 - With masked labels, average the sums, not the means: `psum(mean * count) / psum(count)`.
@@ -327,36 +319,21 @@ exits without it, after an uncaught exception too, hangs on Orbax's commit threa
 To keep at most N checkpoints over a run of T steps (exactly N when N divides T), use `every=ceil(T / N)` and
 `keep_every=every`, and save with `force=True` at the last step.
 
-- `step_digits=6` names the step folders `000012`, so tools that sort them as text see them in order. Every job
-  that opens the run must give the same `step_digits`: with another value, it finds no checkpoints.
-- `cleanup_tmp=True` deletes the tmp folders of saves that never committed, before the first save. Set it in
-  the training job only. A job that only reads, such as an eval job, must leave it False: it would delete the
-  saves that the training job has in flight.
-- `data` is your input pipeline's state. Give one of these:
-  - a JSON value, such as the number of samples read, which the primary process writes;
-  - `jm.PerProcess(value)`, a JSON value per process, such as each host's cursor in a multi-host job. Each
-    process writes its own, and `data(into=jm.PerProcess()).value` gives this process's value back. With
-    another number of processes, it raises an error that names the missing file;
-  - a Grain iterator, whose state each process writes, and `data(into=iterator)` restores in place.
+`save` saves at a preemption by itself, and JAX's `multihost_utils.reached_preemption_sync_point(step)`
+says when to stop: it is True once `jax.distributed`'s preemption service has caught SIGTERM, at the same
+step on every process. Call `jax.distributed.initialize()` yourself, as your cluster needs, before
+`jax.set_mesh`; without it the sync point is never reached. A process that calls `close()` after an error
+commits its in-flight save, then waits at `jax.distributed`'s shutdown barrier for the others, up to
+`shutdown_timeout_seconds` (300 by default): lower it in `initialize` for crashed hosts to exit sooner.
 
-  Load the data before the state, so the loader starts while the model loads.
-- `metadata` is a dict of JSON values, written by the primary process; `metadata(step)` reads it without
-  loading arrays, and is None when there is none.
-- `save` saves at a preemption by itself, and JAX's `multihost_utils.reached_preemption_sync_point(step)`
-  says when to stop: it is True once `jax.distributed`'s preemption service has caught SIGTERM, at the same
-  step on every process. Call `jax.distributed.initialize()` yourself, as your cluster needs, before
-  `jax.set_mesh`; without it the sync point is never reached. A process that calls `close()` after an error
-  commits its in-flight save, then waits at `jax.distributed`'s shutdown barrier for the others, up to
-  `shutdown_timeout_seconds` (300 by default): lower it in `initialize` for crashed hosts to exit sooner.
-- Fine-tuning reads a saved Optimizer's weights into a new model's shape with `partial=True`; the weights the
-  checkpoint lacks, as a new head, come back as `jax.ShapeDtypeStruct`s, so keep the model's own:
+To fine-tune, load a saved Optimizer's weights into the new model's shape with `partial=True`. Weights that the
+checkpoint does not have, such as a new head, come back as `jax.ShapeDtypeStruct`s. Keep the new model's values
+for them:
 
-  ```python
-  saved = ckpt.load({"model": jax.eval_shape(lambda: model)}, partial=True)["model"]
-  model = jax.tree.map(lambda s, m: m if isinstance(s, jax.ShapeDtypeStruct) else s, saved, model)
-  ```
-- An eval job opens the same directory with `jm.Checkpoints` and calls `orbax.reload()` to see the steps saved
-  since, then `load`s them.
+```python
+saved = ckpt.load({"model": jax.eval_shape(lambda: model)}, partial=True)["model"]
+model = jax.tree.map(lambda s, m: m if isinstance(s, jax.ShapeDtypeStruct) else s, saved, model)
+```
 
 Directories are absolute paths or `gs://` URLs. For `gs://`, install `jaxmage[gcs]` (gcsfs), unless
 TensorFlow is installed: epath then goes through its `gfile`, or through gcsfs with `EPATH_USE_TF=false`.
@@ -379,11 +356,11 @@ TensorFlow is installed: epath then goes through its `gfile`, or through gcsfs w
 ## Limitations
 
 - Attention needs whole sequences on each device: there's no context parallelism yet.
-- `Embed`'s `dim` must divide the number of devices its table is split over.
+- `Embed`'s `dim` must be divisible by the number of devices that its table is split over.
 - Muon and Hyperball take a leading axis as layers only when it is named `"layers"`. `Stacked` names it on every
   Variable. Name it yourself on a model you stack by hand (`jax.vmap(make)(keys)`). If you do not, Muon takes the
   stack as one conv weight, and Hyperball holds one norm for it.
-- No `s3://`: Orbax (0.12.9) builds TensorStore's array storage only for local paths and `gs://`, and
+- No `s3://`: Orbax (0.12.8) builds TensorStore's array storage only for local paths and `gs://`, and
   TensorFlow's `gfile` has no S3 either. Checkpoint to GCS or to a shared filesystem.
 - Type checkers give a `Module` subclass without an `__init__` a dataclass `__init__` of every field, though
   it keeps its parent's.
@@ -397,13 +374,13 @@ TensorFlow is installed: epath then goes through its `gfile`, or through gcsfs w
 uv sync --group dev                 # or dev-gpu / dev-tpu
 uv run pytest -q tests              # CPU, as 4 devices
 JAX_PLATFORMS=cuda uv run pytest -q tests -k cudnn
-uv run ruff check . && uv run ty check && uv run pyrefly check
+uv run ruff format --check . && uv run ruff check . && uv run ty check && uv run pyrefly check
 ```
 
 The tests are end-to-end training runs, each compared against a reference: sharded against one device,
-fused losses against plain logits, accumulated against full batches. CI runs the CPU tests and the linters
-on every push; the GPU tests need a GPU, and the TPU tests, which compile for a v6e slice ahead of time,
-need only `libtpu`. `examples/gpt.py` (Tiny Shakespeare) and `examples/mnist.py` are
+fused losses against plain logits, accumulated against full batches. CI runs the CPU tests and the linters on
+each push to master and on each pull request. The GPU tests need a GPU. The TPU tests compile for a v6e slice
+ahead of time, so they need only `libtpu`. `examples/gpt.py` (Tiny Shakespeare) and `examples/mnist.py` are
 complete training scripts.
 
 ## License
