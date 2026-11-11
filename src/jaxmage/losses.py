@@ -1,4 +1,9 @@
-"""Softmax and sigmoid cross-entropy, from logits or fused with the matmul that makes them."""
+"""Softmax and sigmoid cross-entropy, from logits or fused with the matmul that makes them.
+
+The softmax loss of class ids is that of "A Fix for Softmax and Cross-Entropy" (Barron, Gnanapragasam and Tschannen,
+arXiv:2610.31642): it never adds 1 to the small sum of the other classes, so the loss and the gradient stay accurate
+when the target's logit is far above the others, where the standard form rounds both to 0 (Softmax Collapse).
+"""
 
 import math
 
@@ -9,19 +14,42 @@ import jaxtyping as jt
 from jaxmage import sharding
 
 
+def softmax_loss(z: jt.Float[jt.Array, "*rows vocab"], hot: jt.Bool[jt.Array, "*rows vocab"], z_loss: float) -> tuple[jt.Array, jt.Array]:
+    """Returns each row's lse - z[target] + z_loss * lse^2 and its gradient to z, for float32 z and the target's mask hot.
+
+    Both are accurate at any margin of the target over the other logits, and without z_loss each row of the gradient
+    sums to zero, up to rounding (arXiv:2610.31642). With top the largest logit and b = top - z[target], the sum s of
+    exp(z - top) leaves the target out, so the loss is b + log1p(s + expm1(-b)), and the target's gradient is -s over
+    1 + s + expm1(-b). A row with no target takes b = 0, so it stays finite. The where that does so, unlike a maximum,
+    passes the whole gradient at b = 0, where the target ties the largest logit.
+    """
+    top, target = jnp.max(z, axis=-1), jnp.sum(jnp.where(hot, z, 0.0), axis=-1)
+    b = jnp.where(top >= target, top - target, 0.0)
+    e = jnp.where(hot, 0.0, jnp.exp(z - top[..., None]))
+    s = jnp.sum(e, axis=-1)
+    rest = s + jnp.expm1(-b)
+    loss = b + jnp.log1p(rest)
+    lse = target + loss
+    k = 2.0 * z_loss * lse
+    g = jnp.where(hot, ((k * jnp.exp(-b) - s) / (1.0 + rest))[..., None], e * ((1.0 + k) / (1.0 + rest))[..., None])
+    return loss + z_loss * jnp.square(lse), g
+
+
 def fused_cross_entropy(x: jt.Array, w: jt.Array, labels: jt.Array, mask: jt.Array, *, sigmoid: bool = False, z_loss: float = 0.0, chunk: int | None = None) -> jt.Array:
     """Returns the summed cross-entropy of the logits x w^T over the rows where mask, and never makes all the logits.
 
     w is gathered, except over the mesh axes that split only its columns (a tensor-parallel vocab). Then each device
     makes the logits of its own rows and their gradients, chunk rows at a time, in the forward pass. The gradients
-    stay partial sums on each device (unreduced) until after the last chunk, where one reduction sums each.
+    stay partial sums on each device (unreduced) until after the last chunk, where one reduction sums each. The softmax
+    loss and gradients are accurate at any margin of the label's logit over the others (see softmax_loss).
 
     Args:
         x: The features, (..., dim).
         w: The weight, (cols, dim).
         labels: The class id of each row of x. It does not mask or check them: cross_entropy and sigmoid_cross_entropy do.
         mask: The rows that count.
-        sigmoid: Sigmoid cross-entropy over all columns, with labels the positive column, in place of softmax.
+        sigmoid: Sigmoid cross-entropy over all columns, with labels the positive column, in place of softmax:
+            softplus(-z) at the positive column and softplus(z) at the others, which is accurate at any logit.
         z_loss: The weight of lse^2, for softmax.
         chunk: The most rows per device per step, 2048 if None. A bigger chunk is faster and holds more float32 logits.
 
@@ -57,12 +85,11 @@ def fused_cross_entropy(x: jt.Array, w: jt.Array, labels: jt.Array, mask: jt.Arr
             z = jnp.dot(xc, whole.T, preferred_element_type=jnp.float32, out_sharding=jax.P(rows, vocab))
             hot = yc[:, None] == ids
             if sigmoid:
-                loss, g = jnp.sum(jax.nn.softplus(z) - z * hot, axis=-1), jax.nn.sigmoid(z)
+                away = jnp.where(hot, -z, z)
+                loss, g = jnp.sum(jax.nn.softplus(away), axis=-1), jnp.where(hot, -1.0, 1.0) * jax.nn.sigmoid(away)
             else:
-                lse = jax.nn.logsumexp(z, axis=-1)
-                loss = lse - jnp.sum(jnp.where(hot, z, 0.0), axis=-1) + z_loss * jnp.square(lse)
-                g = jnp.exp(z - lse[:, None]) * (1.0 + 2.0 * z_loss * lse)[:, None]
-            dl = jnp.where(mc[:, None], g - hot, 0.0).astype(x.dtype)
+                loss, g = softmax_loss(z, hot, z_loss)
+            dl = jnp.where(mc[:, None], g, 0.0).astype(x.dtype)
             dw = dw + jnp.dot(dl.T, xc, preferred_element_type=jnp.float32, out_sharding=jax.P(vocab, None, unreduced=set(rows)))
             dx = jnp.dot(dl, whole, preferred_element_type=jnp.float32, out_sharding=jax.P(rows, None, unreduced=set(vocab or ())))
             return (dw, total + jnp.sum(jnp.where(mc, loss, 0.0))), dx
@@ -97,7 +124,10 @@ def cross_entropy(
     """Returns the mean of lse - logits[label] + z_loss * lse^2 over the positions where mask, in float32.
 
     Given weight, the loss never makes all the logits (see fused_cross_entropy). This is the LLM loss with weight the
-    unembedding, and the CLIP loss with weight the embeddings of the other tower.
+    unembedding, and the CLIP loss with weight the embeddings of the other tower. With class ids, the loss and its
+    gradient are accurate at any margin of the label's logit over the others, and without z_loss the gradient of each
+    position sums to zero over the classes, up to rounding (see softmax_loss); with target probabilities it is the
+    standard form.
 
     Args:
         logits: The logits or, given weight, the features x, whose logits are x weight^T.
@@ -126,9 +156,11 @@ def cross_entropy(
     if weight is not None:
         return fused_cross_entropy(logits, weight, labels, m, z_loss=z_loss, chunk=chunk) / count + invalid
     lf = logits.astype(jnp.float32)
+    if not soft:
+        loss = softmax_loss(lf, jax.nn.one_hot(labels, vocab, dtype=bool, out_sharding=spec), z_loss)[0]
+        return jnp.sum(jnp.where(m, loss, 0.0)) / count + invalid
     lse = jax.nn.logsumexp(lf, axis=-1)
-    target = labels if soft else jax.nn.one_hot(labels, vocab, out_sharding=spec)
-    loss = lse - jnp.sum(lf * target, axis=-1) + z_loss * jnp.square(lse)
+    loss = lse - jnp.sum(lf * labels, axis=-1) + z_loss * jnp.square(lse)
     return jnp.sum(jnp.where(m, loss, 0.0)) / count + invalid
 
 
@@ -144,7 +176,9 @@ def sigmoid_cross_entropy(
     """Returns the mean of softplus(logits) - labels * logits over the positions where mask, in float32.
 
     Given weight, the loss never makes all the logits (see fused_cross_entropy). This is the SigLIP loss: the sum over
-    the columns of each row, averaged over the rows.
+    the columns of each row, averaged over the rows. It is computed as labels * softplus(-logits) + (1 - labels) *
+    softplus(logits), so the loss and its gradient stay accurate when a logit is far on its label's side, where
+    softplus(logits) - logits rounds to 0.
 
     Args:
         logits: The logits or, given weight, the features x, whose logits are x weight^T.
@@ -162,5 +196,5 @@ def sigmoid_cross_entropy(
         labels = labels.astype(jnp.int32)
         invalid = jnp.where(jnp.any(m & (labels >= weight.shape[0])), jnp.nan, 0.0)
         return fused_cross_entropy(logits, weight, labels, m, sigmoid=True, chunk=chunk) / count + invalid
-    z = logits.astype(jnp.float32)
-    return jnp.sum(jnp.where(m, jax.nn.softplus(z) - labels.astype(jnp.float32) * z, 0.0)) / count
+    z, y = logits.astype(jnp.float32), labels.astype(jnp.float32)
+    return jnp.sum(jnp.where(m, y * jax.nn.softplus(-z) + (1.0 - y) * jax.nn.softplus(z), 0.0)) / count

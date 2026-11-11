@@ -3,7 +3,7 @@
 CPU (4 host devices): sharded meshes against one device, resuming from a checkpoint halfway; gradient
 accumulation against the full batch, with integer leaves and outputs; unrolled scans against rolled; SGD, AdamW and Muon (with consistent RMS) against optax; a state made again on a step compiled ahead; each optimizer sharded; the losses, ignored labels and attention masks against plain JAX or masks; packed sequences against
 one per row; a kernel of the user's, also head-major (layout "bhtk"), against Xla; CLIP and SigLIP losses against dense logits; float32 Newton-Schulz against float64 and optax (on any backend); attention given separate q, k and v against the fused projection; a vision model with cross-attention pooling; bf16 against
-float32; fine-tuning from a checkpoint; logging. GPU (JAX_PLATFORMS=cuda): cuDNN attention against XLA.
+float32; fine-tuning from a checkpoint; logging; the losses' values and gradients at large margins and at ties against float64. GPU (JAX_PLATFORMS=cuda): cuDNN attention against XLA.
 TPU: an AOT compile for a v6e 2x2 slice, when libtpu is installed.
 """
 
@@ -1254,6 +1254,100 @@ def test_contrastive_matches_dense(losses: tuple[Callable[..., jax.Array], Loss]
     assert want[-4:].mean() < 0.8 * want[:4].mean()
     for got in curves.values():
         np.testing.assert_allclose(got, want, rtol=0, atol=1e-5)
+
+
+def standard(z: jax.Array, t: jax.Array, z_loss: float) -> jax.Array:
+    """The standard softmax cross-entropy: the reference, in float64."""
+    lse = jax.nn.logsumexp(z, axis=-1)
+    return jnp.mean(lse - jnp.take_along_axis(z, t[:, None], axis=-1)[:, 0] + z_loss * jnp.square(lse))
+
+
+def standard_sigmoid(z: jax.Array, t: jax.Array) -> jax.Array:
+    """The sigmoid cross-entropy summed over each row's columns: the reference, in float64."""
+    return plain_sigmoid(z, jax.nn.one_hot(t, z.shape[-1])) * z.shape[-1]
+
+
+def logits_softmax(z: jax.Array, t: jax.Array, z_loss: float) -> jax.Array:
+    return jm.cross_entropy(z, t, z_loss=z_loss)
+
+
+def identity_softmax(z: jax.Array, t: jax.Array, z_loss: float) -> jax.Array:
+    """The fused loss with the identity as its weight, so the features are the logits. Chunks of 5 rows."""
+    return jm.cross_entropy(z, t, jnp.eye(z.shape[-1]), z_loss=z_loss, chunk=5)
+
+
+def logits_sigmoid(z: jax.Array, t: jax.Array) -> jax.Array:
+    return jm.sigmoid_cross_entropy(z, jax.nn.one_hot(t, z.shape[-1])) * z.shape[-1]
+
+
+def identity_sigmoid(z: jax.Array, t: jax.Array) -> jax.Array:
+    return jm.sigmoid_cross_entropy(z, t, jnp.eye(z.shape[-1]), chunk=5)
+
+
+def on_meshes(loss: Callable[..., jax.Array], *args: np.ndarray) -> list[tuple[np.ndarray, np.ndarray]]:
+    """The loss and its gradient to its first argument, on one device and on four."""
+    out = []
+    for shape in ((1, 1), (2, 2)):
+        with jax.set_mesh(jax.make_mesh(shape, ("data", "fsdp"), devices=jax.devices()[: math.prod(shape)])):
+            value, grad = jax.jit(jax.value_and_grad(loss))(*jm.global_array(args))
+            out.append((np.asarray(value), np.asarray(grad)))
+    return out
+
+
+def assert_matches_float64(loss: Callable[..., jax.Array], reference: Callable[..., jax.Array]) -> None:
+    """The float32 loss, on one device and on four, is within 1e-6 (relative) of the float64 reference's, and each
+    element of its gradient within 2e-5. 32 rows of 24 logits: row 0's are all equal, row 1's label ties its largest
+    logit, and in the last 16 the label's logit is 2 to 16 above the others."""
+    r = np.random.default_rng(0)
+    z, t = (3 * r.standard_normal((32, 24))).astype(np.float32), r.integers(0, 24, 32).astype(np.int32)
+    z[0], z[1, t[1]] = 0.0, z[1].max()
+    z[np.arange(16, 32), t[16:]] = z[16:].max(axis=-1) + np.linspace(2, 16, 16, dtype=np.float32)
+    with jax.enable_x64(True):
+        want = jax.value_and_grad(reference)(jnp.asarray(z, jnp.float64), jnp.asarray(t))
+    for value, grad in on_meshes(loss, z, t):
+        np.testing.assert_allclose(value, want[0], rtol=1e-6)
+        np.testing.assert_allclose(grad, want[1], rtol=2e-5)
+
+
+@cpu4
+@pytest.mark.parametrize("loss", [logits_softmax, identity_softmax])
+@pytest.mark.parametrize("z_loss", [0.0, 0.01])
+def test_cross_entropy_is_accurate_at_any_margin(loss: Callable[..., jax.Array], z_loss: float) -> None:
+    """Softmax Collapse ("A Fix for Softmax and Cross-Entropy", arXiv:2610.31642): at large margins the standard
+    float32 form rounds the label's gradient to 0. The loss, from logits and fused, with and without z_loss, matches
+    float64 there, and at ties with the largest logit, where a max splits its gradient."""
+
+    def got(z: jax.Array, t: jax.Array) -> jax.Array:
+        return loss(z, t, z_loss)
+
+    def want(z: jax.Array, t: jax.Array) -> jax.Array:
+        return standard(z, t, z_loss)
+
+    assert_matches_float64(got, want)
+
+
+@cpu4
+@pytest.mark.parametrize("loss", [logits_sigmoid, identity_sigmoid])
+def test_sigmoid_cross_entropy_is_accurate_at_any_margin(loss: Callable[..., jax.Array]) -> None:
+    """The sigmoid loss, from logits and fused, matches float64 where softplus(z) - z rounds to 0 at the positive."""
+    assert_matches_float64(loss, standard_sigmoid)
+
+
+@cpu4
+@pytest.mark.parametrize("loss", [logits_softmax, identity_softmax])
+def test_cross_entropy_matches_the_papers_example(loss: Callable[..., jax.Array]) -> None:
+    """The example of arXiv:2610.31642: logits (9, -9, -9) with label 0 give the loss 3.046e-8 and the gradient
+    (-3.046e-8, 1.523e-8, 1.523e-8), where the standard float32 form gives 0 for both. Each row's gradient sums to
+    zero."""
+
+    def got(z: jax.Array, t: jax.Array) -> jax.Array:
+        return loss(z, t, 0.0)
+
+    z, t = np.tile(np.asarray([9, -9, -9], np.float32), (8, 1)), np.zeros(8, np.int32)
+    for value, grad in on_meshes(got, z, t):
+        np.testing.assert_allclose(value, 3.046e-8, rtol=1e-4)
+        np.testing.assert_allclose(8 * grad, np.tile([-3.046e-8, 1.523e-8, 1.523e-8], (8, 1)), rtol=1e-4)
+        np.testing.assert_allclose(grad.sum(axis=-1), 0.0, rtol=0, atol=1e-14)
 
 
 def test_newton_schulz_float32_matches_float64_and_optax() -> None:
