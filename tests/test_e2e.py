@@ -63,25 +63,25 @@ class GPT(jm.Module):
         attn: Any = jm.Attention,
         dim: int = DIM,
         kv_heads: int = HEADS,
-        head_dim: int = DIM // HEADS,
+        head_dim: int | None = None,
         stack: Any = None,
         dtype: jax.typing.DTypeLike = jnp.float32,
     ) -> None:
         k1, k2 = jax.random.split(key)
+        self.head_dim = dim // HEADS if head_dim is None else head_dim
         self.embed = jm.Embed(VOCAB, dim, k1, dtype=dtype, param_dtype=jnp.float32)
         make = functools.partial(
             jm.Block,
             dim,
             4 * dim,
             norm=jm.RMSNorm,
-            attn=functools.partial(attn, heads=HEADS, kv_heads=kv_heads, head_dim=head_dim),
+            attn=functools.partial(attn, heads=HEADS, kv_heads=kv_heads, head_dim=self.head_dim),
             ffn=functools.partial(jm.MLP, act=jax.nn.silu, gated=True),
             dtype=dtype,
             param_dtype=jnp.float32,
         )
         self.blocks = jax.tree.map(layered, jax.vmap(make)(jax.random.split(k2, DEPTH)), is_leaf=jm.module.is_variable) if stack is None else stack(make, DEPTH, k2)
         self.norm = jm.RMSNorm(dim, dtype=dtype, param_dtype=jnp.float32)
-        self.head_dim = head_dim
 
     def __call__(self, ids: jax.Array, mask: jax.Array | None = None, segment_ids: jax.Array | None = None, positions: jax.Array | None = None) -> jax.Array:
         x = self.embed(ids)
@@ -667,13 +667,14 @@ CASES = [
     pytest.param(Run(with_kernel(HeadMajor(), SeparateQKV)), Run(), ATOL, id="head-major-separate-qkv-as-fused-qkv"),
     pytest.param(Run(with_kernel(HeadMajor(), ReshardedKV)), Run(), ATOL, id="head-major-resharded-kv-as-fused-qkv"),
     pytest.param(Run(functools.partial(init, dtype=jnp.bfloat16)), Run(), 0.05, id="bfloat16-tracks-float32"),
+    pytest.param(Run(functools.partial(init, dim=64)), Run(functools.partial(init, dim=64, head_dim=16)), 0.0, id="default-head-dim-as-dim-over-heads"),
 ]
 
 
 @cpu4
 @pytest.mark.parametrize(("variant", "reference", "atol"), CASES)
 def test_trains_as_reference(variant: Run, reference: Run, atol: float) -> None:
-    """A variant of the loss, data, attention or dtype trains as its reference, with float32 weights."""
+    """A variant of the loss, data, attention, dtype or head_dim trains as its reference, with float32 weights."""
     (got, opt), want = trained(variant), trained(reference)[0]
     assert {a.dtype for a in jax.tree.leaves(opt.model)} == {jnp.dtype(jnp.float32)}
     assert_learns(got)
@@ -1769,7 +1770,7 @@ def test_tpu_v6e_train_step_compiles_sharded(impl: str) -> None:
     args = []
     for shape in ((1, 4), (4, 1)):
         with jax.set_mesh(jax.make_mesh(shape, ("data", "fsdp"), devices=devices)):
-            state = jax.eval_shape(functools.partial(init, attn=functools.partial(jm.Attention, impl=kernel), dim=512, head_dim=128, dtype=jnp.bfloat16))
+            state = jax.eval_shape(functools.partial(init, attn=functools.partial(jm.Attention, impl=kernel), dim=512, dtype=jnp.bfloat16))
             batch = jax.ShapeDtypeStruct((BATCH, 257), jnp.int32, sharding=jax.P(("data", "fsdp")))
             memory = train_step.lower(state, batch, packed).compile().memory_analysis()
         assert memory is not None
