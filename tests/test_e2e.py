@@ -3,7 +3,7 @@
 CPU (4 host devices): sharded meshes against one device, resuming from a checkpoint halfway; gradient
 accumulation against the full batch, with integer leaves and outputs; unrolled scans against rolled; SGD, AdamW and Muon (with consistent RMS) against optax; a state made again on a step compiled ahead; each optimizer sharded; the losses, ignored labels and attention masks against plain JAX or masks; packed sequences against
 one per row; a kernel of the user's, also head-major (layout "bhtk"), against Xla; CLIP and SigLIP losses against dense logits; float32 Newton-Schulz against float64 and optax (on any backend); attention given separate q, k and v against the fused projection; a vision model with cross-attention pooling; bf16 against
-float32; fine-tuning from a checkpoint; logging; the losses' values and gradients at large margins and at ties against float64, NaN for labels past the vocab, and logits of -inf and masked NaN rows against float64. GPU (JAX_PLATFORMS=cuda): cuDNN attention against XLA.
+float32; fine-tuning from a checkpoint; logging; the losses' values and gradients at large margins and at ties against float64, NaN for labels past the vocab, and logits of -inf and masked NaN rows against float64; LayerNorm at a large mean against float64. GPU (JAX_PLATFORMS=cuda): cuDNN attention against XLA.
 TPU: an AOT compile for a v6e 2x2 slice, when libtpu is installed.
 """
 
@@ -1387,6 +1387,22 @@ def test_cross_entropy_from_logits_takes_infinite_logits_and_masked_nans(loss: C
         np.testing.assert_allclose(grad[1:, :5], inner, rtol=2e-5)
         np.testing.assert_array_equal(grad[0], 0.0)
         np.testing.assert_array_equal(grad[:, 5], 0.0)
+
+
+def layer_norm(x: jax.Array) -> jax.Array:
+    return jm.LayerNorm(x.shape[-1], dtype=jnp.float32, param_dtype=jnp.float32)(x)
+
+
+@cpu4
+def test_layernorm_matches_float64_at_a_large_mean() -> None:
+    """8 rows of 64 unit normals plus 3e3: LayerNorm, on one device and on four, is within 1e-3 of float64, so each
+    row's std is 1, where E[x^2] - mean^2 in float32 gives some rows a std near 300."""
+    x = (np.random.default_rng(0).standard_normal((8, 64)) + 3e3).astype(np.float32)
+    wide = x.astype(np.float64)
+    want = (wide - wide.mean(axis=-1, keepdims=True)) / np.sqrt(wide.var(axis=-1, keepdims=True) + 1e-5)
+    for shape in ((1, 1), (2, 2)):
+        with jax.set_mesh(jax.make_mesh(shape, ("data", "fsdp"), devices=jax.devices()[: math.prod(shape)])):
+            np.testing.assert_allclose(jax.jit(layer_norm)(jm.global_array(x)), want, rtol=0, atol=1e-3)
 
 
 def test_newton_schulz_float32_matches_float64_and_optax() -> None:

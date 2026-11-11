@@ -157,7 +157,10 @@ class Conv(module.Module):
 
 
 class LayerNorm(module.Module):
-    """y = (x - mean) / sqrt(var + eps) * scale + bias, over the last axis, in float32."""
+    """y = (x - mean) / sqrt(var + eps) * scale + bias, over the last axis, in float32.
+
+    var is the mean of (x - mean)^2, which stays accurate when the mean is large, where E[x^2] - mean^2 does not.
+    """
 
     scale: module.Param
     bias: module.Param | None
@@ -171,7 +174,8 @@ class LayerNorm(module.Module):
 
     @jax.named_scope("LayerNorm")
     def __call__(self, x: jt.Float[jt.Array, "*batch dim"]) -> jt.Float[jt.Array, "*batch dim"]:
-        y = jax.nn.standardize(x.astype(jnp.float32), axis=-1, epsilon=self.eps) * self.scale.value
+        xf = x.astype(jnp.float32)
+        y = jax.nn.standardize(xf, axis=-1, variance=jnp.var(xf, axis=-1, keepdims=True), epsilon=self.eps) * self.scale.value
         y = y if self.bias is None else y + self.bias.value
         return y.astype(self.dtype)
 
