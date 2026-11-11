@@ -8,10 +8,10 @@ also head-major (layout "bhtk"), against Xla; CLIP and SigLIP losses against den
 float64 and optax (on any backend); attention given separate q, k and v against the fused projection; a vision model
 with cross-attention pooling; bf16 against float32; fine-tuning from a checkpoint; logging; the losses' values and
 gradients at large margins and at ties against float64, NaN for labels past the vocab, and logits of -inf and masked NaN
-rows against float64; LayerNorm, and BatchNorm in a shard_map, at a large mean against float64; Optimizer.grad_norm
-and Optimizer.clip against a float64 loop over the leaves that train; Muon on conv weights against float64
-Newton-Schulz on each layer's (out, in * kernel) matrix; Muon and Hyperball on a jm.Stacked against a loop over its
-layers; the rules jm.FSDP, jm.TP and jm.TP_VOCAB against one device, with each weight's spec.
+rows, also for the sigmoid loss, against float64; LayerNorm, and BatchNorm in a shard_map, at a large mean against
+float64; Optimizer.grad_norm and Optimizer.clip against a float64 loop over the leaves that train; Muon on conv weights
+against float64 Newton-Schulz on each layer's (out, in * kernel) matrix; Muon and Hyperball on a jm.Stacked against a
+loop over its layers; the rules jm.FSDP, jm.TP and jm.TP_VOCAB against one device, with each weight's spec.
 GPU (JAX_PLATFORMS=cuda): cuDNN attention against XLA.
 TPU: an AOT compile for a v6e 2x2 slice, when libtpu is installed.
 """
@@ -1409,6 +1409,26 @@ def test_cross_entropy_from_logits_takes_infinite_logits_and_masked_nans(loss: C
         np.testing.assert_allclose(grad[1:, :5], inner, rtol=2e-5)
         np.testing.assert_array_equal(grad[0], 0.0)
         np.testing.assert_array_equal(grad[:, 5], 0.0)
+
+
+def masked_sigmoid(z: jax.Array, t: jax.Array) -> jax.Array:
+    """The sigmoid loss from logits, summed over each row's columns. A label below 0 masks its row."""
+    return jm.sigmoid_cross_entropy(z, jax.nn.one_hot(t, z.shape[-1]), mask=(t >= 0)[:, None]) * z.shape[-1]
+
+
+@cpu4
+def test_sigmoid_cross_entropy_from_logits_takes_masked_nans() -> None:
+    """8 rows of 6 logits: row 0 is NaN, with its label below 0. The sigmoid loss from logits and its gradient, on one
+    device and on four, match float64 without that row, and the gradient to it is 0."""
+    r = np.random.default_rng(0)
+    z, t = r.standard_normal((8, 6)).astype(np.float32), r.integers(0, 6, 8).astype(np.int32)
+    z[0], t[0] = np.nan, -100
+    with jax.enable_x64(True):
+        want, inner = jax.value_and_grad(standard_sigmoid)(jnp.asarray(z[1:], jnp.float64), jnp.asarray(t[1:]))
+    for value, grad in on_meshes(masked_sigmoid, z, t):
+        np.testing.assert_allclose(value, want, rtol=1e-6)
+        np.testing.assert_allclose(grad[1:], inner, rtol=2e-5)
+        np.testing.assert_array_equal(grad[0], 0.0)
 
 
 def layer_norm(x: jax.Array) -> jax.Array:

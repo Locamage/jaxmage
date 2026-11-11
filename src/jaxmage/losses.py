@@ -179,7 +179,7 @@ def sigmoid_cross_entropy(
     Given weight, the loss never makes all the logits (see fused_cross_entropy). This is the SigLIP loss: the sum over
     the columns of each row, averaged over the rows. It is computed as labels * softplus(-logits) + (1 - labels) *
     softplus(logits), so the loss and its gradient stay accurate when a logit is far on its label's side, where
-    softplus(logits) - logits rounds to 0.
+    softplus(logits) - logits rounds to 0. From logits, a masked position's logit gets no gradient, even when it is NaN.
 
     Args:
         logits: The logits or, given weight, the features x, whose logits are x weight^T.
@@ -197,5 +197,5 @@ def sigmoid_cross_entropy(
         labels = labels.astype(jnp.int32)
         valid = jnp.where(jnp.any(m & (labels >= weight.shape[0])), jnp.nan, 1.0)
         return fused_cross_entropy(logits, weight, labels, m, sigmoid=True, chunk=chunk) / count * valid
-    z, y = logits.astype(jnp.float32), labels.astype(jnp.float32)
+    z, y = jnp.where(m, logits.astype(jnp.float32), 0.0), labels.astype(jnp.float32)
     return jnp.sum(jnp.where(m, y * jax.nn.softplus(-z) + (1.0 - y) * jax.nn.softplus(z), 0.0)) / count
