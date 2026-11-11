@@ -1,9 +1,15 @@
 """End-to-end training runs, each compared against a reference run.
 
-CPU (4 host devices): sharded meshes against one device, resuming from a checkpoint halfway; gradient
-accumulation against the full batch, with integer leaves and outputs; unrolled scans against rolled; SGD, AdamW and Muon (with consistent RMS) against optax; a state made again on a step compiled ahead; each optimizer sharded; the losses, ignored labels and attention masks against plain JAX or masks; packed sequences against
-one per row; a kernel of the user's, also head-major (layout "bhtk"), against Xla; CLIP and SigLIP losses against dense logits; float32 Newton-Schulz against float64 and optax (on any backend); attention given separate q, k and v against the fused projection; a vision model with cross-attention pooling; bf16 against
-float32; fine-tuning from a checkpoint; logging; the losses' values and gradients at large margins and at ties against float64, NaN for labels past the vocab, and logits of -inf and masked NaN rows against float64; LayerNorm at a large mean against float64. GPU (JAX_PLATFORMS=cuda): cuDNN attention against XLA.
+CPU (4 host devices): sharded meshes against one device, resuming from a checkpoint halfway; gradient accumulation
+against the full batch, with integer leaves and outputs; unrolled scans against rolled; SGD, AdamW and Muon (with
+consistent RMS) against optax; a state made again on a step compiled ahead; each optimizer sharded; the losses, ignored
+labels and attention masks against plain JAX or masks; packed sequences against one per row; a kernel of the user's,
+also head-major (layout "bhtk"), against Xla; CLIP and SigLIP losses against dense logits; float32 Newton-Schulz against
+float64 and optax (on any backend); attention given separate q, k and v against the fused projection; a vision model
+with cross-attention pooling; bf16 against float32; fine-tuning from a checkpoint; logging; the losses' values and
+gradients at large margins and at ties against float64, NaN for labels past the vocab, and logits of -inf and masked NaN
+rows against float64; LayerNorm, and BatchNorm in a shard_map, at a large mean against float64.
+GPU (JAX_PLATFORMS=cuda): cuDNN attention against XLA.
 TPU: an AOT compile for a v6e 2x2 slice, when libtpu is installed.
 """
 
@@ -1403,6 +1409,25 @@ def test_layernorm_matches_float64_at_a_large_mean() -> None:
     for shape in ((1, 1), (2, 2)):
         with jax.set_mesh(jax.make_mesh(shape, ("data", "fsdp"), devices=jax.devices()[: math.prod(shape)])):
             np.testing.assert_allclose(jax.jit(layer_norm)(jm.global_array(x)), want, rtol=0, atol=1e-3)
+
+
+def batch_norm(x: jax.Array) -> tuple[jax.Array, jax.Array]:
+    """BatchNorm over the mesh's devices, and the batch's variance: with momentum 0, the running one."""
+    y, bn = jm.BatchNorm(x.shape[-1], momentum=0.0, axis_name=("data", "fsdp"), dtype=jnp.float32, param_dtype=jnp.float32)(x)
+    return y, bn.var.value
+
+
+@cpu4
+def test_batchnorm_axis_name_matches_float64_at_a_large_mean() -> None:
+    """32 rows of 16 unit normals plus 3e3, in a shard_map over four devices: BatchNorm(axis_name=...) and its
+    variance match float64's over the whole batch, where E[x^2] - mean^2 in float32 puts the variance off by up to 2."""
+    axes = ("data", "fsdp")
+    x = (np.random.default_rng(0).standard_normal((32, 16)) + 3e3).astype(np.float32)
+    wide = x.astype(np.float64)
+    with jax.set_mesh(jax.make_mesh((2, 2), axes)):
+        y, var = jax.jit(jax.shard_map(batch_norm, in_specs=jax.P(axes), out_specs=(jax.P(axes), jax.P())))(jm.global_array(x))
+    np.testing.assert_allclose(var, wide.var(axis=0), rtol=1e-5)
+    np.testing.assert_allclose(y, (wide - wide.mean(axis=0)) / np.sqrt(wide.var(axis=0) + 1e-5), rtol=0, atol=1e-3)
 
 
 def test_newton_schulz_float32_matches_float64_and_optax() -> None:

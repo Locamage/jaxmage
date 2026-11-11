@@ -201,8 +201,9 @@ class BatchNorm(module.Module):
     """Normalizes over every axis but the last, with float32 running statistics.
 
     The call returns the output and the module with the updated statistics, to pass to Optimizer.update. Inside a
-    shard_map, axis_name names the mesh axes that split the batch, so the statistics are the whole batch's, from one
-    pmean of the mean and E[x^2]. Under jit with sharded inputs leave it (): XLA already reduces over the batch.
+    shard_map, axis_name names the mesh axes that split the batch, so the statistics are the whole batch's, from two
+    pmeans: of the mean, then of the mean of (x - mean)^2, which stays accurate when the mean is large, where
+    E[x^2] - mean^2 does not. Under jit with sharded inputs leave it (): XLA already reduces over the batch.
     """
 
     scale: module.Param
@@ -235,11 +236,8 @@ class BatchNorm(module.Module):
         xf = x.astype(jnp.float32)
         if self.training:
             axes, m = tuple(range(x.ndim - 1)), self.momentum
-            if self.axis_name:
-                mean, square = jax.lax.pmean((jnp.mean(xf, axis=axes), jnp.mean(jnp.square(xf), axis=axes)), self.axis_name)
-                var = jnp.maximum(square - mean * mean, 0.0)
-            else:
-                mean, var = jnp.mean(xf, axis=axes), jnp.var(xf, axis=axes)
+            mean = jax.lax.pmean(jnp.mean(xf, axis=axes), self.axis_name)
+            var = jax.lax.pmean(jnp.mean(jnp.square(xf - mean), axis=axes), self.axis_name)
             state = self.replace(mean=BatchStat(m * self.mean.value + (1 - m) * mean), var=BatchStat(m * self.var.value + (1 - m) * var))
         else:
             mean, var, state = self.mean.value, self.var.value, self
