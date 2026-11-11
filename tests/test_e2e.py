@@ -1485,13 +1485,28 @@ def masked_sigmoid(z: jax.Array, t: jax.Array) -> jax.Array:
     return jm.sigmoid_cross_entropy(z, jax.nn.one_hot(t, z.shape[-1]), mask=(t >= 0)[:, None]) * z.shape[-1]
 
 
+def finite_sigmoid(z: jax.Array, t: jax.Array) -> jax.Array:
+    """standard_sigmoid without the positions whose logits are infinite: the reference, in float64."""
+    y, keep = jax.nn.one_hot(t, z.shape[-1]), jnp.isfinite(z)
+    zf = jnp.where(keep, z, 0.0)
+    return jnp.sum(jnp.where(keep, -y * jax.nn.log_sigmoid(zf) - (1 - y) * jax.nn.log_sigmoid(-zf), 0.0)) / z.shape[0]
+
+
 @cpu4
-def test_sigmoid_cross_entropy_from_logits_takes_masked_nans() -> None:
-    """The sigmoid loss from logits matches float64 without a NaN row that its label masks, with no gradient to it."""
+def test_sigmoid_cross_entropy_from_logits_takes_infinite_logits_and_masked_nans() -> None:
+    """The sigmoid loss from logits matches float64 without its infinite logits and without a masked NaN row.
+
+    8 rows of 6 logits: column 5's logits are -inf, with no label on it, the labels' logits of the last 4 rows are
+    +inf, and row 0 is NaN, with its label below 0. The gradient to those logits and to that row is 0. With a target
+    of 0.5 on an infinite logit of either sign, the loss stays inf.
+    """
     r = np.random.default_rng(0)
-    z, t = r.standard_normal((8, 6)).astype(np.float32), r.integers(0, 6, 8).astype(np.int32)
-    z[0], t[0] = np.nan, -100
-    assert_matches_float64(masked_sigmoid, standard_sigmoid, z, t, first=1)
+    z, t = r.standard_normal((8, 6)).astype(np.float32), r.integers(0, 5, 8).astype(np.int32)
+    z[:, 5], z[np.arange(4, 8), t[4:]], z[0], t[0] = -np.inf, np.inf, np.nan, -100
+    assert_matches_float64(masked_sigmoid, finite_sigmoid, z, t, first=1)
+    with jax.set_mesh(mesh()):
+        for part in (z[4:, :5], z[4:, 5:]):
+            assert np.isposinf(jm.sigmoid_cross_entropy(*jm.global_array((part, np.full_like(part, 0.5)))))
 
 
 def masked_fused_softmax(xw: tuple[jax.Array, jax.Array], t: jax.Array) -> jax.Array:
