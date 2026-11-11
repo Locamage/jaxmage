@@ -63,7 +63,7 @@ class GPT(jm.Module):
 @jax.jit(donate_argnums=0)
 def train_step(opt: jm.Optimizer, tokens: jt.Int[jt.Array, "batch seq"]) -> tuple[jm.Optimizer, jm.Metrics]:
     loss, grads = jax.value_and_grad(lambda m: m(tokens[:, :-1], tokens[:, 1:]))(opt.model)
-    return opt.update(jm.clip_grad_norm(grads, 1.0)), {"loss": loss}
+    return opt.update(opt.clip(grads, 1.0)), {"loss": loss}
 
 
 @jax.jit

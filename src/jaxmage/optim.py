@@ -184,12 +184,20 @@ def grad_norm(grads: jt.PyTree) -> jt.Float[jt.Array, ""]:
     return jnp.sqrt(sum((jnp.sum(jnp.square(g.astype(jnp.float32))) for g in floats), jnp.float32(0.0)))
 
 
-@jax.named_scope("clip_grad_norm")
-def clip_grad_norm[T: jt.PyTree](grads: T, max_norm: float) -> T:
-    """Returns the floating grads scaled so their global L2 norm, grad_norm(grads), is at most max_norm."""
-    total = grad_norm(grads)
+def _clip[T: jt.PyTree](grads: T, total: jt.Float[jt.Array, ""], max_norm: float) -> T:
+    """Returns the floating grads scaled by min(1, max_norm / total)."""
     scale = jnp.minimum(1.0, max_norm / jnp.where(total == 0.0, 1.0, total))
     return jax.tree.map(lambda g: (g * scale).astype(g.dtype) if jnp.issubdtype(g.dtype, jnp.inexact) else g, grads)
+
+
+@jax.named_scope("clip_grad_norm")
+def clip_grad_norm[T: jt.PyTree](grads: T, max_norm: float) -> T:
+    """Returns the floating grads scaled so their global L2 norm, grad_norm(grads), is at most max_norm.
+
+    It counts every floating leaf of a plain tree. For a model's grads, use Optimizer.clip, which counts only the Variables
+    that train.
+    """
+    return _clip(grads, grad_norm(grads), max_norm)
 
 
 class Rule(module.Module):
@@ -399,3 +407,17 @@ class Optimizer[M](module.Module):
         *grads_parts, _ = module.split(grads, *filters)
         out = [r.apply(p, g, s, self.step) for r, p, g, s in zip(self.rules, parts, grads_parts, self.state)]
         return self.replace(model=module.merge(rest, *(p for p, _ in out)), step=self.step + 1, state=tuple(s for _, s in out))
+
+    @jax.named_scope("Optimizer.grad_norm")
+    def grad_norm(self, grads: M) -> jt.Float[jt.Array, ""]:
+        """Returns the global L2 norm of the grads of the Variables that train, in float32.
+
+        The grads of Frozen's Variables, and of the Variables no rule picks (such as BatchNorm's statistics), add nothing.
+        """
+        *parts, _ = module.split(grads, *(r.wrt for r in self.rules))
+        return grad_norm([part for r, part in zip(self.rules, parts) if not isinstance(r, Frozen)])
+
+    @jax.named_scope("Optimizer.clip")
+    def clip(self, grads: M, max_norm: float) -> M:
+        """Returns the floating grads scaled so that self.grad_norm(grads) is at most max_norm."""
+        return _clip(grads, self.grad_norm(grads), max_norm)

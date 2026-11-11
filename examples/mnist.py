@@ -63,7 +63,7 @@ def loss_and_metrics(model: ViT, batch: tuple[jt.Array, jt.Array]) -> tuple[jt.A
 @jax.jit(donate_argnums=0)
 def train_step(opt: jm.Optimizer, batch: tuple[jt.Array, jt.Array]) -> tuple[jm.Optimizer, jm.Metrics]:
     (_, metrics), grads = jax.value_and_grad(loss_and_metrics, has_aux=True)(opt.model, batch)
-    return opt.update(jm.clip_grad_norm(grads, 1.0)), metrics
+    return opt.update(opt.clip(grads, 1.0)), metrics
 
 
 @jax.jit

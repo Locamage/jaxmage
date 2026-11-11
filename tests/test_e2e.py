@@ -8,7 +8,8 @@ also head-major (layout "bhtk"), against Xla; CLIP and SigLIP losses against den
 float64 and optax (on any backend); attention given separate q, k and v against the fused projection; a vision model
 with cross-attention pooling; bf16 against float32; fine-tuning from a checkpoint; logging; the losses' values and
 gradients at large margins and at ties against float64, NaN for labels past the vocab, and logits of -inf and masked NaN
-rows against float64; LayerNorm, and BatchNorm in a shard_map, at a large mean against float64.
+rows against float64; LayerNorm, and BatchNorm in a shard_map, at a large mean against float64; Optimizer.grad_norm
+and Optimizer.clip against a float64 loop over the leaves that train.
 GPU (JAX_PLATFORMS=cuda): cuDNN attention against XLA.
 TPU: an AOT compile for a v6e 2x2 slice, when libtpu is installed.
 """
@@ -210,7 +211,7 @@ def init(rule: str = "adamw", **gpt: Any) -> jm.Optimizer:
 @jax.jit(donate_argnums=0, static_argnums=2)
 def train_step(opt: jm.Optimizer, batch: jax.Array, loss: Loss = fused) -> tuple[jm.Optimizer, jax.Array]:
     value, grads = jax.value_and_grad(loss)(opt.model, batch[:, :-1], batch[:, 1:])
-    return opt.update(jm.clip_grad_norm(grads, 1.0)), value
+    return opt.update(opt.clip(grads, 1.0)), value
 
 
 def tokens(steps: int = STEPS) -> list[jax.Array]:
@@ -383,7 +384,7 @@ def accumulated_step(opt: jm.Optimizer, tokens: jax.Array) -> tuple[jm.Optimizer
         return jnp.sum(t[:, 1:] >= VOCAB // 4)
 
     value, grads = jm.accumulate(value_and_grad, 2, weight=labels)(opt.model, tokens)
-    return opt.update(jm.clip_grad_norm(grads, 1.0)), value
+    return opt.update(opt.clip(grads, 1.0)), value
 
 
 @cpu4
@@ -1088,7 +1089,7 @@ def manual_step(opt: jm.Optimizer, batch: jax.Array) -> tuple[jm.Optimizer, jax.
         return jax.lax.pmean(value, ("data", "fsdp")), jax.tree.map(reduce, grads, specs)
 
     value, grads = jax.shard_map(local, in_specs=(specs, jax.P(("data", "fsdp"))), out_specs=(jax.P(), specs), check_vma=False)(opt.model, batch)
-    return opt.update(jm.clip_grad_norm(grads, 1.0)), value
+    return opt.update(opt.clip(grads, 1.0)), value
 
 
 @cpu4
@@ -1428,6 +1429,29 @@ def test_batchnorm_axis_name_matches_float64_at_a_large_mean() -> None:
         y, var = jax.jit(jax.shard_map(batch_norm, in_specs=jax.P(axes), out_specs=(jax.P(axes), jax.P())))(jm.global_array(x))
     np.testing.assert_allclose(var, wide.var(axis=0), rtol=1e-5)
     np.testing.assert_allclose(y, (wide - wide.mean(axis=0)) / np.sqrt(wide.var(axis=0) + 1e-5), rtol=0, atol=1e-3)
+
+
+def weight_norms() -> tuple[Vision, jax.Array, jax.Array, Vision]:
+    """The vision model with a frozen head weight, as its own grads: the norm the optimizer counts, the norm of every
+    leaf, and the model clipped to norm 1."""
+    opt = jm.Optimizer(Vision(jax.random.key(0)), jm.Frozen(wrt="head/w"), jm.AdamW(jm.constant(1e-2), wrt=jm.Param))
+    return opt.model, opt.grad_norm(opt.model), jm.grad_norm(opt.model), opt.clip(opt.model, 1.0)
+
+
+@cpu4
+def test_optimizer_grad_norm_and_clip_count_only_the_variables_that_train() -> None:
+    """Optimizer.grad_norm is the float64 norm of a loop over the leaves outside the frozen head weight and BatchNorm's
+    statistics, which no rule picks, and Optimizer.clip divides every leaf by it. jm.grad_norm counts every leaf."""
+    with jax.set_mesh(jax.make_mesh((2, 2), ("data", "fsdp"))):
+        model, norm, every, clipped = jax.jit(weight_norms)()
+    squares = {jax.tree_util.keystr(p, simple=True, separator="/"): np.sum(np.square(np.asarray(x, np.float64))) for p, x in jax.tree.leaves_with_path(model)}
+    idle = {"head/w/value", "bn/mean/value", "bn/var/value"}
+    want = math.sqrt(sum(v for k, v in squares.items() if k not in idle))
+    assert idle < squares.keys() and min(squares["head/w/value"], squares["bn/var/value"]) > 0.1
+    np.testing.assert_allclose(norm, want, rtol=1e-6)
+    np.testing.assert_allclose(every, math.sqrt(sum(squares.values())), rtol=1e-6)
+    for x, y in zip(jax.tree.leaves(model), jax.tree.leaves(clipped), strict=True):
+        np.testing.assert_allclose(y, np.asarray(x, np.float64) / want, rtol=1e-6)
 
 
 def test_newton_schulz_float32_matches_float64_and_optax() -> None:

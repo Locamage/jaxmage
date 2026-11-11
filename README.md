@@ -196,6 +196,10 @@ a rule per group: `jm.AdamW(lr, wd=0.1, wrt="blocks/.*/w")` then `jm.AdamW(lr, w
 the blocks' weight matrices. Hyperball keeps a zero-initialized matrix at zero, so list a plain rule for one,
 such as a zero-initialized output projection, before the Hyperball.
 
+**Gradient clipping.** `opt.update(opt.clip(grads, 1.0))` scales the grads so that `opt.grad_norm(grads)` is
+at most 1. That norm counts the Variables that train: not those of `jm.Frozen`, nor those no rule picks, such
+as BatchNorm's statistics. For a plain tree, `jm.clip_grad_norm` and `jm.grad_norm` count every floating leaf.
+
 **Gradient accumulation.** `jm.accumulate(jax.value_and_grad(loss), steps, weight=...)` runs microbatches
 one at a time. Pass `weight` (the number of labels in a microbatch) when the loss masks labels, so the
 result is the mean over the whole batch rather than a mean of means. Call it with a key, as
@@ -269,7 +273,7 @@ opt, loss = manual_step(opt, x, y)
 - `BatchNorm(axis_name=AXES)` makes its statistics the whole batch's.
 - Fold `jax.lax.axis_index(AXES)` into Dropout keys, so devices draw different masks.
 - With masked labels, average the sums, not the means: `psum(mean * count) / psum(count)`.
-- Muon, Hyperball and `clip_grad_norm` need whole matrices and global norms, hence `update` after the
+- Muon, Hyperball and `Optimizer.clip` need whole matrices and global norms, hence `update` after the
   `shard_map`.
 - A `shard_map` over some axes only (`axis_names={"data", "fsdp"}`) leaves the others, such as `"tp"`,
   explicit inside, as jaxmage's layers expect: leave them out of the specs you gather and pass as
