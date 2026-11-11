@@ -5,6 +5,8 @@ arXiv:2610.31642): it never adds 1 to the small sum of the other classes, so the
 when the target's logit is far above the others, where the standard form rounds both to 0 (Softmax Collapse).
 """
 
+from collections.abc import Callable
+import functools
 import math
 
 import jax
@@ -35,13 +37,21 @@ def softmax_loss(z: jt.Float[jt.Array, "*rows vocab"], hot: jt.Bool[jt.Array, "*
     return loss + z_loss * jnp.square(lse), g
 
 
-def fused_cross_entropy(x: jt.Array, w: jt.Array, labels: jt.Array, mask: jt.Array, *, sigmoid: bool = False, z_loss: float = 0.0, chunk: int | None = None) -> jt.Array:
+def sigmoid_loss(z: jt.Float[jt.Array, "*rows cols"], hot: jt.Bool[jt.Array, "*rows cols"]) -> tuple[jt.Array, jt.Array]:
+    """Returns each row's sum of softplus(-z) at the target hot and softplus(z) elsewhere, and its gradient to z.
+
+    Both are accurate at any logit.
+    """
+    away = jnp.where(hot, -z, z)
+    return jnp.sum(jax.nn.softplus(away), axis=-1), jnp.where(hot, -1.0, 1.0) * jax.nn.sigmoid(away)
+
+
+def fused_cross_entropy(x: jt.Array, w: jt.Array, labels: jt.Array, mask: jt.Array, row_loss: Callable[[jt.Array, jt.Array], tuple[jt.Array, jt.Array]], *, chunk: int | None = None) -> jt.Array:
     """Returns the summed cross-entropy of the logits x w^T over the rows where mask, and never makes all the logits.
 
     w is gathered, except over the mesh axes that split only its columns (a tensor-parallel vocab). Then each device
     makes the logits of its own rows and their gradients, chunk rows at a time, in the forward pass. The gradients
-    stay partial sums on each device (unreduced) until after the last chunk, where one reduction sums each. The softmax
-    loss and gradients are accurate at any margin of the label's logit over the others (see softmax_loss). The
+    stay partial sums on each device (unreduced) until after the last chunk, where one reduction sums each. The
     features of a row outside mask are taken as zeros, so the row adds nothing to the loss or to the gradients,
     even when it is NaN.
 
@@ -50,17 +60,15 @@ def fused_cross_entropy(x: jt.Array, w: jt.Array, labels: jt.Array, mask: jt.Arr
         w: The weight, (cols, dim).
         labels: The class id of each row of x. It does not mask or check them: cross_entropy and sigmoid_cross_entropy do.
         mask: The rows that count.
-        sigmoid: Sigmoid cross-entropy over all columns, with labels the positive column, in place of softmax:
-            softplus(-z) at the positive column and softplus(z) at the others, which is accurate at any logit.
-        z_loss: The weight of lse^2, for softmax.
+        row_loss: row_loss(z, hot) gives each row's loss and its gradient to z, for a chunk's float32 logits z and
+            the mask hot of each row's label: softmax_loss with its z_loss bound, or sigmoid_loss.
         chunk: The most rows per device per step, 2048 if None. A bigger chunk is faster and holds more float32 logits.
 
     Raises:
         ValueError: chunk is less than 1.
     """
     mesh = jax.typeof(x).sharding.mesh.shape
-    rows = sharding.mesh_axes(jax.typeof(x).sharding.spec[:-1])
-    vocab = tuple(a for a in sharding.mesh_axes(jax.typeof(w).sharding.spec[:1]) if a not in rows) or None
+    rows, vocab = sharding.mesh_axes(jax.typeof(x).sharding.spec[:-1]), sharding.feature_axes(x, w)
     x = jnp.reshape(x, (-1, x.shape[-1]), out_sharding=jax.P(rows, None))
     labels, mask = (jnp.reshape(a, (-1,), out_sharding=jax.P(rows)) for a in (labels, mask))
     if chunk is not None and chunk < 1:
@@ -86,12 +94,7 @@ def fused_cross_entropy(x: jt.Array, w: jt.Array, labels: jt.Array, mask: jt.Arr
             xc, yc, mc = c
             xc = jnp.where(mc[:, None], xc, 0.0)
             z = jnp.dot(xc, whole.T, preferred_element_type=jnp.float32, out_sharding=jax.P(rows, vocab))
-            hot = yc[:, None] == ids
-            if sigmoid:
-                away = jnp.where(hot, -z, z)
-                loss, g = jnp.sum(jax.nn.softplus(away), axis=-1), jnp.where(hot, -1.0, 1.0) * jax.nn.sigmoid(away)
-            else:
-                loss, g = softmax_loss(z, hot, z_loss)
+            loss, g = row_loss(z, yc[:, None] == ids)
             dl = jnp.where(mc[:, None], g, 0.0).astype(x.dtype)
             dw = dw + jnp.dot(dl.T, xc, preferred_element_type=jnp.float32, out_sharding=jax.P(vocab, None, unreduced=set(rows)))
             dx = jnp.dot(dl, whole, preferred_element_type=jnp.float32, out_sharding=jax.P(rows, None, unreduced=set(vocab or ())))
@@ -159,13 +162,13 @@ def cross_entropy(
         valid = jnp.where(jnp.any(m & (labels >= vocab)), jnp.nan, 1.0)
     count = jnp.maximum(jnp.sum(m, dtype=jnp.float32), 1.0)
     if weight is not None:
-        return fused_cross_entropy(logits, weight, labels, m, z_loss=z_loss, chunk=chunk) / count * valid
+        return fused_cross_entropy(logits, weight, labels, m, functools.partial(softmax_loss, z_loss=z_loss), chunk=chunk) / count * valid
     lf = jnp.where(m[..., None], logits.astype(jnp.float32), 0.0)
-    if not soft:
+    if soft:
+        lse = jax.nn.logsumexp(lf, axis=-1)
+        loss = lse - jnp.sum(jnp.where(jnp.isneginf(lf) & (labels == 0.0), 0.0, lf) * labels, axis=-1) + z_loss * jnp.square(lse)
+    else:
         loss = softmax_loss(lf, jax.nn.one_hot(labels, vocab, dtype=bool, out_sharding=spec), z_loss)[0]
-        return jnp.sum(jnp.where(m, loss, 0.0)) / count * valid
-    lse = jax.nn.logsumexp(lf, axis=-1)
-    loss = lse - jnp.sum(jnp.where(jnp.isneginf(lf) & (labels == 0.0), 0.0, lf) * labels, axis=-1) + z_loss * jnp.square(lse)
     return jnp.sum(jnp.where(m, loss, 0.0)) / count * valid
 
 
@@ -201,6 +204,6 @@ def sigmoid_cross_entropy(
     if weight is not None:
         labels = labels.astype(jnp.int32)
         valid = jnp.where(jnp.any(m & (labels >= weight.shape[0])), jnp.nan, 1.0)
-        return fused_cross_entropy(logits, weight, labels, m, sigmoid=True, chunk=chunk) / count * valid
+        return fused_cross_entropy(logits, weight, labels, m, sigmoid_loss, chunk=chunk) / count * valid
     z, y = jnp.where(m, logits.astype(jnp.float32), 0.0), labels.astype(jnp.float32)
     return jnp.sum(jnp.where(m, y * jax.nn.softplus(-z) + (1.0 - y) * jax.nn.softplus(z), 0.0)) / count

@@ -9,6 +9,7 @@ other names, as a custom layer's, and build other placements from REPLICATED.
 from typing import Any
 
 import jax
+import jaxtyping as jt
 
 from jaxmage import module
 
@@ -23,6 +24,12 @@ TP_VOCAB: Rules = (*REPLICATED, ("vocab", ("tp", "fsdp")), ("embed", "fsdp"), ("
 def mesh_axes(spec: jax.P | tuple[Any, ...]) -> tuple[str, ...]:
     """Returns the mesh axes a PartitionSpec, or a slice of one, splits over, in order."""
     return tuple(jax.tree.leaves(tuple(spec)))
+
+
+def feature_axes(x: jt.Array, w: jt.Array) -> tuple[str, ...] | None:
+    """Returns the mesh axes of w's major axis that x's rows do not use: those that split the features of x w^T."""
+    rows = mesh_axes(jax.typeof(x).sharding.spec[:-1])
+    return tuple(a for a in mesh_axes(jax.typeof(w).sharding.spec[:1]) if a not in rows) or None
 
 
 def spec(names: tuple[str | None, ...], rules: Rules) -> jax.P:

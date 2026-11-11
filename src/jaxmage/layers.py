@@ -24,12 +24,6 @@ class BatchStat(module.Variable):
     """A running statistic of BatchNorm, which no optimizer trains."""
 
 
-def _feature_axes(x: jt.Array, w: jt.Array) -> tuple[str, ...] | None:
-    """The mesh axes of w's major axis that x's rows do not use: those that split the features of x w^T."""
-    rows = sharding.mesh_axes(jax.typeof(x).sharding.spec[:-1])
-    return tuple(a for a in sharding.mesh_axes(jax.typeof(w).sharding.spec[:1]) if a not in rows) or None
-
-
 class Linear(module.Module):
     """y = x w^T + b, with w stored (dout, din), as PyTorch stores it, so the backward pass writes dW in the stored order.
 
@@ -66,7 +60,7 @@ class Linear(module.Module):
     @jax.named_scope("Linear")
     def __call__(self, x: jt.Float[jt.Array, "*batch din"], out_sharding: jax.P | None = None) -> jt.Float[jt.Array, "*batch dout"]:
         x = jnp.asarray(x, self.dtype)
-        default = jax.P(*jax.typeof(x).sharding.spec[:-1], _feature_axes(x, self.w.value))
+        default = jax.P(*jax.typeof(x).sharding.spec[:-1], sharding.feature_axes(x, self.w.value))
         y = jnp.dot(x, self.w.value.astype(x.dtype).T, out_sharding=default if out_sharding is None else out_sharding)
         return y if self.b is None else y + self.b.value.astype(x.dtype)
 
@@ -423,7 +417,7 @@ class Attention(module.Module):
         x = jnp.asarray(x, lin.dtype)
         batch, seq, _ = jax.typeof(x).sharding.spec
         w = lin.w.value.astype(x.dtype).reshape(stop - start, hd, x.shape[-1])
-        y = jnp.einsum("btd,hkd->bhtk", x, w, out_sharding=jax.P(batch, _feature_axes(x, lin.w.value), seq, None))
+        y = jnp.einsum("btd,hkd->bhtk", x, w, out_sharding=jax.P(batch, sharding.feature_axes(x, lin.w.value), seq, None))
         return ad_checkpoint.checkpoint_name(y if lin.b is None else y + lin.b.value.astype(y.dtype).reshape(stop - start, 1, hd), "qkv")
 
 
