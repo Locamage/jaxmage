@@ -3,7 +3,7 @@
 CPU (4 host devices): sharded meshes against one device, resuming from a checkpoint halfway; gradient
 accumulation against the full batch, with integer leaves and outputs; unrolled scans against rolled; SGD, AdamW and Muon (with consistent RMS) against optax; a state made again on a step compiled ahead; each optimizer sharded; the losses, ignored labels and attention masks against plain JAX or masks; packed sequences against
 one per row; a kernel of the user's, also head-major (layout "bhtk"), against Xla; CLIP and SigLIP losses against dense logits; float32 Newton-Schulz against float64 and optax (on any backend); attention given separate q, k and v against the fused projection; a vision model with cross-attention pooling; bf16 against
-float32; fine-tuning from a checkpoint; logging; the losses' values and gradients at large margins and at ties against float64, and NaN for labels past the vocab. GPU (JAX_PLATFORMS=cuda): cuDNN attention against XLA.
+float32; fine-tuning from a checkpoint; logging; the losses' values and gradients at large margins and at ties against float64, NaN for labels past the vocab, and logits of -inf and masked NaN rows against float64. GPU (JAX_PLATFORMS=cuda): cuDNN attention against XLA.
 TPU: an AOT compile for a v6e 2x2 slice, when libtpu is installed.
 """
 
@@ -1357,6 +1357,36 @@ def test_label_past_the_vocab_gives_nan_loss_and_gradients(loss: Callable[..., j
         t[3] = label
         for value, grad in on_meshes(loss, z, t):
             assert np.isnan(value) == nan and np.all(np.isnan(grad) == nan)
+
+
+def soft_softmax(z: jax.Array, t: jax.Array) -> jax.Array:
+    """Target probabilities: half on each row's label and half on the next of the first 5 classes, so none on class 5.
+    A label below 0 masks its row."""
+    return jm.cross_entropy(z, 0.5 * (jax.nn.one_hot(t, 6) + jax.nn.one_hot((t + 1) % 5, 6)), mask=t >= 0)
+
+
+def standard_soft(z: jax.Array, t: jax.Array) -> jax.Array:
+    """soft_softmax's reference, in float64."""
+    picked = jnp.take_along_axis(z, jnp.stack([t, (t + 1) % 5], axis=-1), axis=-1)
+    return jnp.mean(jax.nn.logsumexp(z, axis=-1) - 0.5 * jnp.sum(picked, axis=-1))
+
+
+@cpu4
+@pytest.mark.parametrize(("loss", "reference"), [(logits_softmax, standard), (soft_softmax, standard_soft)])
+def test_cross_entropy_from_logits_takes_infinite_logits_and_masked_nans(loss: Callable[..., jax.Array], reference: Callable[..., jax.Array]) -> None:
+    """8 rows of 6 logits: class 5's logits are -inf, with no label on it, and row 0 is NaN, with its label below 0.
+    The loss from logits and its gradient, with class ids and with probabilities, on one device and on four, match
+    float64 without that class and that row, and the gradient to both is 0."""
+    r = np.random.default_rng(0)
+    z, t = r.standard_normal((8, 6)).astype(np.float32), r.integers(0, 5, 8).astype(np.int32)
+    z[:, 5], z[0], t[0] = -np.inf, np.nan, -100
+    with jax.enable_x64(True):
+        want, inner = jax.value_and_grad(reference)(jnp.asarray(z[1:, :5], jnp.float64), jnp.asarray(t[1:]))
+    for value, grad in on_meshes(loss, z, t):
+        np.testing.assert_allclose(value, want, rtol=1e-6)
+        np.testing.assert_allclose(grad[1:, :5], inner, rtol=2e-5)
+        np.testing.assert_array_equal(grad[0], 0.0)
+        np.testing.assert_array_equal(grad[:, 5], 0.0)
 
 
 def test_newton_schulz_float32_matches_float64_and_optax() -> None:

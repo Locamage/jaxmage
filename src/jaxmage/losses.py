@@ -127,7 +127,8 @@ def cross_entropy(
     unembedding, and the CLIP loss with weight the embeddings of the other tower. With class ids, the loss and its
     gradient are accurate at any margin of the label's logit over the others, and without z_loss the gradient of each
     position sums to zero over the classes, up to rounding (see softmax_loss); with target probabilities it is the
-    standard form.
+    standard form. From logits, a class whose logit is -inf drops out of a position whose label is another class, or
+    gives it no probability, and a masked position's logits get no gradient, even when they are NaN.
 
     Args:
         logits: The logits or, given weight, the features x, whose logits are x weight^T.
@@ -155,12 +156,12 @@ def cross_entropy(
     count = jnp.maximum(jnp.sum(m, dtype=jnp.float32), 1.0)
     if weight is not None:
         return fused_cross_entropy(logits, weight, labels, m, z_loss=z_loss, chunk=chunk) / count * valid
-    lf = logits.astype(jnp.float32)
+    lf = jnp.where(m[..., None], logits.astype(jnp.float32), 0.0)
     if not soft:
         loss = softmax_loss(lf, jax.nn.one_hot(labels, vocab, dtype=bool, out_sharding=spec), z_loss)[0]
         return jnp.sum(jnp.where(m, loss, 0.0)) / count * valid
     lse = jax.nn.logsumexp(lf, axis=-1)
-    loss = lse - jnp.sum(lf * labels, axis=-1) + z_loss * jnp.square(lse)
+    loss = lse - jnp.sum(jnp.where(jnp.isneginf(lf) & (labels == 0.0), 0.0, lf) * labels, axis=-1) + z_loss * jnp.square(lse)
     return jnp.sum(jnp.where(m, loss, 0.0)) / count * valid
 
 
