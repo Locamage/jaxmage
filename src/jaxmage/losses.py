@@ -132,7 +132,7 @@ def cross_entropy(
     Args:
         logits: The logits or, given weight, the features x, whose logits are x weight^T.
         labels: Class ids, resharded like logits; a class below 0 is masked (as -100 in PyTorch), and a class of vocab
-            or more makes the loss NaN. Without weight, labels can also be target probabilities.
+            or more makes the loss and its gradients NaN. Without weight, labels can also be target probabilities.
         weight: The weight that makes the logits, (vocab, dim), or None.
         mask: The positions that count.
         z_loss: The weight of lse^2.
@@ -147,21 +147,21 @@ def cross_entropy(
         raise ValueError("given weight, labels are class ids, not probabilities")
     vocab = logits.shape[-1] if weight is None else weight.shape[0]
     labels = jax.reshard(labels, spec if soft else rows)
-    m, invalid = jax.reshard(jnp.broadcast_to(mask, logits.shape[:-1]), rows), jnp.float32(0.0)
+    m, valid = jax.reshard(jnp.broadcast_to(mask, logits.shape[:-1]), rows), jnp.float32(1.0)
     if not soft:
         labels = labels.astype(jnp.int32)
         m = m & (labels >= 0)
-        invalid = jnp.where(jnp.any(m & (labels >= vocab)), jnp.nan, 0.0)
+        valid = jnp.where(jnp.any(m & (labels >= vocab)), jnp.nan, 1.0)
     count = jnp.maximum(jnp.sum(m, dtype=jnp.float32), 1.0)
     if weight is not None:
-        return fused_cross_entropy(logits, weight, labels, m, z_loss=z_loss, chunk=chunk) / count + invalid
+        return fused_cross_entropy(logits, weight, labels, m, z_loss=z_loss, chunk=chunk) / count * valid
     lf = logits.astype(jnp.float32)
     if not soft:
         loss = softmax_loss(lf, jax.nn.one_hot(labels, vocab, dtype=bool, out_sharding=spec), z_loss)[0]
-        return jnp.sum(jnp.where(m, loss, 0.0)) / count + invalid
+        return jnp.sum(jnp.where(m, loss, 0.0)) / count * valid
     lse = jax.nn.logsumexp(lf, axis=-1)
     loss = lse - jnp.sum(lf * labels, axis=-1) + z_loss * jnp.square(lse)
-    return jnp.sum(jnp.where(m, loss, 0.0)) / count + invalid
+    return jnp.sum(jnp.where(m, loss, 0.0)) / count * valid
 
 
 @jax.named_scope("sigmoid_cross_entropy")
@@ -183,7 +183,7 @@ def sigmoid_cross_entropy(
     Args:
         logits: The logits or, given weight, the features x, whose logits are x weight^T.
         labels: Targets in [0, 1], resharded like logits; or, given weight, the positive column of each row. A column
-            below 0 means none, and a column of cols or more makes the loss NaN.
+            below 0 means none, and a column of cols or more makes the loss and its gradients NaN.
         weight: The weight that makes the logits, (cols, dim), or None.
         mask: The positions (given weight, the rows) that count.
         chunk: Given weight, the rows per device per step of fused_cross_entropy.
@@ -194,7 +194,7 @@ def sigmoid_cross_entropy(
     count = jnp.maximum(jnp.sum(m, dtype=jnp.float32), 1.0)
     if weight is not None:
         labels = labels.astype(jnp.int32)
-        invalid = jnp.where(jnp.any(m & (labels >= weight.shape[0])), jnp.nan, 0.0)
-        return fused_cross_entropy(logits, weight, labels, m, sigmoid=True, chunk=chunk) / count + invalid
+        valid = jnp.where(jnp.any(m & (labels >= weight.shape[0])), jnp.nan, 1.0)
+        return fused_cross_entropy(logits, weight, labels, m, sigmoid=True, chunk=chunk) / count * valid
     z, y = logits.astype(jnp.float32), labels.astype(jnp.float32)
     return jnp.sum(jnp.where(m, y * jax.nn.softplus(-z) + (1.0 - y) * jax.nn.softplus(z), 0.0)) / count
