@@ -63,12 +63,12 @@ Do not use these settings:
   yourself. The loss never keeps all of the logits in memory. For vocab 50304 and 16k rows, the time decreases from
   20.8 ms to 16.1 ms and the memory from 6.6 GB to 0.7 GB. Use the default `chunk`. Larger chunks give less than
   1% in a full step and use more memory. To divide the memory of the gathered head weight, split the vocab over a
-  tensor-parallel axis: use `rules=jm.TP_VOCAB`. It lists that axis first, as `("vocab", ("tp", "fsdp"))`. The
+  tensor-parallel axis: set `jm.rules(jm.TP_VOCAB)`. It lists that axis first, as `("vocab", ("tp", "fsdp"))`. The
   other order adds a permute of the weight.
 - **Precision.** Set `dtype=jnp.bfloat16` and keep `param_dtype` as float32. The norms, softmaxes and losses
   calculate in float32.
-- **Sharding.** Give the layers `rules=jm.FSDP`. For tensor parallelism, use `rules=jm.TP`. Give each name one
-  placement: two placements for one name raise an error. A vocab-sharded `Embed` sends ids and rows, not the
+- **Sharding.** Set `jm.rules(jm.FSDP)` next to `jax.set_mesh`. For tensor parallelism, set `jm.rules(jm.TP)`.
+  Give each name one placement: two placements for one name raise an error. A vocab-sharded `Embed` sends ids and rows, not the
   table. On 256 TPU v6e chips with a vocab of 128k, it sends 34 MB of all-to-alls. Without it, the step gathers
   525 MB and all-reduces a 1.05 GB gradient.
 - **Muon.** Give Muon the weight matrices, for example `wrt="blocks/.*/w"`. Muon makes one matrix for each

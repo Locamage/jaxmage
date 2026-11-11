@@ -43,6 +43,8 @@ import jaxmage as jm
 
 VOCAB, DIM, DEPTH, HEADS, SEQ, BATCH, STEPS = 64, 32, 2, 4, 16, 8, 32
 cpu4 = pytest.mark.skipif(jax.device_count() < 4 or jax.default_backend() != "cpu", reason="needs 4 CPU devices")
+CONV: jm.Rules = (*jm.DP, ("conv_out", "fsdp"))
+jm.rules(jm.FSDP)
 
 
 def layered(x: Any) -> Any:
@@ -67,11 +69,10 @@ class GPT(jm.Module):
         kv_heads: int = HEADS,
         head_dim: int = DIM // HEADS,
         stack: Any = None,
-        rules: jm.Rules = jm.FSDP,
         dtype: jax.typing.DTypeLike = jnp.float32,
     ) -> None:
         k1, k2 = jax.random.split(key)
-        self.embed = jm.Embed(VOCAB, dim, k1, rules=rules, dtype=dtype, param_dtype=jnp.float32)
+        self.embed = jm.Embed(VOCAB, dim, k1, dtype=dtype, param_dtype=jnp.float32)
         make = functools.partial(
             jm.Block,
             dim,
@@ -79,7 +80,6 @@ class GPT(jm.Module):
             norm=jm.RMSNorm,
             attn=functools.partial(attn, heads=HEADS, kv_heads=kv_heads, head_dim=head_dim),
             ffn=functools.partial(jm.MLP, act=jax.nn.silu, gated=True),
-            rules=rules,
             dtype=dtype,
             param_dtype=jnp.float32,
         )
@@ -298,7 +298,7 @@ def test_rules_place_fsdp_and_tensor_parallel_as_one_device() -> None:
     """A Stacked GPT trained under jm.FSDP, jm.TP and jm.TP_VOCAB on a (data, fsdp, tp) mesh matches one device, with
     the table and each block's up, gate, down, qkv and out weights split as their names and the rules say. The FSDP
     state loads, and reshards with jm.specs, onto jm.TP bit for bit, as does a Hyperball state, whose norms keep axes
-    of size 1. A name with no rule raises, as does a name with two placements."""
+    of size 1. A name with no rule raises, as do a name with two placements and ids that the rules split otherwise."""
     major, minor, table = jax.P(None, "tp", "fsdp"), jax.P(None, "fsdp", "tp"), jax.P("fsdp", None)
     placed = {jm.FSDP: [table, *[jax.P(None, "fsdp", None)] * 5], jm.TP: [table, major, major, minor, major, minor], jm.TP_VOCAB: [jax.P(("tp", "fsdp"), None), major, major, minor, major, minor]}
     with jax.set_mesh(jax.make_mesh((1, 1), ("data", "fsdp"), devices=jax.devices()[:1])):
@@ -306,17 +306,22 @@ def test_rules_place_fsdp_and_tensor_parallel_as_one_device() -> None:
     curves, states = {}, {}
     with jax.set_mesh(jax.make_mesh((1, 2, 2), ("data", "fsdp", "tp"))), tempfile.TemporaryDirectory() as d:
         for rules in placed:
-            curves[rules], states[rules] = train(jax.jit(functools.partial(init, rules=rules, stack=jm.Stacked))(), tokens())
+            with jm.rules(rules):
+                curves[rules], states[rules] = train(jax.jit(functools.partial(init, stack=jm.Stacked))(), tokens())
         ck = jm.Checkpoints(d, every=1)
         ck.save(STEPS, states[jm.FSDP], force=True)
         ck.close()
-        moved = (ck.load(jax.eval_shape(functools.partial(init, rules=jm.TP, stack=jm.Stacked))), jax.reshard(states[jm.FSDP], jm.specs(states[jm.FSDP], jm.TP)))
+        with jm.rules(jm.TP):
+            abstract = jax.eval_shape(functools.partial(init, stack=jm.Stacked))
+        moved = (ck.load(abstract), jax.reshard(states[jm.FSDP], jm.specs(states[jm.FSDP], jm.TP)))
         hyperball = jax.jit(functools.partial(init, "hyperball", stack=jm.Stacked))()
         radii = jax.reshard(hyperball, jm.specs(hyperball, jm.TP)).state[0][1]
         with pytest.raises(ValueError, match=r"no rule for the logical axes \['hidden'\]"):
-            jm.Linear(4, 4, jax.random.key(0), axes=("embed", "hidden"), rules=jm.FSDP)
-        with pytest.raises(ValueError, match=r"more than one placement for the logical axes \['mlp', 'heads'\]"):
-            jm.Linear(4, 4, jax.random.key(0), axes=("embed", "mlp"), rules=(("mlp", "tp"), ("heads", "tp"), *jm.FSDP))
+            jm.Linear(4, 4, jax.random.key(0), axes=("embed", "hidden"))
+        with pytest.raises(ValueError, match=r"more than one placement for the logical axes \['mlp', 'heads'\]"), jm.rules((("mlp", "tp"), ("heads", "tp"), *jm.FSDP)):
+            jm.Linear(4, 4, jax.random.key(0), axes=("embed", "mlp"))
+        with pytest.raises(ValueError, match="the ids are split as"):
+            jm.Embed(4, 4, jax.random.key(0))(jnp.zeros((2, 2), jnp.int32))
     for rules, specs in placed.items():
         np.testing.assert_allclose(curves[rules], want, rtol=0, atol=2e-5)
         assert weight_specs(states[rules].model) == specs
@@ -666,7 +671,7 @@ class DropLayer(jm.Module):
     drop: jm.Dropout
 
     def __init__(self, key: jax.Array) -> None:
-        self.lin, self.drop = jm.Linear(DIM, DIM, key, axes=("embed", "mlp"), rules=jm.FSDP), jm.Dropout(0.3)
+        self.lin, self.drop = jm.Linear(DIM, DIM, key, axes=("embed", "mlp")), jm.Dropout(0.3)
 
     def __call__(self, x: jax.Array, key: jax.Array) -> jax.Array:
         return x + self.drop(jnp.tanh(self.lin(x)), key)
@@ -939,6 +944,8 @@ def test_logger_records_training() -> None:
 
 
 class Vision(jm.Module):
+    """A conv split by its outputs, as the rules CONV say, then norms, an MLP and a pooling attention with whole weights."""
+
     conv: jm.Conv
     ln: jm.LayerNorm
     bn: jm.BatchNorm
@@ -951,13 +958,14 @@ class Vision(jm.Module):
     def __init__(self, key: jax.Array) -> None:
         k1, k2, k3, k4, k5 = jax.random.split(key, 5)
         f32 = jnp.float32
-        self.conv = jm.Conv(1, 16, (3, 3), k1, rules=(*jm.FSDP, ("conv_out", "fsdp")), dtype=f32, param_dtype=f32)
+        with jm.rules(CONV):
+            self.conv = jm.Conv(1, 16, (3, 3), k1, dtype=f32, param_dtype=f32)
+            self.mlp = jm.MLP(16, 32, k2, act=jax.nn.gelu, gated=True, dtype=f32, param_dtype=f32)
+            self.pool = jm.Attention(16, k4, heads=2, kv_heads=2, head_dim=8, dtype=f32, param_dtype=f32)
         self.ln = jm.LayerNorm(16, dtype=f32, param_dtype=f32)
         self.bn = jm.BatchNorm(16, momentum=0.8, dtype=f32, param_dtype=f32)
         self.drop = jm.Dropout(0.1)
-        self.mlp = jm.MLP(16, 32, k2, act=jax.nn.gelu, gated=True, dtype=f32, param_dtype=f32)
         self.probe = jm.Param(0.02 * jax.random.normal(k3, (1, 1, 16)))
-        self.pool = jm.Attention(16, k4, heads=2, kv_heads=2, head_dim=8, dtype=f32, param_dtype=f32)
         self.head = jm.Linear(16, 4, k5, dtype=f32, param_dtype=f32)
 
     def __call__(self, images: jax.Array, key: jax.Array | None = None) -> tuple[jax.Array, "Vision"]:
@@ -1061,7 +1069,8 @@ def test_batchnorm_axis_name_trains_in_shard_map_as_explicit() -> None:
             logits, m = m(x)
             return plain_sigmoid(logits, y), m
 
-        (value, model), grads = jax.value_and_grad(f, has_aux=True)(opt.model)
+        with jm.rules(jm.REPLICATED):
+            (value, model), grads = jax.value_and_grad(f, has_aux=True)(opt.model)
         return opt.update(jax.tree.map(lambda g: jax.lax.pmean(g, axes), grads), model), jax.lax.pmean(value, axes)
 
     def init() -> jm.Optimizer:
@@ -1122,7 +1131,8 @@ def manual_step(opt: jm.Optimizer, batch: jax.Array) -> tuple[jm.Optimizer, jax.
         def reduce(g: jax.Array, spec: jax.P) -> jax.Array:
             return jax.lax.psum(g, tuple(a for a in ("data", "fsdp") if a not in jax.tree.leaves(tuple(spec)))) / jax.lax.axis_size(("data", "fsdp"))
 
-        value, grads = jax.value_and_grad(loss)(model)
+        with jm.rules(jm.REPLICATED):
+            value, grads = jax.value_and_grad(loss)(model)
         return jax.lax.pmean(value, ("data", "fsdp")), jax.tree.map(reduce, grads, specs)
 
     value, grads = jax.shard_map(local, in_specs=(specs, jax.P(("data", "fsdp"))), out_specs=(jax.P(), specs), check_vma=False)(opt.model, batch)
@@ -1219,8 +1229,8 @@ class Towers(jm.Module):
 
     def __init__(self, key: jax.Array) -> None:
         k1, k2 = jax.random.split(key)
-        self.image = jm.Linear(16, 8, k1, axes=("embed", None), rules=jm.FSDP, dtype=jnp.float32, param_dtype=jnp.float32)
-        self.text = jm.Embed(32, 8, k2, rules=jm.FSDP, dtype=jnp.float32, param_dtype=jnp.float32)
+        self.image = jm.Linear(16, 8, k1, axes=("embed", None), dtype=jnp.float32, param_dtype=jnp.float32)
+        self.text = jm.Embed(32, 8, k2, dtype=jnp.float32, param_dtype=jnp.float32)
         self.scale, self.bias = jm.Param(jnp.float32(2.0)), jm.Param(jnp.float32(-2.0))
 
     def __call__(self, images: jax.Array, ids: jax.Array) -> tuple[jax.Array, jax.Array]:
@@ -1240,11 +1250,16 @@ def clip(m: Towers, images: jax.Array, ids: jax.Array, shift: int = 0) -> jax.Ar
     return 0.5 * (jm.cross_entropy(s * x, pairs(x) + shift, t) + jm.cross_entropy(s * t, pairs(t) + shift, x))
 
 
+COLUMNS: jm.Rules = (*jm.REPLICATED, ("act_vocab", ("data", "fsdp")))
+
+
 def clip_dense(m: Towers, images: jax.Array, ids: jax.Array) -> jax.Array:
-    """The text->image half takes logits.T, whose rows are whole and columns sharded."""
+    """The text->image half takes logits.T, whose rows are whole and columns sharded, as the rules COLUMNS say."""
     x, t = m(images, ids)
     logits = jnp.exp(m.scale.value) * jnp.dot(x, t.T, out_sharding=jax.typeof(x).sharding.spec)
-    return 0.5 * (jm.cross_entropy(logits, pairs(x)) + jm.cross_entropy(logits.T, pairs(x)))
+    with jm.rules(COLUMNS):
+        text = jm.cross_entropy(logits.T, pairs(x))
+    return 0.5 * (jm.cross_entropy(logits, pairs(x)) + text)
 
 
 def siglip(m: Towers, images: jax.Array, ids: jax.Array, shift: int = 0) -> jax.Array:
@@ -1261,7 +1276,8 @@ def siglip_dense(m: Towers, images: jax.Array, ids: jax.Array) -> jax.Array:
     x, t = m(images, ids)
     logits = jnp.exp(m.scale.value) * jnp.dot(x, t.T, out_sharding=jax.typeof(x).sharding.spec) + m.bias.value
     eye = jax.reshard(jnp.eye(x.shape[0]), jax.typeof(logits).sharding.spec)
-    return jm.sigmoid_cross_entropy(logits.T, eye) * x.shape[0]
+    with jm.rules(COLUMNS):
+        return jm.sigmoid_cross_entropy(logits.T, eye) * x.shape[0]
 
 
 def towers_opt() -> jm.Optimizer:
@@ -1564,7 +1580,8 @@ class Convs(jm.Module):
 
     def __init__(self, key: jax.Array) -> None:
         k1, k2 = jax.random.split(key)
-        self.conv = jm.Conv(1, 16, (3, 3), k1, bias=False, rules=(*jm.FSDP, ("conv_out", "fsdp")), dtype=jnp.float32, param_dtype=jnp.float32)
+        with jm.rules(CONV):
+            self.conv = jm.Conv(1, 16, (3, 3), k1, bias=False, dtype=jnp.float32, param_dtype=jnp.float32)
         self.stack = jm.Stacked(conv_layer, 2, k2)
 
 

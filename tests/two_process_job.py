@@ -34,7 +34,7 @@ def batch(position: int) -> tuple[jax.Array, jax.Array]:
 
 
 def init() -> jm.Optimizer:
-    return jm.Optimizer(jm.Linear(DIM, 1, jax.random.key(0), axes=("embed", None), rules=jm.FSDP), jm.AdamW(jm.constant(0.1), wrt=jm.Param))
+    return jm.Optimizer(jm.Linear(DIM, 1, jax.random.key(0), axes=("embed", None)), jm.AdamW(jm.constant(0.1), wrt=jm.Param))
 
 
 @jax.jit(donate_argnums=0)
@@ -53,6 +53,7 @@ if mode == "recount":
         print(json.dumps(str(e)))
     sys.exit()
 jax.set_mesh(jax.make_mesh((2, 2), ("data", "fsdp")))
+jm.rules(jm.FSDP)
 opt = ckpt.load(jax.eval_shape(init)) if mode == "resume" else jax.jit(init)()
 position = ckpt.data(into=jm.PerProcess()).value if mode == "resume" else 0
 losses = []

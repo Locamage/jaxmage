@@ -1,11 +1,16 @@
-"""Logical axis rules, as MaxText and Flax write them: (name, mesh axes) pairs that place the weights' named axes.
+"""Logical axis rules, as MaxText and Flax write them: (name, mesh axes) pairs that place the named axes of weights
+and activations.
 
 Layers name their weights' axes: "vocab", "embed", "mlp", "heads", "conv_in", "conv_out", and "layers" for Stacked's
-leading axis. Rules list (name, mesh axes) pairs: FSDP for a ("data", "fsdp") mesh, TP for tensor parallelism on a
-third "tp" axis, and TP_VOCAB as TP with the vocab over ("tp", "fsdp") too. A name takes one placement: add pairs for
-other names, as a custom layer's, and build other placements from REPLICATED.
+leading axis. They name their activations' axes apart from them: "batch", "length", "act_embed", "act_mlp", "act_heads"
+and "act_vocab". Rules list (name, mesh axes) pairs: DP (the default) splits only the batch, over ("data", "fsdp"); FSDP
+also splits the weights over "fsdp"; TP is tensor parallelism on a third "tp" axis; and TP_VOCAB is TP with the vocab over
+("tp", "fsdp") too. A name takes one placement: add pairs for other names, as a custom layer's (a Linear whose dout is
+named "hidden" also needs a pair for "act_hidden", its output), and build other placements from REPLICATED, which
+splits nothing.
 """
 
+import threading
 from typing import Any
 
 import jax
@@ -15,10 +20,37 @@ from jaxmage import module
 
 type Rules = tuple[tuple[str, str | tuple[str, ...] | None], ...]
 
-REPLICATED: Rules = (("vocab", None), ("embed", None), ("mlp", None), ("heads", None), ("conv_in", None), ("conv_out", None), ("layers", None))
-FSDP: Rules = (*REPLICATED, ("vocab", "fsdp"), ("embed", "fsdp"), ("mlp", "fsdp"), ("heads", "fsdp"))
-TP: Rules = (*REPLICATED, ("vocab", "fsdp"), ("embed", "fsdp"), ("mlp", "tp"), ("heads", "tp"))
-TP_VOCAB: Rules = (*REPLICATED, ("vocab", ("tp", "fsdp")), ("embed", "fsdp"), ("mlp", "tp"), ("heads", "tp"))
+REPLICATED: Rules = tuple((name, None) for name in ("vocab", "embed", "mlp", "heads", "conv_in", "conv_out", "layers", "batch", "length", "act_embed", "act_mlp", "act_heads", "act_vocab"))
+DP: Rules = (*REPLICATED, ("batch", ("data", "fsdp")))
+FSDP: Rules = (*DP, ("vocab", "fsdp"), ("embed", "fsdp"), ("mlp", "fsdp"), ("heads", "fsdp"))
+TP: Rules = (*DP, ("vocab", "fsdp"), ("embed", "fsdp"), ("mlp", "tp"), ("heads", "tp"), ("act_mlp", "tp"), ("act_heads", "tp"))
+TP_VOCAB: Rules = (*DP, ("vocab", ("tp", "fsdp")), ("embed", "fsdp"), ("mlp", "tp"), ("heads", "tp"), ("act_mlp", "tp"), ("act_heads", "tp"), ("act_vocab", ("tp", "fsdp")))
+
+
+class _State(threading.local):
+    rules: Rules = DP
+
+
+_STATE = _State()
+
+
+class rules:
+    """Sets this thread's rules, which the layers and the losses read through logical, as jax.set_mesh sets the mesh:
+    as a call or as a context manager.
+
+    Layers read the rules when they make their weights and when they run. A jitted function reads them when it traces,
+    and keeps them for inputs of the same shardings. Inside a shard_map over the batch's mesh axes, enter
+    rules(REPLICATED): there each device holds whole arrays.
+    """
+
+    def __init__(self, rules: Rules) -> None:
+        self._previous, _STATE.rules = _STATE.rules, rules
+
+    def __enter__(self) -> None:
+        pass
+
+    def __exit__(self, *exc: object) -> None:
+        _STATE.rules = self._previous
 
 
 def mesh_axes(spec: jax.P | tuple[Any, ...]) -> tuple[str, ...]:
@@ -59,6 +91,16 @@ def spec(names: tuple[str | None, ...], rules: Rules) -> jax.P:
         taken = set(mesh_axes(tuple(entries)))
         entries.append(next((m for n, m in rules if n == name and m is not None and taken.isdisjoint(mesh_axes((m,)))), None))
     return jax.P(*entries)
+
+
+def logical(names: tuple[str | None, ...]) -> jax.P:
+    """Returns spec(names, rules) under the rules that jm.rules set."""
+    return spec(names, _STATE.rules)
+
+
+def row_names(n: int) -> tuple[str | None, ...]:
+    """Returns the names of an activation's n leading axes: "batch", "length", then unnamed axes."""
+    return ("batch", "length", *(None,) * n)[:n]
 
 
 def specs[T](tree: T, rules: Rules) -> T:

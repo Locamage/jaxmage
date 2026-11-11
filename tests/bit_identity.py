@@ -23,8 +23,8 @@ CASES = (("fsdp", jm.FSDP, (2, 2), ("data", "fsdp")), ("tp", jm.TP, (1, 2, 2), (
 def main() -> None:
     for name, rules, shape, axes in CASES:
         for optimizer in ("adamw", "muon"):
-            with jax.set_mesh(jax.make_mesh(shape, axes)):
-                opt, batches = jax.jit(functools.partial(test_e2e.init, optimizer, rules=rules, stack=jm.Stacked))(), test_e2e.tokens(8)
+            with jax.set_mesh(jax.make_mesh(shape, axes)), jm.rules(rules):
+                opt, batches = jax.jit(functools.partial(test_e2e.init, optimizer, stack=jm.Stacked))(), test_e2e.tokens(8)
                 hlo = str(test_e2e.train_step.lower(opt, batches[0]).compile().as_text())
                 losses = test_e2e.train(opt, batches)[0]
             print(name, optimizer, hashlib.sha256(re.sub(r"(?m)^\d+ .*\n|, metadata=\{[^}]*\}", "", hlo).encode()).hexdigest(), *(float(x).hex() for x in losses))

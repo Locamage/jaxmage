@@ -38,7 +38,6 @@ class ViT(jm.Module):
             norm=jm.RMSNorm,
             attn=functools.partial(jm.Attention, heads=heads, kv_heads=heads, head_dim=dim // heads),
             ffn=jm.MLP,
-            rules=jm.FSDP,
             dtype=jnp.bfloat16,
             param_dtype=jnp.float32,
         )
@@ -80,6 +79,7 @@ def main(
     jax.config.update("jax_persistent_cache_min_compile_time_secs", 0)
     jax.config.update("jax_threefry_gpu_kernel_lowering", True)
     jax.set_mesh(jax.make_mesh((1, jax.device_count()), ("data", "fsdp")))
+    jm.rules(jm.FSDP)
 
     def load_split(split: str, *, training: bool = False) -> Any:
         ds: Any = tfds.load("mnist", split=split, as_supervised=True)

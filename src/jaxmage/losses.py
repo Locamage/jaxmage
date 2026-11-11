@@ -133,9 +133,10 @@ def cross_entropy(
     they are NaN.
 
     Args:
-        logits: The logits or, given weight, the features x, whose logits are x weight^T.
-        labels: Class ids, resharded like logits; a class below 0 is masked (as -100 in PyTorch), and a class of vocab
-            or more makes the loss and its gradients NaN. Without weight, labels can also be target probabilities.
+        logits: The logits or, given weight, the features x, whose logits are x weight^T, split as the rules say.
+        labels: Class ids, resharded as the rules split the rows; a class below 0 is masked (as -100 in PyTorch), and
+            a class of vocab or more makes the loss and its gradients NaN. Without weight, labels can also be target
+            probabilities.
         weight: The weight that makes the logits, (vocab, dim), or None.
         mask: The positions that count.
         z_loss: The weight of lse^2.
@@ -144,8 +145,8 @@ def cross_entropy(
     Raises:
         ValueError: Given weight, labels that are probabilities.
     """
-    spec = jax.typeof(logits).sharding.spec
-    soft, rows = jnp.issubdtype(labels.dtype, jnp.floating), jax.P(*spec[:-1])
+    names, soft = sharding.row_names(logits.ndim - 1), jnp.issubdtype(labels.dtype, jnp.floating)
+    rows, spec = sharding.logical(names), sharding.logical((*names, "act_vocab"))
     if soft and weight is not None:
         raise ValueError("given weight, labels are class ids, not probabilities")
     vocab = logits.shape[-1] if weight is None else weight.shape[0]
@@ -185,15 +186,15 @@ def sigmoid_cross_entropy(
     no gradient, even when it is NaN.
 
     Args:
-        logits: The logits or, given weight, the features x, whose logits are x weight^T.
-        labels: Targets in [0, 1], resharded like logits; or, given weight, the positive column of each row. A column
-            below 0 means none, and a column of cols or more makes the loss and its gradients NaN.
+        logits: The logits or, given weight, the features x, whose logits are x weight^T, split as the rules say.
+        labels: Targets in [0, 1], resharded as the rules split the logits; or, given weight, the positive column of
+            each row. A column below 0 means none, and a column of cols or more makes the loss and its gradients NaN.
         weight: The weight that makes the logits, (cols, dim), or None.
         mask: The positions (given weight, the rows) that count.
         chunk: Given weight, the rows per device per step of fused_cross_entropy.
     """
-    spec, shape = jax.typeof(logits).sharding.spec, logits.shape
-    spec, shape = (spec, shape) if weight is None else (jax.P(*spec[:-1]), shape[:-1])
+    names = sharding.row_names(logits.ndim - 1)
+    spec, shape = (sharding.logical((*names, "act_vocab")), logits.shape) if weight is None else (sharding.logical(names), logits.shape[:-1])
     m, labels = jax.reshard(jnp.broadcast_to(mask, shape), spec), jax.reshard(labels, spec)
     count = jnp.maximum(jnp.sum(m, dtype=jnp.float32), 1.0)
     if weight is not None:

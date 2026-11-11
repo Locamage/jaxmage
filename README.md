@@ -28,14 +28,15 @@ class Net(jm.Module):
 
     def __init__(self, key: jax.Array) -> None:
         k1, k2 = jax.random.split(key)
-        self.hidden = jm.Linear(784, 512, k1, axes=("embed", "mlp"), rules=jm.FSDP)
-        self.out = jm.Linear(512, 10, k2, axes=("embed", None), rules=jm.FSDP)
+        self.hidden = jm.Linear(784, 512, k1, axes=("embed", "mlp"))
+        self.out = jm.Linear(512, 10, k2, axes=("embed", None))
 
     def __call__(self, x: jax.Array) -> jax.Array:
         return self.out(jax.nn.relu(self.hidden(x)))
 
 
 jax.set_mesh(jax.make_mesh((1, jax.device_count()), ("data", "fsdp")))
+jm.rules(jm.FSDP)
 opt = jm.Optimizer(Net(jax.random.key(0)), jm.AdamW(jm.constant(1e-3), wrt=jm.Param))
 
 
@@ -71,16 +72,20 @@ a function.
 
 **Sharding** comes from names. Layers name their weights' axes (`Embed`'s `("vocab", "embed")`, `MLP`'s
 `("embed", "mlp")` and `("mlp", "embed")`, `Attention`'s `("embed", "heads")` and `("heads", "embed")`,
-`Stacked`'s leading `"layers"`), and `rules` maps names to mesh axes with `(name, mesh axes)` pairs, like
-MaxText's and Flax's logical axis rules: `jm.REPLICATED` by default, `jm.FSDP` for `("data", "fsdp")` meshes,
-`jm.TP` for tensor parallelism on a third `"tp"` axis, and `jm.TP_VOCAB` to split the vocab over
-`("tp", "fsdp")` too. Each axis of a weight, major first, takes its name's mesh axes unless an earlier axis took
-one of them, and a `None` rule only declares its name. So `jm.FSDP` splits each weight's major axis: the
+`Stacked`'s leading `"layers"`) and their activations' axes (`"batch"`, `"length"`, `"act_embed"`, `"act_mlp"`,
+`"act_heads"`, `"act_vocab"`). Rules map names to mesh axes with `(name, mesh axes)` pairs, like MaxText's and
+Flax's logical axis rules. Set them with `jm.rules(...)` next to `jax.set_mesh`, as a call or as a context
+manager: `jm.DP` by default, which splits only the batch, over `("data", "fsdp")`; `jm.FSDP` to split the weights
+over `"fsdp"` too; `jm.TP` for tensor parallelism on a third `"tp"` axis; and `jm.TP_VOCAB` to split the vocab
+over `("tp", "fsdp")` too. Layers read the rules when they make their weights and when they run. A jitted
+function reads them when it traces, and keeps them. `jm.logical(names)` gives the `PartitionSpec` of an array with those names,
+for the `out_sharding` of your own layers. Each axis, major first, takes its name's mesh axes unless an earlier
+axis took one of them, and a `None` rule only declares its name. So `jm.FSDP` splits each weight's major axis: the
 embedding table by vocab, and each `Linear` weight, stored `(dout, din)` as in PyTorch, by `dout`. A name with
-no rule raises, as does a name with two placements: build other placements from `jm.REPLICATED`.
-`jm.specs(tree, rules)` gives a tree's specs under other rules, for `jax.reshard`. Layers shard their outputs
-like their inputs, and a mesh is always required (`jax.set_mesh`). There are no fallbacks: an impossible layout
-raises JAX's error instead of quietly running slowly.
+no rule raises, as does a name with two placements: build other placements from `jm.REPLICATED`, which splits
+nothing. A `Linear` whose `dout` is named `"hidden"` also needs a pair for `"act_hidden"`, its output. `jm.specs(tree, rules)` gives a tree's specs under other rules, for `jax.reshard`. `Embed` raises when
+its ids are not split as the rules split `("batch", "length")`, and a mesh is always required (`jax.set_mesh`).
+There are no fallbacks: an impossible layout raises JAX's error instead of quietly running slowly.
 
 **Precision** is `dtype` (what a layer computes in) and `param_dtype` (what it stores), both float32 by
 default. `dtype=jnp.bfloat16` gives bf16 compute with float32 weights. Norms and losses compute their
@@ -99,9 +104,9 @@ statistics in float32.
 
 ## Training at scale
 
-**Meshes.** Use a `("data", "fsdp")` mesh and `rules=jm.FSDP`. On TPU, FSDP over the whole slice works. On
+**Meshes.** Use a `("data", "fsdp")` mesh and `jm.rules(jm.FSDP)`. On TPU, FSDP over the whole slice works. On
 GPU clusters, keep FSDP inside a node and data parallelism across nodes, e.g.
-`jax.make_mesh((32, 8), ("data", "fsdp"))` for 32 nodes of 8 GPUs. A third `"tp"` axis with `rules=jm.TP`
+`jax.make_mesh((32, 8), ("data", "fsdp"))` for 32 nodes of 8 GPUs. A third `"tp"` axis with `jm.rules(jm.TP)`
 gives tensor parallelism: an up projection's `(dout, din)` weight split `("tp", "fsdp")` and a down
 projection's split `("fsdp", "tp")`.
 
@@ -127,7 +132,7 @@ class Causal:
         return jnp.einsum("bhqk,bkhd->bqhd", jax.nn.softmax(scores), v)
 
 
-attn = jm.Attention(256, jax.random.key(1), heads=8, kv_heads=8, head_dim=32, impl=Causal(), rules=jm.FSDP)
+attn = jm.Attention(256, jax.random.key(1), heads=8, kv_heads=8, head_dim=32, impl=Causal())
 h = attn(jm.global_array(rng.standard_normal((8, 64, 256), np.float32)))
 ```
 
@@ -147,7 +152,7 @@ weights to its compute dtype. `remat` names the values each layer's backward kee
 from functools import partial
 
 attn = partial(jm.Attention, heads=8, kv_heads=8, head_dim=32)
-make = partial(jm.Block, 256, 1024, norm=jm.RMSNorm, attn=attn, ffn=jm.MLP, rules=jm.FSDP)
+make = partial(jm.Block, 256, 1024, norm=jm.RMSNorm, attn=attn, ffn=jm.MLP)
 blocks = jm.Stacked(make, 4, jax.random.key(4), remat=("qkv", "out_proj", "mlp_up", "mlp_down"))
 h = blocks(h, jm.rope_tables(64, 32))
 ```
@@ -229,7 +234,8 @@ equals the unsharded one.
 `jax.shard_map(..., check_vma=False)` over the whole step works as in Flax or Equinox: you write the
 collectives. Gather the weights, `psum` each gradient over the axes its weight was not gathered on (the
 gather's transpose already sums the rest) and divide by the device count, and call `update` after the
-`shard_map`, in the same jit. `check_vma=False` lets `Attention`'s own `shard_map` nest inside yours.
+`shard_map`, in the same jit. `check_vma=False` lets `Attention`'s own `shard_map` nest inside yours. Enter
+`jm.rules(jm.REPLICATED)` inside: there each device holds whole arrays.
 
 ```python
 from jax.ad_checkpoint import checkpoint_name
@@ -258,7 +264,8 @@ def manual_step(opt: jm.Optimizer, x: jax.Array, y: jax.Array) -> tuple[jm.Optim
         def loss(m: Net) -> jax.Array:
             return jm.cross_entropy(jax.tree.map(gather, m, specs)(x), y)
 
-        value, grads = jax.value_and_grad(loss)(model)
+        with jm.rules(jm.REPLICATED):
+            value, grads = jax.value_and_grad(loss)(model)
         return jax.lax.pmean(value, AXES), jax.tree.map(reduce, grads, specs)
 
     run = jax.shard_map(local, in_specs=(specs, jax.P(AXES), jax.P(AXES)), out_specs=(jax.P(), specs), check_vma=False)
@@ -281,7 +288,7 @@ opt, loss = manual_step(opt, x, y)
   `shard_map`.
 - A `shard_map` over some axes only (`axis_names={"data", "fsdp"}`) leaves the others, such as `"tp"`,
   explicit inside, as jaxmage's layers expect: leave them out of the specs you gather and pass as
-  `in_specs`.
+  `in_specs`, and enter rules that place only the names on those axes.
 
 **Checkpoints.**
 
@@ -363,8 +370,9 @@ TensorFlow is installed: epath then goes through its `gfile`, or through gcsfs w
 - **Embedding lookups move ids and rows, not the table.** A vocab-sharded table is looked up through its
   `dim`-split layout. On 256 v6e chips with a 128k vocab, that replaced a 525 MB table gather and a 1.05 GB
   float32 gradient all-reduce per step with 34 MB all-to-alls.
-- **Losses take labels sharded any way.** The dense losses reshard labels and masks like the logits, so
-  CLIP's text-to-image direction (`cross_entropy(logits.T, labels)`) works on any mesh.
+- **Losses take labels sharded any way.** The losses reshard labels and masks as the rules split the
+  logits. For CLIP's text-to-image direction (`cross_entropy(logits.T, labels)`), enter rules that split
+  `"act_vocab"` over the batch's mesh axes, as `COLUMNS` in [tests/test_e2e.py](tests/test_e2e.py).
 - **Contrastive logits stay float32.** The fused losses make logits in float32 from bf16 inputs; rounded
   to bf16, at a logit scale of 100, they would be good to only about ±0.25.
 

@@ -38,7 +38,7 @@ class GPT(jm.Module):
         unroll: bool = False,
     ) -> None:
         k1, k2 = jax.random.split(key)
-        self.embed = jm.Embed(vocab, dim, k1, rules=jm.FSDP, dtype=jnp.bfloat16, param_dtype=jnp.float32)
+        self.embed = jm.Embed(vocab, dim, k1, dtype=jnp.bfloat16, param_dtype=jnp.float32)
         make = functools.partial(
             jm.Block,
             dim,
@@ -46,7 +46,6 @@ class GPT(jm.Module):
             norm=jm.RMSNorm,
             attn=functools.partial(jm.Attention, heads=heads, kv_heads=heads, head_dim=dim // heads, impl=impl),
             ffn=functools.partial(jm.MLP, act=jax.nn.silu, gated=True),
-            rules=jm.FSDP,
             dtype=jnp.bfloat16,
             param_dtype=jnp.float32,
         )
@@ -81,6 +80,7 @@ def main(
     jax.config.update("jax_persistent_cache_min_compile_time_secs", 0)
     jax.config.update("jax_threefry_gpu_kernel_lowering", True)
     jax.set_mesh(jax.make_mesh((1, jax.device_count()), ("data", "fsdp")))
+    jm.rules(jm.FSDP)
     backend = jax.default_backend()
     kernels: dict[str, Callable[..., jt.Array]] = {"gpu": jm.attention.Xla("cudnn"), "tpu": jm.attention.Splash()}
     impl = kernels.get(backend, jm.attention.Xla())

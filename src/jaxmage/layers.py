@@ -1,8 +1,8 @@
 """Neural network layers.
 
 Every layer takes dtype, the dtype it computes in, and param_dtype, the dtype of its parameters; both default to
-float32. Norms compute their statistics in float32. Weights name their axes, and rules (jaxmage.sharding, replicated
-by default) map the names to mesh axes; layers shard their outputs like their inputs. Attention kernels are in jaxmage.attention.
+float32. Norms compute their statistics in float32. Weights and activations name their axes, and the rules of jm.rules
+(jaxmage.sharding) map the names to mesh axes. Attention kernels are in jaxmage.attention.
 """
 
 from collections.abc import Callable
@@ -28,13 +28,17 @@ class Linear(module.Module):
     """y = x w^T + b, with w stored (dout, din), as PyTorch stores it, so the backward pass writes dW in the stored order.
 
     axes names (din, dout), in the order of the arguments (unnamed, so replicated, by default). w keeps the names in its
-    own order, and rules place them. w is the transpose of w_init's (din, dout) draw. The call's out_sharding is y's
-    PartitionSpec. By default y is split like x's rows, and its dout by w's dout mesh axes that x does not use (tensor
-    parallelism), so an FSDP weight is gathered.
+    own order, and the rules place them. w is the transpose of w_init's (din, dout) draw. The call's out_sharding is y's
+    PartitionSpec. By default the rules place y's axes, named "batch", "length" and out_axis, so tensor parallelism
+    splits y's dout, and an FSDP weight is gathered.
+
+    Attributes:
+        out_axis: The name of y's last axis: "act_" and dout's name, or None for an unnamed dout.
     """
 
     w: module.Param
     b: module.Param | None
+    out_axis: str | None = jax.tree.static()
     dtype: jax.typing.DTypeLike = jax.tree.static()
 
     def __init__(
@@ -47,20 +51,19 @@ class Linear(module.Module):
         w_init: initializers.Initializer = initializers.lecun_normal(),
         b_init: initializers.Initializer = initializers.zeros,
         axes: tuple[str | None, str | None] = (None, None),
-        rules: sharding.Rules = sharding.REPLICATED,
         dtype: jax.typing.DTypeLike = jnp.float32,
         param_dtype: jax.typing.DTypeLike = jnp.float32,
     ) -> None:
         kw, kb = jax.random.split(key)
-        out, inp = sharding.spec(axes[::-1], rules)
+        out, inp = sharding.logical(axes[::-1])
         self.w = module.Param(w_init(kw, (din, dout), param_dtype, out_sharding=jax.P(inp, out)).T, axes=axes[::-1])
         self.b = module.Param(b_init(kb, (dout,), param_dtype)) if bias else None
-        self.dtype = dtype
+        self.out_axis, self.dtype = None if axes[1] is None else "act_" + axes[1], dtype
 
     @jax.named_scope("Linear")
     def __call__(self, x: jt.Float[jt.Array, "*batch din"], out_sharding: jax.P | None = None) -> jt.Float[jt.Array, "*batch dout"]:
         x = jnp.asarray(x, self.dtype)
-        default = jax.P(*jax.typeof(x).sharding.spec[:-1], sharding.feature_axes(x, self.w.value))
+        default = sharding.logical((*sharding.row_names(x.ndim - 1), self.out_axis))
         y = jnp.dot(x, self.w.value.astype(x.dtype).T, out_sharding=default if out_sharding is None else out_sharding)
         return y if self.b is None else y + self.b.value.astype(x.dtype)
 
@@ -70,6 +73,9 @@ class Embed(module.Module):
 
     The lookup splits the table over dim by all of its sharding's axes (dim must divide by their size), so ids and
     rows move between devices, not the table or its gradient. attend is the tied output layer.
+
+    Raises:
+        ValueError: The ids are not split as the rules split ("batch", "length"): XLA would reshard them silently.
     """
 
     w: module.Param
@@ -82,27 +88,27 @@ class Embed(module.Module):
         key: jt.Key[jt.Array, ""],
         *,
         w_init: initializers.Initializer = initializers.normal(0.02),
-        rules: sharding.Rules = sharding.REPLICATED,
         dtype: jax.typing.DTypeLike = jnp.float32,
         param_dtype: jax.typing.DTypeLike = jnp.float32,
     ) -> None:
         axes = ("vocab", "embed")
-        self.w = module.Param(w_init(key, (num, dim), param_dtype, out_sharding=sharding.spec(axes, rules)), axes=axes)
+        self.w = module.Param(w_init(key, (num, dim), param_dtype, out_sharding=sharding.logical(axes)), axes=axes)
         self.dtype = dtype
 
     @jax.named_scope("Embed")
     def __call__(self, ids: jt.Int[jt.Array, "*batch"]) -> jt.Float[jt.Array, "*batch dim"]:
-        axes = sharding.mesh_axes(jax.typeof(self.w.value).sharding.spec)
-        table = jax.reshard(self.w.value, jax.P(None, axes))
-        rows = table.at[ids].get(mode="fill", fill_value=jnp.nan, wrap_negative_indices=False, out_sharding=jax.typeof(ids).sharding.spec)
-        return rows.astype(self.dtype)
+        names, spec = sharding.row_names(ids.ndim), jax.typeof(ids).sharding.spec
+        if spec != (want := sharding.logical(names)):
+            raise ValueError(f"the ids are split as {spec}, but the rules split {names} as {want}: split the ids so, or set other rules with jm.rules")
+        table = jax.reshard(self.w.value, jax.P(None, sharding.mesh_axes(jax.typeof(self.w.value).sharding.spec)))
+        return table.at[ids].get(mode="fill", fill_value=jnp.nan, wrap_negative_indices=False, out_sharding=sharding.logical((*names, "act_embed"))).astype(self.dtype)
 
     @jax.named_scope("Embed.attend")
     def attend(self, x: jt.Float[jt.Array, "*batch dim"]) -> jt.Float[jt.Array, "*batch num"]:
         """Returns the float32 logits x w^T."""
         x = jnp.asarray(x, self.dtype)
-        w, s = self.w.value.astype(x.dtype).T, jax.typeof(x).sharding.spec
-        return jnp.dot(x, w, preferred_element_type=jnp.float32, out_sharding=s)
+        out = sharding.logical((*sharding.row_names(x.ndim - 1), "act_vocab"))
+        return jnp.dot(x, self.w.value.astype(x.dtype).T, preferred_element_type=jnp.float32, out_sharding=out)
 
 
 class Conv(module.Module):
@@ -131,13 +137,12 @@ class Conv(module.Module):
         bias: bool = True,
         w_init: initializers.Initializer = initializers.lecun_normal(),
         b_init: initializers.Initializer = initializers.zeros,
-        rules: sharding.Rules = sharding.REPLICATED,
         dtype: jax.typing.DTypeLike = jnp.float32,
         param_dtype: jax.typing.DTypeLike = jnp.float32,
     ) -> None:
         kw, kb = jax.random.split(key)
         axes = (None,) * len(kernel) + ("conv_in", "conv_out")
-        self.w = module.Param(w_init(kw, (*kernel, cin // groups, cout), param_dtype, out_sharding=sharding.spec(axes, rules)), axes=axes)
+        self.w = module.Param(w_init(kw, (*kernel, cin // groups, cout), param_dtype, out_sharding=sharding.logical(axes)), axes=axes)
         self.b = module.Param(b_init(kb, (cout,), param_dtype)) if bias else None
         self.stride, self.padding, self.groups, self.dtype = stride, padding, groups, dtype
 
@@ -240,7 +245,7 @@ class BatchNorm(module.Module):
 
 
 class MLP(module.Module):
-    """y = down(act(up(x))), or down(act(gate(x)) * up(x)) with gated=True, sharded like x.
+    """y = down(act(up(x))), or down(act(gate(x)) * up(x)) with gated=True.
 
     up's and gate's axes are named ("embed", "mlp"), and down's ("mlp", "embed"), so a split "mlp" axis keeps each gate
     with its value. The outputs of up, gate and down are named "mlp_up", "mlp_gate" and "mlp_down", for remat policies.
@@ -260,21 +265,20 @@ class MLP(module.Module):
         act: Callable[[jt.Array], jt.Array] = jax.nn.gelu,
         gated: bool = False,
         bias: bool = False,
-        rules: sharding.Rules = sharding.REPLICATED,
         dtype: jax.typing.DTypeLike = jnp.float32,
         param_dtype: jax.typing.DTypeLike = jnp.float32,
     ) -> None:
         k1, k2, k3 = jax.random.split(key, 3)
-        self.up = Linear(dim, hidden, k1, bias=bias, axes=("embed", "mlp"), rules=rules, dtype=dtype, param_dtype=param_dtype)
-        self.down = Linear(hidden, dim, k2, bias=bias, axes=("mlp", "embed"), rules=rules, dtype=dtype, param_dtype=param_dtype)
-        self.gate = Linear(dim, hidden, k3, bias=bias, axes=("embed", "mlp"), rules=rules, dtype=dtype, param_dtype=param_dtype) if gated else None
+        self.up = Linear(dim, hidden, k1, bias=bias, axes=("embed", "mlp"), dtype=dtype, param_dtype=param_dtype)
+        self.down = Linear(hidden, dim, k2, bias=bias, axes=("mlp", "embed"), dtype=dtype, param_dtype=param_dtype)
+        self.gate = Linear(dim, hidden, k3, bias=bias, axes=("embed", "mlp"), dtype=dtype, param_dtype=param_dtype) if gated else None
         self.act = act
 
     @jax.named_scope("MLP")
     def __call__(self, x: jt.Float[jt.Array, "*batch dim"]) -> jt.Float[jt.Array, "*batch dim"]:
         u = ad_checkpoint.checkpoint_name(self.up(x), "mlp_up")
         h = self.act(u) if self.gate is None else self.act(ad_checkpoint.checkpoint_name(self.gate(x), "mlp_gate")) * u
-        return ad_checkpoint.checkpoint_name(self.down(h, out_sharding=jax.typeof(x).sharding.spec), "mlp_down")
+        return ad_checkpoint.checkpoint_name(self.down(h), "mlp_down")
 
 
 def rope_tables(seq: jt.Int[jt.Array, "*batch"] | int, head_dim: int, theta: float = 10_000.0) -> Rope:
@@ -315,11 +319,11 @@ class Attention(module.Module):
     The call attends q's queries to k's keys and v's values, each (batch, seq, dim) with whole sequences on each
     device. Without k, it is self-attention in one matmul; without v, k gives both keys and values. segment_ids
     are the queries' and kv_segment_ids the keys' (by default the queries' in self-attention), both or neither.
-    k, v, the segment ids and mask are resharded to q's batch and heads. rope's tables cover the longer of q and
-    k. impl is the kernel (see jaxmage.attention); for an impl of layout "bhtk", as Splash, the projections write
-    (batch, heads, seq, head_dim) directly. Scores are scaled by head_dim**-0.5. The weights' axes are named
-    ("embed", "heads") and ("heads", "embed"), and the output is sharded like q. "qkv", "context" and "out_proj"
-    name its values for remat policies.
+    The rules place the projections' batch and heads, and the segment ids and mask are resharded to them. rope's
+    tables cover the longer of q and k. impl is the kernel (see jaxmage.attention); for an impl of layout "bhtk", as
+    Splash, the projections write (batch, heads, seq, head_dim) directly. Scores are scaled by head_dim**-0.5. The
+    weights' axes are named ("embed", "heads") and ("heads", "embed"), and the rules place the output's ("batch",
+    "length", "act_embed"). "qkv", "context" and "out_proj" name its values for remat policies.
     """
 
     qkv: Linear
@@ -342,13 +346,12 @@ class Attention(module.Module):
         qk_norm: bool = False,
         bias: bool = False,
         impl: attention.Kernel = attention.Xla(),
-        rules: sharding.Rules = sharding.REPLICATED,
         dtype: jax.typing.DTypeLike = jnp.float32,
         param_dtype: jax.typing.DTypeLike = jnp.float32,
     ) -> None:
         k1, k2 = jax.random.split(key)
-        self.qkv = Linear(dim, (heads + 2 * kv_heads) * head_dim, k1, bias=bias, axes=("embed", "heads"), rules=rules, dtype=dtype, param_dtype=param_dtype)
-        self.out = Linear(heads * head_dim, dim, k2, bias=bias, axes=("heads", "embed"), rules=rules, dtype=dtype, param_dtype=param_dtype)
+        self.qkv = Linear(dim, (heads + 2 * kv_heads) * head_dim, k1, bias=bias, axes=("embed", "heads"), dtype=dtype, param_dtype=param_dtype)
+        self.out = Linear(heads * head_dim, dim, k2, bias=bias, axes=("heads", "embed"), dtype=dtype, param_dtype=param_dtype)
         self.q_norm = RMSNorm(head_dim, dtype=dtype, param_dtype=param_dtype) if qk_norm else None
         self.k_norm = RMSNorm(head_dim, dtype=dtype, param_dtype=param_dtype) if qk_norm else None
         self.heads, self.kv_heads, self.head_dim, self.impl = heads, kv_heads, head_dim, impl
@@ -366,8 +369,8 @@ class Attention(module.Module):
         is_causal: bool = False,
         rope: Rope | None = None,
     ) -> jt.Float[jt.Array, "batch q_seq dim"]:
-        shape, spec, h, kv, layout = q.shape, jax.typeof(q).sharding.spec, self.heads, self.kv_heads, self.impl.layout
-        if spec[1] or (k is not None and jax.typeof(k).sharding.spec[1]):
+        shape, h, kv, layout = q.shape, self.heads, self.kv_heads, self.impl.layout
+        if sharding.logical(("length",))[0] or jax.typeof(q).sharding.spec[1] or (k is not None and jax.typeof(k).sharding.spec[1]):
             raise NotImplementedError("attention needs whole sequences on each device")
         if k is None and kv_segment_ids is None:
             kv_segment_ids = segment_ids
@@ -383,11 +386,10 @@ class Attention(module.Module):
             q, k = self.q_norm(q), self.k_norm(k)
         if rope is not None:
             q, k = apply_rope(q, rope, layout), apply_rope(k, rope, layout)
-        q_spec = jax.typeof(q).sharding.spec
-        per_row = (k, v, segment_ids, kv_segment_ids)
-        k, v, segment_ids, kv_segment_ids = jax.tree.map(lambda t: jax.reshard(t, jax.P(q_spec[0], *jax.typeof(t).sharding.spec[1:])), per_row)
+        q_spec = sharding.logical(("batch", "length", "act_heads", None) if layout == "bthk" else ("batch", "act_heads", "length", None))
+        segment_ids, kv_segment_ids = jax.tree.map(lambda t: jax.reshard(t, sharding.logical(("batch", "length"))), (segment_ids, kv_segment_ids))
         if mask is not None:
-            batch_heads_q_kv = (q_spec[0], q_spec[layout.index("h")], None, None)
+            batch_heads_q_kv = sharding.logical(("batch", "act_heads", None, None))
             mask = jax.reshard(mask, jax.P(*(a if n > 1 else None for a, n in zip(batch_heads_q_kv[4 - mask.ndim :], mask.shape))))
 
         @jax.shard_map(out_specs=q_spec, check_vma=False)
@@ -397,9 +399,9 @@ class Attention(module.Module):
         context = attend(q, k, v, mask, segment_ids, kv_segment_ids)
         if layout == "bthk":
             context = ad_checkpoint.checkpoint_name(context.reshape(*shape[:-1], h * self.head_dim), "context")
-            return ad_checkpoint.checkpoint_name(self.out(context, out_sharding=spec), "out_proj")
+            return ad_checkpoint.checkpoint_name(self.out(context), "out_proj")
         context, lin = ad_checkpoint.checkpoint_name(jnp.asarray(context, self.out.dtype), "context"), self.out
-        y = jnp.einsum("bhtk,dhk->btd", context, lin.w.value.astype(context.dtype).reshape(-1, h, self.head_dim), out_sharding=spec)
+        y = jnp.einsum("bhtk,dhk->btd", context, lin.w.value.astype(context.dtype).reshape(-1, h, self.head_dim), out_sharding=sharding.logical(("batch", "length", "act_embed")))
         return ad_checkpoint.checkpoint_name(y if lin.b is None else y + lin.b.value.astype(y.dtype), "out_proj")
 
     def _project(self, x: jt.Float[jt.Array, "batch seq dim"], start: int, stop: int) -> jt.Array:
@@ -412,17 +414,16 @@ class Attention(module.Module):
         if self.impl.layout == "bthk":
             return ad_checkpoint.checkpoint_name(lin(x), "qkv").reshape(*x.shape[:-1], stop - start, hd)
         x = jnp.asarray(x, lin.dtype)
-        batch, seq, _ = jax.typeof(x).sharding.spec
         w = lin.w.value.astype(x.dtype).reshape(stop - start, hd, x.shape[-1])
-        y = jnp.einsum("btd,hkd->bhtk", x, w, out_sharding=jax.P(batch, sharding.feature_axes(x, lin.w.value), seq, None))
+        y = jnp.einsum("btd,hkd->bhtk", x, w, out_sharding=sharding.logical(("batch", "act_heads", "length", None)))
         return ad_checkpoint.checkpoint_name(y if lin.b is None else y + lin.b.value.astype(y.dtype).reshape(stop - start, 1, hd), "qkv")
 
 
 class Block(module.Module):
     """A pre-norm transformer block: x + attn(norm1(x)), then x + mlp(norm2(x)).
 
-    attn(dim, key), norm(dim) and ffn(dim, hidden, key) build the sublayers, each given rules (but norm),
-    dtype and param_dtype, as attn=functools.partial(Attention, heads=16, kv_heads=8, head_dim=64).
+    attn(dim, key), norm(dim) and ffn(dim, hidden, key) build the sublayers, each given dtype and param_dtype, as
+    attn=functools.partial(Attention, heads=16, kv_heads=8, head_dim=64).
     """
 
     norm1: Callable[[jt.Array], jt.Array]
@@ -440,15 +441,14 @@ class Block(module.Module):
         norm: Callable[..., Callable[[jt.Array], jt.Array]],
         attn: Callable[..., Attention],
         ffn: Callable[..., Callable[[jt.Array], jt.Array]],
-        rules: sharding.Rules = sharding.REPLICATED,
         dtype: jax.typing.DTypeLike = jnp.float32,
         param_dtype: jax.typing.DTypeLike = jnp.float32,
     ) -> None:
         k1, k2 = jax.random.split(key)
         self.norm1 = norm(dim, dtype=dtype, param_dtype=param_dtype)
         self.norm2 = norm(dim, dtype=dtype, param_dtype=param_dtype)
-        self.attn = attn(dim, k1, rules=rules, dtype=dtype, param_dtype=param_dtype)
-        self.mlp = ffn(dim, hidden, k2, rules=rules, dtype=dtype, param_dtype=param_dtype)
+        self.attn = attn(dim, k1, dtype=dtype, param_dtype=param_dtype)
+        self.mlp = ffn(dim, hidden, k2, dtype=dtype, param_dtype=param_dtype)
         self.dtype = dtype
 
     @jax.named_scope("Block")
@@ -470,7 +470,7 @@ class Stacked[L: Callable[..., jt.Array]](module.Module):
     """n layers from make(key), stacked on a leading axis and run in a lax.scan.
 
     Every Variable's leading axis is named "layers", for rules and for Muon and Hyperball, which step each layer alone.
-    Each layer's weights split over the input's batch axes (as FSDP's "fsdp", not tensor parallelism's) are gathered
+    Each layer's weights split over the batch's mesh axes (as FSDP's "fsdp", not tensor parallelism's) are gathered
     once in its step and named "weights".
     The code gathers each in its own dtype, and the layer casts it to its compute dtype after. The backend can move the
     cast before the gather: on TPU the gather and the gradient's reduction run in the compute dtype, and only the
@@ -510,7 +510,7 @@ class Stacked[L: Callable[..., jt.Array]](module.Module):
 
     @jax.named_scope("Stacked")
     def __call__(self, x: jt.Array, *args: Any, key: jt.Key[jt.Array, ""] | None = None, **kwargs: Any) -> jt.Array:
-        batch_axes = set(sharding.mesh_axes(jax.typeof(x).sharding.spec[:1]))
+        batch_axes = set(sharding.mesh_axes(sharding.logical(("batch",))))
 
         def gather(w: jt.Array) -> jt.Array:
             """Returns w unsplit over the batch axes, keeping its other axes, or w itself if they do not split it."""
@@ -536,12 +536,17 @@ class Dropout(module.Module):
     train step: it needs no random state in the checkpoint, is the same after a resume, and is the same on every
     process and mesh (threefry is partitionable, so a sharded mask equals the unsharded one).
 
+    Attributes:
+        axis: The name of x's last axis, as "act_mlp" after an up projection: with the names "batch" and "length", it
+            gives the mask's sharding.
+
     Raises:
         ValueError: Called while training with a rate above 0 and no key.
     """
 
     rate: float = jax.tree.static()
     training: bool = jax.tree.static(default=True)
+    axis: str | None = jax.tree.static(default="act_embed")
 
     @jax.named_scope("Dropout")
     def __call__(self, x: jt.Float[jt.Array, "*shape"], key: jt.Key[jt.Array, ""] | None = None) -> jt.Float[jt.Array, "*shape"]:
@@ -550,5 +555,5 @@ class Dropout(module.Module):
         if key is None:
             raise ValueError("Dropout needs a key while training: pass one, or call model.train(False)")
         keep = 1.0 - self.rate
-        mask = jax.random.bernoulli(key, keep, x.shape, out_sharding=jax.typeof(x).sharding.spec)
+        mask = jax.random.bernoulli(key, keep, x.shape, out_sharding=sharding.logical((*sharding.row_names(x.ndim - 1), self.axis)))
         return jnp.where(mask, x * (1.0 / keep if keep else 0.0), 0)
