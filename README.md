@@ -176,8 +176,10 @@ per chip.
 **Muon and Hyperball.** Muon orthogonalizes each matrix's momentum update with Newton–Schulz
 (`bias_correction=True` gives optax's debiased mean momentum, to rounding). jaxmage
 runs it in float32 and sends whole matrices to the devices that split them, so the work is spread
-out rather than repeated. Hyperball (Wen et al., 2026) wraps any rule and holds each matrix at its initial
-norm in place of weight decay:
+out rather than repeated. A leading axis named `"layers"`, as `Stacked` names it, gives one matrix per layer.
+A weight with more axes, such as a conv's `(*kernel, in, out)`, is the matrix `(out, in × kernel)`. Muon raises
+on a vector: list a rule for it, such as AdamW, first. Hyperball (Wen et al., 2026) wraps any rule and holds
+each matrix at its initial norm in place of weight decay:
 
 ```python
 model = Net(jax.random.key(3))
@@ -355,7 +357,7 @@ TensorFlow is installed: epath then goes through its `gfile`, or through gcsfs w
 - **Every optimizer rule takes a required `wrt`.** Picking Muon's parameters by shape (2-D ones only) gets
   stacked layers backwards: every stacked weight matrix (layers × in × out) would get Adam, and every
   stacked norm scale (layers × dim) would be orthogonalized across layers. In jaxmage you say what each
-  rule trains (`jm.Muon(lr, wrt="blocks/.*/w")`), and Newton–Schulz treats leading axes as stacked layers.
+  rule trains (`jm.Muon(lr, wrt="blocks/.*/w")`), and Muon takes one matrix per layer of a `"layers"` axis.
 - **Embedding lookups move ids and rows, not the table.** A vocab-sharded table is looked up through its
   `dim`-split layout. On 256 v6e chips with a 128k vocab, that replaced a 525 MB table gather and a 1.05 GB
   float32 gradient all-reduce per step with 34 MB all-to-alls.
@@ -368,8 +370,9 @@ TensorFlow is installed: epath then goes through its `gfile`, or through gcsfs w
 
 - Attention needs whole sequences on each device: there's no context parallelism yet.
 - `Embed`'s `dim` must divide the number of devices its table is split over.
-- Muon and Hyperball treat a leaf's last two axes as the matrix, so a stack of vectors handed to them is
-  one matrix. Give them weight matrices, and vectors to AdamW.
+- Muon makes one matrix per layer only when the leading axis is named `"layers"`. `Stacked` names it; on a model you
+  stack by hand (`jax.vmap(make)(keys)`), name it yourself, or Muon takes the stack as one conv weight.
+- Hyperball treats a leaf's last two axes as the matrix, so a stack of vectors handed to it is one matrix.
 - No `s3://`: Orbax (0.12.9) builds TensorStore's array storage only for local paths and `gs://`, and
   TensorFlow's `gfile` has no S3 either. Checkpoint to GCS or to a shared filesystem.
 - Type checkers give a `Module` subclass without an `__init__` a dataclass `__init__` of every field, though

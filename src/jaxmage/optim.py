@@ -87,6 +87,11 @@ def wsd(xp: types.ModuleType, step: Count, *, peak: float, warmup: int, steps: i
     return xp.where(s < warmup, w, xp.where(s < steps, d, end))
 
 
+def _layers(x: module.Variable) -> int:
+    """Returns 1 if the leading axis of x is named "layers", as jm.Stacked's is, and 0 otherwise."""
+    return int(x.axes[:1] == ("layers",))
+
+
 def _norm(x: jt.Array) -> jt.Array:
     """Returns the float32 Frobenius norm of each matrix of x (a vector's or scalar's own), as axes of size 1."""
     return jnp.linalg.norm(x.astype(jnp.float32), axis=tuple(range(-min(x.ndim, 2), 0)) or None, keepdims=True)
@@ -285,8 +290,12 @@ class ConsistentRMS:
 class Muon(Rule):
     """Nesterov momentum, orthogonalized by Newton-Schulz (Jordan et al., 2024). The state is the momentum buffer.
 
-    wrt picks matrices: a leaf's last two axes are (fan_out, fan_in), as jm.Linear stores them, and its leading axes
-    stacked layers, so a stack of vectors would be one matrix. A vector is one column: its fan in is 1.
+    wrt picks weights of two or more axes. Each is one matrix, or one per layer when its leading axis is named
+    "layers", as jm.Stacked names it. Two axes are (fan_out, fan_in), as jm.Linear stores them. More axes, as jm.Conv's
+    (*kernel, in, out), are the matrix (out, in * kernel): the last axis is the fan out.
+
+    Raises:
+        ValueError: wrt picks a vector or a scalar.
 
     Attributes:
         lr_scale: lr_scale(fan_in, fan_out) scales each update: spectral_scale by default, or ConsistentRMS(rms)
@@ -303,19 +312,29 @@ class Muon(Rule):
     lr_scale: Callable[[int, int], float] = jax.tree.static(default=spectral_scale, kw_only=True)
     bias_correction: bool = jax.tree.static(default=False, kw_only=True)
 
+    def init(self, p: jt.PyTree) -> jt.PyTree:
+        leaves = jax.tree.leaves_with_path(p, is_leaf=module.is_variable)
+        if vectors := [jax.tree_util.keystr(k, simple=True, separator="/") for k, x in leaves if x.value.ndim - _layers(x) < 2]:
+            raise ValueError(f"Muon orthogonalizes matrices, and its wrt picks the vectors {vectors}: list a rule for them, such as jm.AdamW, before it")
+        return super().init(p)
+
     def direction(self, g: jt.PyTree, s: jt.PyTree, step: Count) -> tuple[jt.PyTree, jt.PyTree]:
         mu, t = self.momentum, jnp.float32(step + 1)
         new = 1.0 - mu if self.bias_correction else 1.0
         s = jax.tree.map(lambda b, g: (mu * b + new * g).astype(b.dtype), s, g)
 
-        def orthogonal(g: jt.Array, b: jt.Array) -> jt.Array:
+        def orthogonal(g: module.Variable, b: module.Variable) -> module.Variable:
+            x, y, n = g.value, b.value, _layers(g)
             if self.bias_correction:
-                g, b = new * g / (1 - mu**t), b / (1 - mu ** (t + 1))
-            u = newton_schulz(g + mu * b, self.ns_steps, dtype=self.dtype)
-            fan_out, fan_in = g.shape[-2:] if g.ndim >= 2 else (*g.shape, 1, 1)[:2]
-            return u * self.lr_scale(fan_in, fan_out)
+                x, y = new * x / (1 - mu**t), y / (1 - mu ** (t + 1))
+            x, spec = x + mu * y, jax.typeof(x).sharding.spec
+            if x.ndim - n == 2:
+                return g.replace(value=newton_schulz(x, self.ns_steps, dtype=self.dtype) * self.lr_scale(x.shape[-1], x.shape[-2]))
+            m = jnp.reshape(x, (*x.shape[:n], -1, x.shape[-1]), out_sharding=jax.P(*spec[:n], None, spec[-1]))
+            u = newton_schulz(m, self.ns_steps, dtype=self.dtype) * self.lr_scale(m.shape[-2], m.shape[-1])
+            return g.replace(value=jnp.reshape(u, x.shape, out_sharding=spec))
 
-        return jax.tree.map(orthogonal, g, s), s
+        return jax.tree.map(orthogonal, g, s, is_leaf=module.is_variable), s
 
 
 class Hyperball(module.Module):

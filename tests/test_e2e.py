@@ -9,7 +9,8 @@ float64 and optax (on any backend); attention given separate q, k and v against 
 with cross-attention pooling; bf16 against float32; fine-tuning from a checkpoint; logging; the losses' values and
 gradients at large margins and at ties against float64, NaN for labels past the vocab, and logits of -inf and masked NaN
 rows against float64; LayerNorm, and BatchNorm in a shard_map, at a large mean against float64; Optimizer.grad_norm
-and Optimizer.clip against a float64 loop over the leaves that train.
+and Optimizer.clip against a float64 loop over the leaves that train; Muon on conv weights against float64
+Newton-Schulz on each layer's (out, in * kernel) matrix.
 GPU (JAX_PLATFORMS=cuda): cuDNN attention against XLA.
 TPU: an AOT compile for a v6e 2x2 slice, when libtpu is installed.
 """
@@ -41,6 +42,11 @@ VOCAB, DIM, DEPTH, HEADS, SEQ, BATCH, STEPS = 64, 32, 2, 4, 16, 8, 32
 cpu4 = pytest.mark.skipif(jax.device_count() < 4 or jax.default_backend() != "cpu", reason="needs 4 CPU devices")
 
 
+def layered(x: Any) -> Any:
+    """Names the leading axis of a Variable stacked by hand "layers", as jm.Stacked does, so Muon takes one matrix per layer."""
+    return x.replace(axes=("layers", *x.axes)) if isinstance(x, jm.Variable) else x
+
+
 class GPT(jm.Module):
     """blocks stacked by hand with jax.vmap and run in a lax.scan, or by stack, as functools.partial(jm.Stacked, ...)."""
 
@@ -65,7 +71,7 @@ class GPT(jm.Module):
             dtype=dtype,
             param_dtype=jnp.float32,
         )
-        self.blocks = jax.vmap(make)(jax.random.split(k2, DEPTH)) if stack is None else stack(make, DEPTH, k2)
+        self.blocks = jax.tree.map(layered, jax.vmap(make)(jax.random.split(k2, DEPTH)), is_leaf=jm.module.is_variable) if stack is None else stack(make, DEPTH, k2)
         self.norm = jm.RMSNorm(DIM, dtype=dtype, param_dtype=jnp.float32)
         self.head_dim = head_dim
 
@@ -202,7 +208,6 @@ def init(rule: str = "adamw", **gpt: Any) -> jm.Optimizer:
         "muon": (jm.Muon(jm.constant(0.02), wrt="blocks/.*/w"), jm.AdamW(lr, wrt=jm.Param)),
         "hyperball": (jm.Hyperball(jm.Muon(jm.constant(0.02), wrt="blocks/.*/w")), jm.AdamW(lr, wrt=jm.Param)),
         "muon_bias_corrected": (jm.Muon(jm.constant(0.02), wrt="blocks/.*/w", bias_correction=True), jm.AdamW(lr, wrt=jm.Param)),
-        "muon_vector": (jm.Muon(jm.constant(0.02), wrt="blocks/.*/w|norm/scale"), jm.AdamW(lr, wrt=jm.Param)),
         "hyperball_adamw": (jm.Hyperball(jm.AdamW(lr, wrt="blocks/.*/w|norm/scale")), jm.AdamW(lr, wrt=jm.Param)),
     }[rule]
     return jm.Optimizer(GPT(jax.random.key(0), **gpt), *rules)
@@ -534,11 +539,11 @@ def norms(opt: jm.Optimizer, where: jm.Filter) -> np.ndarray:
 
 
 @cpu4
-@pytest.mark.parametrize("rule", ["sgd", "muon", "muon_bias_corrected", "hyperball", "muon_vector", "hyperball_adamw"])
+@pytest.mark.parametrize("rule", ["sgd", "muon", "muon_bias_corrected", "hyperball", "hyperball_adamw"])
 def test_optimizer_sharded_matches_one_device(rule: str) -> None:
     """(1, 4) splits the 2 stacked layers 4 ways: Muon pads them to 4 to orthogonalize. Muon's iterations
     run in float32 here, as bfloat16 ones turn the meshes' different sums into differences of 1e-3.
-    The _vector rules also train the final norm's scale vector; Hyperball keeps the norm of every matrix
+    hyperball_adamw also trains the final norm's scale vector; Hyperball keeps the norm of every matrix
     and vector it trains. (Hyperball over the tied embedding would hold the logits' scale down.)"""
     curves, where = {}, {"hyperball": "blocks/.*/w", "hyperball_adamw": "blocks/.*/w|norm/scale"}.get(rule, jm.Param)
     for shape in ((1, 1), (2, 2), (1, 4)):
@@ -1454,6 +1459,62 @@ def test_optimizer_grad_norm_and_clip_count_only_the_variables_that_train() -> N
         np.testing.assert_allclose(y, np.asarray(x, np.float64) / want, rtol=1e-6)
 
 
+def newton_schulz64(x: np.ndarray) -> np.ndarray:
+    """Five quintic Newton-Schulz iterations in float64, on a matrix with no more rows than columns."""
+    x = x / (np.linalg.norm(x) + 1e-7)
+    for _ in range(5):
+        gram = x @ x.T
+        x = 3.4445 * x + (-4.7750 * gram + 2.0315 * gram @ gram) @ x
+    return x
+
+
+def conv_layer(key: jax.Array) -> jm.Conv:
+    """One layer of Convs.stack: a conv weight of shape (3, 4, 8)."""
+    return jm.Conv(4, 8, (3,), key, bias=False, dtype=jnp.float32, param_dtype=jnp.float32)
+
+
+class Convs(jm.Module):
+    """A conv weight of shape (3, 3, 1, 16), split by its outputs, and a stack of two of shape (3, 4, 8)."""
+
+    conv: jm.Conv
+    stack: jm.Stacked
+
+    def __init__(self, key: jax.Array) -> None:
+        k1, k2 = jax.random.split(key)
+        self.conv = jm.Conv(1, 16, (3, 3), k1, bias=False, rules=(*jm.FSDP, ("conv_out", "fsdp")), dtype=jnp.float32, param_dtype=jnp.float32)
+        self.stack = jm.Stacked(conv_layer, 2, k2)
+
+
+def muon_step() -> tuple[Convs, Convs]:
+    """The convs before and after one Muon step at lr 1 with the weights as their grads: w - lr_scale * UV^T of w."""
+    opt = jm.Optimizer(Convs(jax.random.key(0)), jm.Muon(jm.constant(1.0), wrt=jm.Param))
+    return opt.model, opt.update(opt.model).model
+
+
+def muon_vector() -> jm.Optimizer:
+    return jm.Optimizer(GPT(jax.random.key(0)), jm.Muon(jm.constant(0.02), wrt="blocks/.*/w|norm/scale"), jm.AdamW(jm.constant(3e-2), wrt=jm.Param))
+
+
+def conv_muon64(w: np.ndarray) -> np.ndarray:
+    """One layer's conv weight (*kernel, in, out) after muon_step, in float64, from its matrix (out, in * kernel)."""
+    m = np.moveaxis(w.astype(np.float64), -1, 0).reshape(w.shape[-1], -1)
+    u = newton_schulz64(m.T).T if m.shape[0] > m.shape[1] else newton_schulz64(m)
+    return w - math.sqrt(max(1.0, m.shape[0] / m.shape[1])) * np.moveaxis(u.reshape(w.shape[-1], *w.shape[:-1]), 0, -1)
+
+
+@cpu4
+def test_muon_takes_a_conv_weight_as_one_matrix_per_layer() -> None:
+    """Muon steps a conv weight, and each layer of a stack of them, as float64 Newton-Schulz on its matrix (out, in * kernel)
+    does in a loop: 16 x 9, with the spectral scale 4/3 of its fan out over its fan in, and two of 8 x 12. A vector raises."""
+    with jax.set_mesh(jax.make_mesh((2, 2), ("data", "fsdp"))):
+        before, after = jax.device_get(jax.jit(muon_step)())
+        with pytest.raises(ValueError, match=r"picks the vectors \['norm/scale'\]"):
+            jax.eval_shape(muon_vector)
+    np.testing.assert_allclose(after.conv.w.value, conv_muon64(before.conv.w.value), rtol=0, atol=1e-5)
+    for got, w in zip(after.stack.layers.w.value, before.stack.layers.w.value, strict=True):
+        np.testing.assert_allclose(got, conv_muon64(w), rtol=0, atol=1e-5)
+
+
 def test_newton_schulz_float32_matches_float64_and_optax() -> None:
     """Newton-Schulz in float32 on a 1024x3072 matrix with singular values i^-2, on any backend: within 0.2% of
     the same 5 iterations in float64 (relative Frobenius norm), and within 1e-3 of optax's float32 iteration. CPU
@@ -1461,10 +1522,7 @@ def test_newton_schulz_float32_matches_float64_and_optax() -> None:
     r = np.random.default_rng(0)
     u, v = np.linalg.qr(r.standard_normal((1024, 1024)))[0], np.linalg.qr(r.standard_normal((3072, 1024)))[0]
     grad = (u * np.arange(1, 1025) ** -2.0) @ v.T
-    want = grad / (np.linalg.norm(grad) + 1e-7)
-    for _ in range(5):
-        gram = want @ want.T
-        want = 3.4445 * want + (-4.7750 * gram + 2.0315 * gram @ gram) @ want
+    want = newton_schulz64(grad)
     with jax.set_mesh(jax.make_mesh((1, 1), ("data", "fsdp"), devices=jax.devices()[:1])):
         x = jnp.asarray(grad, jnp.float32)
         got = np.asarray(jax.jit(jm.optim.newton_schulz, static_argnums=1, static_argnames="dtype")(x, 5, dtype=jnp.float32))

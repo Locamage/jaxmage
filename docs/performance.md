@@ -68,9 +68,10 @@ Do not use these settings:
   `(("mlp", "tp"), ("heads", "tp"), *jm.FSDP)`. A vocab-sharded `Embed` sends ids and rows, not the table. On 256
   TPU v6e chips with a vocab of 128k, it sends 34 MB of all-to-alls. Without it, the step gathers 525 MB and
   all-reduces a 1.05 GB gradient.
-- **Muon.** Give Muon the weight matrices, for example `wrt="blocks/.*/w"`. Muon treats the leading axes as
-  stacked layers. Train the embedding with AdamW, because its norm sets the scale of the logits. To hold each
-  matrix at its initial norm in place of weight decay, use `jm.Hyperball`.
+- **Muon.** Give Muon the weight matrices, for example `wrt="blocks/.*/w"`. Muon makes one matrix for each
+  layer of a `Stacked`. It makes the matrix `(out, in × kernel)` from a conv weight. Muon raises an error for a
+  vector: give the vectors to AdamW. Train the embedding with AdamW, because its norm sets the scale of the
+  logits. To hold each matrix at its initial norm in place of weight decay, use `jm.Hyperball`.
 - **Gated MLP.** The gate and up projections are two matmuls, so Muon orthogonalizes them as two matrices. One
   fused matmul was up to 5% slower on GPU and on TPU.
 - **Host-bound steps (small models).** Add `--xla_gpu_enable_command_buffer=+WHILE
