@@ -93,10 +93,10 @@ class Embed(module.Module):
     def __call__(self, ids: jt.Int[jt.Array, "*batch"]) -> jt.Float[jt.Array, "*batch dim"]:
         names = sharding.row_names(ids.ndim)
         table_first, batch_first = sharding.logical((*self.w.axes, *names)), sharding.logical((*names, *self.w.axes))
-        dim, rows = sharding.mesh_axes(table_first[:2]), table_first[2:]
+        dim, rows = sharding.mesh_axes(table_first[: self.w.value.ndim]), table_first[self.w.value.ndim :]
         table, ids = jax.reshard(self.w.value, jax.P(None, dim)), jax.reshard(ids, jax.P(*rows))
         y = table.at[ids].get(mode="fill", fill_value=jnp.nan, wrap_negative_indices=False, out_sharding=jax.P(*rows, dim))
-        y = jax.reshard(y, jax.P(*batch_first[:-2], sharding.mesh_axes(batch_first[-2:])))
+        y = jax.reshard(y, jax.P(*batch_first[: ids.ndim], sharding.mesh_axes(batch_first[ids.ndim :])))
         return jax.reshard(y, sharding.logical((*names, "act_embed"))).astype(self.dtype)
 
     @jax.named_scope("Embed.attend")

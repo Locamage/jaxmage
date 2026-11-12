@@ -355,7 +355,7 @@ class Muon(Rule):
             for i, flip, d in zip(ids, flips, done):
                 x, n = updates[i].value, _layers(updates[i])
                 fan_in, fan_out = (x.shape[-1], x.shape[-2]) if x.ndim - n == 2 else (math.prod(x.shape[n:-1]), x.shape[-1])
-                d = jnp.reshape(d.mT if flip else d, x.shape)
+                d = jnp.reshape(d.mT if flip else d, x.shape, out_sharding=jax.typeof(x).sharding.spec)
                 updates[i] = updates[i].replace(value=d.astype(x.dtype) * self.lr_scale(fan_in, fan_out))
         return treedef.unflatten(updates), s
 

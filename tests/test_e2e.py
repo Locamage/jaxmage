@@ -29,6 +29,7 @@ import jaxmage as jm
 VOCAB, DIM, DEPTH, HEADS, SEQ, BATCH, STEPS = 64, 32, 2, 4, 16, 8, 32
 cpu4 = pytest.mark.skipif(jax.device_count() < 4 or jax.default_backend() != "cpu", reason="needs 4 CPU devices")
 CONV: jm.Rules = (*jm.DP, ("conv_out", "fsdp"))
+CONV_IN: jm.Rules = (*jm.DP, ("conv_in", "fsdp"))
 jm.rules(jm.FSDP)
 ATOL = 2e-5
 
@@ -1632,7 +1633,7 @@ def conv_layer(key: jax.Array) -> jm.Conv:
 
 
 class Convs(jm.Module):
-    """A conv weight of shape (3, 3, 1, 16), split by its outputs, and a stack of two of shape (3, 4, 8)."""
+    """A conv weight (3, 3, 1, 16) split by its outputs, and a stack of two (3, 4, 8) split by their inputs."""
 
     conv: jm.Conv
     stack: jm.Stacked
@@ -1641,13 +1642,20 @@ class Convs(jm.Module):
         k1, k2 = jax.random.split(key)
         with jm.rules(CONV):
             self.conv = jm.Conv(1, 16, (3, 3), k1, bias=False, dtype=jnp.float32, param_dtype=jnp.float32)
-        self.stack = jm.Stacked(conv_layer, 2, k2)
+        with jm.rules(CONV_IN):
+            self.stack = jm.Stacked(conv_layer, 2, k2)
 
 
 def muon_step() -> tuple[Convs, Convs]:
     """The convs before and after one Muon step at lr 1 with the weights as their grads: w - lr_scale * UV^T of w."""
     opt = jm.Optimizer(Convs(jax.random.key(0)), jm.Muon(jm.constant(1.0), wrt=jm.Param))
     return opt.model, opt.update(opt.model).model
+
+
+def muon_direction() -> tuple[Convs, Convs]:
+    """The convs and Muon's direction for the weights as their grads."""
+    model, rule = Convs(jax.random.key(0)), jm.Muon(jm.constant(1.0), wrt=jm.Param)
+    return model, rule.direction(model, rule.init(model), 0)[0]
 
 
 def muon_vector() -> jm.Optimizer:
@@ -1666,10 +1674,12 @@ def test_muon_takes_a_conv_weight_as_one_matrix_per_layer() -> None:
     """Muon steps a conv weight, and each layer of a stack of them, as float64 Newton-Schulz on its matrix does.
 
     The matrix is (out, in * kernel), stepped in a loop: 16 x 9, with the spectral scale 4/3 of its fan out over its fan
-    in, and two of 8 x 12. A vector raises.
+    in, and two of 8 x 12. Each direction is split as its weight is. A vector raises.
     """
     with jax.set_mesh(mesh()):
         before, after = jax.device_get(jax.jit(muon_step)())
+        weights, directions = map(jax.tree.leaves, jax.jit(muon_direction)())
+        assert [jax.typeof(d).sharding.spec for d in directions] == [jax.typeof(w).sharding.spec for w in weights] == [jax.P(None, None, None, "fsdp"), jax.P(None, None, "fsdp", None)]
         with pytest.raises(ValueError, match=r"picks the vectors \['norm/scale'\]"):
             jax.eval_shape(muon_vector)
     np.testing.assert_allclose(after.conv.w.value, conv_muon64(before.conv.w.value), rtol=0, atol=1e-5)
