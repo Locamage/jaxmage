@@ -401,13 +401,21 @@ class Attention(module.Module):
         return q, k, v
 
     def _merge(self, context: jt.Array) -> jt.Array:
-        """Returns the output projection of the heads' context, as (batch, seq, dim)."""
+        """Returns the output projection of the heads' context, as (batch, seq, dim).
+
+        For an impl of layout "bhtk", the weight is typed reduced over the mesh axes of the context's rows before its
+        reshape to heads. Its gradient is then summed over those axes in the weight's own shape, next to the slice
+        that keeps each FSDP shard, and TPU makes one reduce-scatter of the two.
+        """
         h, lin = self.heads, self.out
         if self.impl.layout == "bthk":
             context = ad_checkpoint.checkpoint_name(context.reshape(*context.shape[:2], h * self.head_dim), "context")
             return ad_checkpoint.checkpoint_name(lin(context), "out_proj")
         context = ad_checkpoint.checkpoint_name(jnp.asarray(context, lin.dtype), "context")
-        w = jnp.reshape(lin.w.value.astype(context.dtype), (-1, h, self.head_dim), out_sharding=jax.P(None, jax.typeof(context).sharding.spec[1], None))
+        spec = jax.typeof(context).sharding.spec
+        rows = set(sharding.mesh_axes((spec[0], spec[2])))
+        w = jax.reshard(lin.w.value.astype(context.dtype), jax.P(None, spec[1], reduced=rows))
+        w = jnp.reshape(w, (-1, h, self.head_dim), out_sharding=jax.P(None, spec[1], None, reduced=rows))
         y = jnp.einsum("bhtk,dhk->btd", context, w, out_sharding=sharding.logical(("batch", "length", "act_embed")))
         return ad_checkpoint.checkpoint_name(y if lin.b is None else y + lin.b.value.astype(y.dtype), "out_proj")
 
