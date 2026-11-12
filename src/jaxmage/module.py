@@ -63,10 +63,13 @@ class Variable(Module):
     Attributes:
         value: The array.
         axes: Its axes' logical names (see jaxmage.sharding), or () when unnamed.
+        parts: The row counts of the matrices joined along its fan-out axis, as a fused QKV weight's, or () for one
+            matrix. Muon and Hyperball step each part as a matrix of its own.
     """
 
     value: jt.Array
     axes: tuple[str | None, ...] = jax.tree.static(default=(), kw_only=True)
+    parts: tuple[int, ...] = jax.tree.static(default=(), kw_only=True)
 
     def __repr__(self) -> str:
         value = jax.typeof(self.value) if isinstance(self.value, jax.Array) else repr(self.value)

@@ -491,7 +491,9 @@ def train_optax(tx: optax.GradientTransformation, batches: list[jax.Array]) -> t
     """Trains the GPT's weights with optax on one device, clipping as train_step does.
 
     Every weight is replicated, since optax's Newton-Schulz does not take split weights. The weights are a dict by path
-    ("blocks/attn/qkv/w/value"), rebuilt into the GPT for the loss.
+    ("blocks/attn/out/w/value"), rebuilt into the GPT for the loss. The fused QKV weight is three weights there, of its
+    q, k and v rows ("blocks/attn/q/w/value", of one size, as kv_heads is HEADS), so optax's Muon orthogonalizes each
+    alone, as jaxmage's does its parts.
 
     Returns:
         The losses and the final weights in the GPT's leaf order.
@@ -499,9 +501,15 @@ def train_optax(tx: optax.GradientTransformation, batches: list[jax.Array]) -> t
     paths, treedef = jax.tree.flatten_with_path(jax.jit(lambda: jax.tree.map(lambda x: jax.reshard(x, jax.P()), GPT(jax.random.key(0))))())
     keys = [jax.tree_util.keystr(p, simple=True, separator="/") for p, _ in paths]
     weights: dict[str, jax.Array] = {k: x for k, (_, x) in zip(keys, paths, strict=True)}
+    fused_qkv, qkv = "blocks/attn/qkv/w/value", [f"blocks/attn/{name}/w/value" for name in "qkv"]
+    weights |= dict(zip(qkv, jnp.split(weights.pop(fused_qkv), 3, axis=1), strict=True))
+
+    def leaves(weights: dict[str, jax.Array]) -> list[jax.Array]:
+        joined = jnp.concatenate([weights[k] for k in qkv], axis=1)
+        return [joined if k == fused_qkv else weights[k] for k in keys]
 
     def loss(weights: dict[str, jax.Array], batch: jax.Array) -> jax.Array:
-        return fused(treedef.unflatten([weights[k] for k in keys]), batch[:, :-1], batch[:, 1:])
+        return fused(treedef.unflatten(leaves(weights)), batch[:, :-1], batch[:, 1:])
 
     tx = optax.chain(optax.clip_by_global_norm(1.0), tx)
 
@@ -515,7 +523,7 @@ def train_optax(tx: optax.GradientTransformation, batches: list[jax.Array]) -> t
     for batch in batches:
         weights, state, value = step(weights, state, batch)
         losses.append(value)
-    return np.asarray(losses), [weights[k] for k in keys]
+    return np.asarray(losses), leaves(weights)
 
 
 @cpu4
@@ -1719,6 +1727,36 @@ def test_muon_and_hyperball_step_each_layer_of_a_stacked_as_a_loop_does(stack: A
     scale = np.linalg.norm(stacked.norm1.scale.value, axis=-1)
     np.testing.assert_allclose(scale, math.sqrt(DIM), rtol=1e-6)
     assert np.abs(stacked.norm1.scale.value - 1).max() > 1e-3
+
+
+def fused_and_separate(rule: jm.Rule | jm.Hyperball, kv_heads: int) -> tuple[jax.Array, list[jax.Array]]:
+    """Returns an Attention's fused QKV weight after one step of rule, and its q, k and v rows, each stepped as a weight alone.
+
+    The grads are another Attention's QKV weight, and its q, k and v rows.
+    """
+    w, g = (jm.Attention(DIM, jax.random.key(i), heads=HEADS, kv_heads=kv_heads, head_dim=DIM // HEADS).qkv.w for i in range(2))
+    rows = np.cumsum(w.parts)[:-1]
+    separate = zip(jnp.split(w.value, rows), jnp.split(g.value, rows), strict=True)
+    return jm.Optimizer(w, rule).update(g).model.value, [jm.Optimizer(w.replace(value=p, parts=()), rule).update(g.replace(value=q, parts=())).model.value for p, q in separate]
+
+
+@cpu4
+@pytest.mark.parametrize("kv_heads", [HEADS, 2])
+def test_muon_and_hyperball_step_the_q_k_and_v_of_a_fused_weight_as_three_weights(kv_heads: int) -> None:
+    """Muon and Hyperball(Muon) step an Attention's fused QKV weight as they step its q, k and v rows as three weights.
+
+    With kv_heads=HEADS the three matrices are of one shape, in one batch of Newton-Schulz. With kv_heads=2 (GQA), q is
+    of another shape, in a batch of its own, and each part's lr_scale takes its own fan out. On the (1, 4) mesh each
+    device runs one matrix of a batch, as of a weight alone, so Muon's step is the same bit for bit. Hyperball's is the
+    same to float32 rounding.
+    """
+    muon = jm.Muon(jm.constant(0.02), wrt=jm.Param)
+    with jax.set_mesh(mesh((1, 4))):
+        got, want = jax.device_get(jax.jit(functools.partial(fused_and_separate, muon, kv_heads))())
+        held, apart = jax.device_get(jax.jit(functools.partial(fused_and_separate, jm.Hyperball(muon), kv_heads))())
+    assert [len(w) for w in want] == [DIM, kv_heads * DIM // HEADS, kv_heads * DIM // HEADS]
+    np.testing.assert_array_equal(got, np.concatenate(want))
+    np.testing.assert_allclose(held, np.concatenate(apart), rtol=0, atol=5e-7)
 
 
 def test_newton_schulz_float32_matches_float64_and_optax() -> None:

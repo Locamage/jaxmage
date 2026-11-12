@@ -68,6 +68,9 @@ Do not use these settings:
 - **Muon.** Give Muon the weight matrices, for example `wrt="blocks/.*/w"`, and give the vectors to AdamW. Also
   train the embedding with AdamW, because its norm sets the scale of the logits. To hold each weight of each
   layer at its initial norm in place of weight decay, use `jm.Hyperball`.
+- **Fused QKV.** `Attention` keeps q, k and v in one weight and one matmul. Muon orthogonalizes them as three
+  matrices, each with its own `lr_scale`, and Hyperball holds a norm for each. To get this for a fused weight of
+  your own, set the `parts` of its `Param` to the row counts of its matrices.
 - **Gated MLP.** The gate and up projections are two matmuls, so Muon orthogonalizes them as two matrices. One
   fused matmul was up to 5% slower on GPU and on TPU.
 - **Host-bound steps (small models).** Add `--xla_gpu_enable_command_buffer=+WHILE

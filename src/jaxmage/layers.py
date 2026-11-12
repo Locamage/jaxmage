@@ -311,6 +311,8 @@ def apply_rope(x: jt.Float[jt.Array, "batch seq heads head_dim"], rope: Rope, la
 class Attention(module.Module):
     """Multi-head attention with one fused QKV weight, whose columns are [q | k | v], each head-major.
 
+    The weight is stored (fan_out, fan_in), so these are its rows, and its parts are their row counts: Muon
+    orthogonalizes q, k and v as three matrices, and Hyperball holds a norm for each, as for three weights.
     Without k, the call is self-attention in one matmul; without v, k gives both keys and values. kv_segment_ids are
     the keys' segment ids, by default the queries' in self-attention. impl is the kernel (see jaxmage.attention),
     scores are scaled by head_dim**-0.5, and rope's tables cover the longer of q and k. "qkv", "context" and
@@ -345,7 +347,8 @@ class Attention(module.Module):
         param_dtype: jax.typing.DTypeLike = jnp.float32,
     ) -> None:
         k1, k2 = jax.random.split(key)
-        self.qkv = Linear(dim, (heads + 2 * kv_heads) * head_dim, k1, bias=bias, axes=("embed", "heads"), dtype=dtype, param_dtype=param_dtype)
+        qkv = Linear(dim, (heads + 2 * kv_heads) * head_dim, k1, bias=bias, axes=("embed", "heads"), dtype=dtype, param_dtype=param_dtype)
+        self.qkv = qkv.replace(w=qkv.w.replace(parts=(heads * head_dim, kv_heads * head_dim, kv_heads * head_dim)))
         self.out = Linear(heads * head_dim, dim, k2, bias=bias, axes=("heads", "embed"), dtype=dtype, param_dtype=param_dtype)
         self.q_norm = RMSNorm(head_dim, dtype=dtype, param_dtype=param_dtype) if qk_norm else None
         self.k_norm = RMSNorm(head_dim, dtype=dtype, param_dtype=param_dtype) if qk_norm else None
