@@ -1840,6 +1840,26 @@ def test_attention_matches_plain_numpy(inputs: int, kv_heads: int) -> None:
     np.testing.assert_allclose(got, plain_attention(jax.device_get(attn), q, given[1 % inputs], given[-1]), rtol=0, atol=1e-5)
 
 
+def squared_attention(attn: jm.Attention, x: jax.Array) -> jax.Array:
+    """The sum of the squares of attn's causal self-attention of x."""
+    return jnp.sum(attn(x, is_causal=True) ** 2)
+
+
+@cpu4
+def test_head_major_weights_go_where_the_heads_of_the_activations_go() -> None:
+    """A "bhtk" Attention compiles with no all-to-all under rules that give "act_heads" a mesh axis that the batch takes.
+
+    The batch takes "fsdp", so the heads of the activations are split over "tp" alone, and so are the heads of each
+    weight after its reshape. A weight with its heads on "tp" and "fsdp" would move by all-to-all.
+    """
+    rules = (*jm.DP, ("embed", "fsdp"), ("heads", "tp"), ("act_heads", ("tp", "fsdp")))
+    with jax.set_mesh(mesh((1, 2, 2), ("data", "fsdp", "tp"))), jm.rules(rules):
+        attn = jax.jit(functools.partial(jm.Attention, DIM, jax.random.key(0), heads=HEADS, kv_heads=HEADS, head_dim=DIM // HEADS, impl=HeadMajor()))()
+        x = jm.global_array(np.ones((BATCH, SEQ, DIM), np.float32))
+        text = str(jax.jit(jax.value_and_grad(squared_attention)).lower(attn, x).compile().as_text())
+    assert "all-to-all" not in text
+
+
 def test_newton_schulz_float32_matches_float64_and_optax() -> None:
     """Newton-Schulz in float32 matches the same 5 iterations in float64 and optax's float32 iteration, on any backend.
 

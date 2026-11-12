@@ -407,7 +407,7 @@ class Attention(module.Module):
             context = ad_checkpoint.checkpoint_name(context.reshape(*context.shape[:2], h * self.head_dim), "context")
             return ad_checkpoint.checkpoint_name(lin(context), "out_proj")
         context = ad_checkpoint.checkpoint_name(jnp.asarray(context, lin.dtype), "context")
-        w = jnp.reshape(lin.w.value.astype(context.dtype), (-1, h, self.head_dim), out_sharding=sharding.logical((None, "act_heads", None)))
+        w = jnp.reshape(lin.w.value.astype(context.dtype), (-1, h, self.head_dim), out_sharding=jax.P(None, jax.typeof(context).sharding.spec[1], None))
         y = jnp.einsum("bhtk,dhk->btd", context, w, out_sharding=sharding.logical(("batch", "length", "act_embed")))
         return ad_checkpoint.checkpoint_name(y if lin.b is None else y + lin.b.value.astype(y.dtype), "out_proj")
 
@@ -415,14 +415,15 @@ class Attention(module.Module):
         """Returns lin(x) as (batch, seq, heads, head_dim).
 
         An impl of layout "bhtk" gets (batch, heads, seq, head_dim), written directly from the heads of the weight,
-        which go where the rules place "act_heads".
+        which go where the heads of the result go.
         """
         hd = self.head_dim
         if self.impl.layout == "bthk":
             return ad_checkpoint.checkpoint_name(lin(x), "qkv").reshape(*x.shape[:-1], -1, hd)
         x = jnp.asarray(x, lin.dtype)
-        w = jnp.reshape(lin.w.value.astype(x.dtype), (-1, hd, x.shape[-1]), out_sharding=sharding.logical(("act_heads", None, None)))
-        y = jnp.einsum("btd,hkd->bhtk", x, w, out_sharding=sharding.logical(("batch", "act_heads", "length", None)))
+        out = sharding.logical(("batch", "act_heads", "length", None))
+        w = jnp.reshape(lin.w.value.astype(x.dtype), (-1, hd, x.shape[-1]), out_sharding=jax.P(out[1], None, None))
+        y = jnp.einsum("btd,hkd->bhtk", x, w, out_sharding=out)
         return ad_checkpoint.checkpoint_name(y if lin.b is None else y + lin.b.value.astype(y.dtype).reshape(-1, 1, hd), "qkv")
 
 
