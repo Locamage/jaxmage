@@ -122,9 +122,11 @@ def newton_schulz(grad: jt.Float[jt.Array, "*stack m n"], steps: int, *, dtype: 
     """Returns about U V^T of the SVD grad = U S V^T over the last two axes, with leading axes a batch.
 
     A vector is one row. It runs in dtype, with whole matrices sent to the devices that split grad, the batch
-    padded with zero matrices to divide among them. Each iteration is X <- a X + B X, with A = X X^T and
-    B = b A + c A^2. B is combined in float32, and a X is added to B X in float32, outside the matmul. The
-    iterations are unrolled, which runs faster than a loop over them: on TPU, a loop copies the whole X each iteration.
+    padded with zero matrices to divide among them. The matrices move one mesh axis at a time, each by an
+    all-to-all. A move over two axes at once, as under tensor parallelism, makes XLA gather them whole on every
+    device. Each iteration is X <- a X + B X, with A = X X^T and B = b A + c A^2. B is combined in float32, and a X
+    is added to B X in float32, outside the matmul. The iterations are unrolled, which runs faster than a loop over
+    them: on TPU, a loop copies the whole X each iteration.
 
     Args:
         grad: The matrices.
@@ -134,9 +136,10 @@ def newton_schulz(grad: jt.Float[jt.Array, "*stack m n"], steps: int, *, dtype: 
     rows = jnp.reshape(grad, (1, -1), out_sharding=jax.P(None, *jax.typeof(grad).sharding.spec)) if grad.ndim < 2 else grad
     spec, sizes = jax.typeof(rows).sharding.spec, jax.typeof(rows).sharding.mesh.shape
     axes = sharding.mesh_axes(spec)
-    x = jnp.reshape(rows.astype(dtype), (-1, *rows.shape[-2:]), out_sharding=jax.P(None, *spec[-2:]))
+    specs = [jax.P(axes[:i] or None, *(tuple(a for a in sharding.mesh_axes((entry,)) if a not in axes[:i]) or None for entry in spec[-2:])) for i in range(len(axes) + 1)]
+    x = jnp.reshape(rows.astype(dtype), (-1, *rows.shape[-2:]), out_sharding=specs[0])
     count = x.shape[0]
-    x = jax.reshard(jnp.pad(x, [(0, -count % math.prod(sizes[a] for a in axes)), (0, 0), (0, 0)]), jax.P(axes))
+    x = functools.reduce(jax.reshard, specs[1:], jnp.pad(x, [(0, -count % math.prod(sizes[a] for a in axes)), (0, 0), (0, 0)]))
     x = (x / (_norm(x, 1) + 1e-7)).astype(dtype)
     if tall := x.shape[-2] > x.shape[-1]:
         x = x.mT
@@ -144,7 +147,7 @@ def newton_schulz(grad: jt.Float[jt.Array, "*stack m n"], steps: int, *, dtype: 
         gram = x @ x.mT
         b = (-4.7750 * gram.astype(jnp.float32) + 2.0315 * jnp.matmul(gram, gram, preferred_element_type=jnp.float32)).astype(dtype)
         x = (3.4445 * x.astype(jnp.float32) + jnp.matmul(b, x, preferred_element_type=jnp.float32)).astype(dtype)
-    x = jax.reshard(x.mT if tall else x, jax.P(None, *spec[-2:]))[:count]
+    x = functools.reduce(jax.reshard, specs[-2::-1], x.mT if tall else x)[:count]
     return jnp.reshape(x, grad.shape, out_sharding=jax.typeof(grad).sharding.spec).astype(grad.dtype)
 
 
