@@ -58,7 +58,13 @@ def _unchunks(a: jt.Array, rows: tuple[str, ...], shards: int, n: int) -> jt.Arr
 
 
 def _fused_forward(x: jt.Array, w: jt.Array, y: jt.Array, m: jt.Array, row_loss: Callable[[jt.Array, jt.Array], tuple[jt.Array, jt.Array]], chunk: int) -> tuple[jt.Array, tuple[jt.Array, jt.Array]]:
-    """Returns the summed loss of the flat rows x with labels y where m, and its gradients to x and to w."""
+    """Returns the summed loss of the flat rows x with labels y where m, and its gradients to x and to w.
+
+    Each step stores its masked chunk of x one time (optimization_barrier). The dot that makes the logits and the dot
+    that makes the gradient to w read that stored chunk. Without the barrier, a compiler can fuse the mask into each
+    of these dots: then the dot computes the masked chunk again as it reads it, and gets a smaller tiling than on a
+    stored operand.
+    """
     given, vocab, mesh = jax.typeof(x).sharding.spec, sharding.feature_axes(x, w), jax.typeof(x).sharding.mesh
     n, rows = x.shape[0], sharding.mesh_axes(given[:-1])
     for a in mesh.explicit_axes:
@@ -74,7 +80,7 @@ def _fused_forward(x: jt.Array, w: jt.Array, y: jt.Array, m: jt.Array, row_loss:
     def step(carry: tuple[jt.Array, jt.Array], c: tuple[jt.Array, ...]) -> tuple[tuple[jt.Array, jt.Array], jt.Array]:
         dw, total = carry
         xc, yc, mc = c
-        xc = jnp.where(mc[:, None], xc, 0.0)
+        xc = jax.lax.optimization_barrier(jnp.where(mc[:, None], xc, 0.0))
         z = jnp.dot(xc, whole.T, preferred_element_type=jnp.float32, out_sharding=jax.P(rows, vocab))
         loss, g = row_loss(z, yc[:, None] == ids)
         dl = jnp.where(mc[:, None], g, 0.0).astype(x.dtype)
