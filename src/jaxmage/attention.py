@@ -56,8 +56,9 @@ class Splash:
     Attributes:
         blocks: The forward and backward tiles, or None for the largest power of two up to 1024 that divides each
             sequence length, with the fused backward's kv compute tile up to 512, and q, k and v laid out
-            sequence-minor, which spares XLA's layout copies at head_dim 64. These tiles take a q length that is a
-            multiple of 128, or a power of two up to 1024.
+            head_dim-minor if head_dim is a multiple of 128, and sequence-minor if not, which makes the fewest of
+            XLA's layout copies on TPU. These tiles take a q length that is a multiple of 128, or a power of two up
+            to 1024.
         interpret: True runs the kernel in Pallas's interpreter, on any backend. It is slow: use it to test off TPU.
     """
 
@@ -71,6 +72,7 @@ class Splash:
         if mask is not None:
             raise NotImplementedError("splash attention takes is_causal and segment_ids, not mask")
         n, m = q.shape[2], k.shape[2]
+        layout = splash_attention.QKVLayout.HEAD_DIM_MINOR if q.shape[3] % 128 == 0 else splash_attention.QKVLayout.SEQ_MINOR
         blocks = self.blocks or splash_attention.BlockSizes(
             block_q=math.gcd(n, 1024),
             block_kv=math.gcd(m, 1024),
@@ -78,9 +80,9 @@ class Splash:
             block_kv_dkv=math.gcd(m, 1024),
             block_kv_dkv_compute=math.gcd(m, 512),
             use_fused_bwd_kernel=True,
-            q_layout=splash_attention.QKVLayout.SEQ_MINOR,
-            k_layout=splash_attention.QKVLayout.SEQ_MINOR,
-            v_layout=splash_attention.QKVLayout.SEQ_MINOR,
+            q_layout=layout,
+            k_layout=layout,
+            v_layout=layout,
         )
         head = splash_attention.CausalMask((n, m)) if is_causal else splash_attention.FullMask((n, m))
         kernel: Any = splash_attention.make_splash_mha(splash_attention.MultiHeadMask([head] * q.shape[1]), block_sizes=blocks, head_shards=1, q_seq_shards=1, interpret=self.interpret)
