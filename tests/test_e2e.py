@@ -653,6 +653,12 @@ CASES = [
         ATOL,
         id="splash-gqa-head-dim-128-as-xla",
     ),
+    pytest.param(
+        Run(functools.partial(init, attn=functools.partial(jm.Attention, impl=jm.attention.Splash(interpret=True)), kv_heads=2), data=long_tokens, shape=(1, 4)),
+        Run(functools.partial(init, kv_heads=2), data=long_tokens, shape=(1, 4)),
+        ATOL,
+        id="splash-gqa-on-4-fsdp-shards-as-xla",
+    ),
     pytest.param(Run(functools.partial(init, attn=ReshardedKV)), Run(), ATOL, id="resharded-kv-as-self-attention"),
     pytest.param(Run(with_kernel(HeadMajor(), ReshardedKV)), Run(), ATOL, id="head-major-resharded-kv-as-self-attention"),
     pytest.param(Run(functools.partial(init, dtype=jnp.bfloat16)), Run(), 0.05, id="bfloat16-tracks-float32"),
