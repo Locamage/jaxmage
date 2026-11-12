@@ -279,7 +279,7 @@ def test_rules_place_fsdp_and_tensor_parallel_as_one_device() -> None:
 
     The table and each block's up, gate, down, q, k, v and out weights are split as their names and the rules say. The
     FSDP state loads, and reshards with jm.specs, onto jm.TP bit for bit, as does a Hyperball state, whose norms keep
-    axes of size 1. A name with no rule raises, as do a name with two placements and ids that the rules split otherwise.
+    axes of size 1. A name with no rule raises, as does a name with two placements.
     """
     major, minor, table = jax.P(None, "tp", "fsdp"), jax.P(None, "fsdp", "tp"), jax.P("fsdp", None)
     blocks = [major, major, minor, major, major, major, minor]
@@ -303,8 +303,6 @@ def test_rules_place_fsdp_and_tensor_parallel_as_one_device() -> None:
             jm.Linear(4, 4, jax.random.key(0), axes=("embed", "hidden"))
         with pytest.raises(ValueError, match=r"more than one placement for the logical axes \['mlp', 'heads'\]"), jm.rules((("mlp", "tp"), ("heads", "tp"), *jm.FSDP)):
             jm.Linear(4, 4, jax.random.key(0), axes=("embed", "mlp"))
-        with pytest.raises(ValueError, match="the ids are split as"):
-            jm.Embed(4, 4, jax.random.key(0))(jnp.zeros((2, 2), jnp.int32))
     for rules, specs in placed.items():
         np.testing.assert_allclose(curves[rules], want, rtol=0, atol=ATOL)
         assert weight_specs(states[rules].model) == specs
@@ -1232,15 +1230,11 @@ def clip(m: Towers, images: jax.Array, ids: jax.Array, shift: int = 0) -> jax.Ar
     return 0.5 * (jm.cross_entropy(s * x, pairs(x) + shift, t) + jm.cross_entropy(s * t, pairs(t) + shift, x))
 
 
-COLUMNS: jm.Rules = (*jm.REPLICATED, ("act_vocab", ("data", "fsdp")))
-
-
 def clip_dense(m: Towers, images: jax.Array, ids: jax.Array) -> jax.Array:
-    """The text->image half takes logits.T, whose rows are whole and columns sharded, as the rules COLUMNS say."""
+    """The text->image half takes logits.T, whose rows are whole and columns sharded."""
     x, t = m(images, ids)
     logits = jnp.exp(m.scale.value) * jnp.dot(x, t.T, out_sharding=jax.typeof(x).sharding.spec)
-    with jm.rules(COLUMNS):
-        text = jm.cross_entropy(logits.T, pairs(x))
+    text = jm.cross_entropy(logits.T, pairs(x))
     return 0.5 * (jm.cross_entropy(logits, pairs(x)) + text)
 
 
@@ -1260,8 +1254,7 @@ def siglip_dense(m: Towers, images: jax.Array, ids: jax.Array) -> jax.Array:
     x, t = m(images, ids)
     logits = jnp.exp(m.scale.value) * jnp.dot(x, t.T, out_sharding=jax.typeof(x).sharding.spec) + m.bias.value
     eye = jax.reshard(jnp.eye(x.shape[0]), jax.typeof(logits).sharding.spec)
-    with jm.rules(COLUMNS):
-        return jm.sigmoid_cross_entropy(logits.T, eye)
+    return jm.sigmoid_cross_entropy(logits.T, eye)
 
 
 def towers_opt() -> jm.Optimizer:

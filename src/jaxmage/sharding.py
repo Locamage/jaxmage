@@ -34,9 +34,9 @@ class rules:
     "fsdp") too. Add pairs for other names, as a custom layer's: a Linear whose dout is named "hidden" also needs a pair
     for "act_hidden", its output. Build other placements from REPLICATED, which splits nothing.
 
-    Layers and losses read the rules through logical: layers when they make their weights and when they run. A jitted
-    function reads them when it traces, and keeps them for inputs of the same shardings. Inside a shard_map over the
-    batch's mesh axes, enter rules(REPLICATED): there each device holds whole arrays.
+    Layers read the rules through logical, when they make their weights and when they run. A jitted function reads
+    them when it traces, and keeps them for inputs of the same shardings. Inside a shard_map over the batch's mesh
+    axes, enter rules(REPLICATED): there each device holds whole arrays.
     """
 
     def __init__(self, rules: Rules) -> None:
@@ -68,11 +68,12 @@ def global_array(rows: jt.PyTree, spec: jax.P = jax.P(("data", "fsdp"))) -> Any:
 def spec(names: tuple[str | None, ...], rules: Rules) -> jax.P:
     """Returns the PartitionSpec of an array whose axes are named names (None for an unnamed axis).
 
-    Each axis, from the first (major) to the last, takes the mesh axes its name's rule places it on, unless an earlier
-    axis took one of them. A None rule only declares its name: REPLICATED declares every built-in name, and the rules
-    after it place them. So FSDP splits each weight's major named axis: the embedding table ("vocab", "embed") by
-    vocab, and each jm.Linear weight, stored (dout, din), by dout, which TPUs gather inside their matmuls. TP splits
-    an up projection ("tp", "fsdp") and a down projection ("fsdp", "tp").
+    Each axis, from the first (major) to the last, takes the mesh axes of its name's rule that no earlier axis took.
+    A None rule only declares its name: REPLICATED declares every built-in name, and the rules after it place them.
+    So FSDP splits each weight's major named axis: the embedding table ("vocab", "embed") by vocab, and each
+    jm.Linear weight, stored (dout, din), by dout, which TPUs gather inside their matmuls. TP splits an up projection
+    ("tp", "fsdp") and a down projection ("fsdp", "tp"). Names after "batch" give a placement beside the batch:
+    TP_VOCAB's logits ("batch", "length", "act_vocab") keep "tp" for their vocab.
 
     Raises:
         ValueError: A name has no rule, or more than one rule that places it.
@@ -82,10 +83,10 @@ def spec(names: tuple[str | None, ...], rules: Rules) -> jax.P:
     placed = [n for n, m in rules if m is not None]
     if twice := [n for n in dict.fromkeys(placed) if placed.count(n) > 1]:
         raise ValueError(f"more than one placement for the logical axes {twice}: give each name one (name, mesh axes) pair, as jm.TP does")
-    entries: list[str | tuple[str, ...] | None] = []
+    entries: list[tuple[str, ...]] = []
     for name in names:
-        taken = set(mesh_axes(tuple(entries)))
-        entries.append(next((m for n, m in rules if n == name and m is not None and taken.isdisjoint(mesh_axes((m,)))), None))
+        taken = mesh_axes(tuple(entries))
+        entries.append(tuple(a for n, m in rules if n == name for a in mesh_axes((m,)) if a not in taken))
     return jax.P(*entries)
 
 

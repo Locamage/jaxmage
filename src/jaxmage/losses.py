@@ -44,11 +44,10 @@ def sigmoid_loss(z: jt.Float[jt.Array, "*rows cols"], hot: jt.Bool[jt.Array, "*r
 
 def _chunks(a: jt.Array, rows: tuple[str, ...], shards: int, steps: int, size: int) -> jt.Array:
     """Returns a as steps chunks of size rows of each device: each device pads its own rows, so no row moves."""
-    per, tail, rest = a.shape[0] // shards, a.shape[1:], [None] * (a.ndim - 1)
-    a = jnp.reshape(a, (shards, per, *tail), out_sharding=jax.P(rows, None, *rest))
-    a = jnp.pad(a, [(0, 0), (0, steps * size - per)] + [(0, 0)] * len(tail))
-    a = jnp.reshape(a, (shards, steps, size, *tail), out_sharding=jax.P(rows, None, None, *rest))
-    return jnp.reshape(jnp.swapaxes(a, 0, 1), (steps, shards * size, *tail), out_sharding=jax.P(None, rows, *rest))
+    per, tail = a.shape[0] // shards, a.shape[1:]
+    a = jnp.pad(jnp.reshape(a, (shards, per, *tail)), [(0, 0), (0, steps * size - per)] + [(0, 0)] * len(tail))
+    a = jnp.swapaxes(jnp.reshape(a, (shards, steps, size, *tail)), 0, 1)
+    return jnp.reshape(a, (steps, shards * size, *tail), out_sharding=jax.P(None, rows, *[None] * len(tail)))
 
 
 def _unchunks(a: jt.Array, rows: tuple[str, ...], shards: int, n: int) -> jt.Array:
@@ -80,7 +79,7 @@ def _fused_forward(x: jt.Array, w: jt.Array, y: jt.Array, m: jt.Array, row_loss:
 
     zero = jnp.zeros(w.shape, jnp.float32, out_sharding=jax.P(vocab, None, unreduced=set(rows)))
     (dw, total), dx = jax.lax.scan(step, (zero, jnp.float32(0.0)), tuple(_chunks(a, rows, shards, steps, size) for a in (x, y, m)))
-    return total, (_unchunks(dx, rows, shards, n).astype(x.dtype), jax.reshard(dw, jax.typeof(w).sharding.spec))
+    return total, (jax.reshard(_unchunks(dx, rows, shards, n), jax.typeof(x).sharding.spec).astype(x.dtype), jax.reshard(dw, jax.typeof(w).sharding.spec))
 
 
 def fused_cross_entropy(x: jt.Array, w: jt.Array, labels: jt.Array, mask: jt.Array, row_loss: Callable[[jt.Array, jt.Array], tuple[jt.Array, jt.Array]], *, chunk: int = 2048) -> jt.Array:
@@ -95,16 +94,14 @@ def fused_cross_entropy(x: jt.Array, w: jt.Array, labels: jt.Array, mask: jt.Arr
     Args:
         x: The features, (..., dim).
         w: The weight, (cols, dim).
-        labels: The class id of each row of x. It does not mask or check them: cross_entropy and
-            sigmoid_cross_entropy do.
-        mask: The rows that count.
+        labels: The class id of each row of x, split as the rows of x. It does not mask or check them:
+            cross_entropy and sigmoid_cross_entropy do.
+        mask: The rows that count, split as the rows of x.
         row_loss: row_loss(z, hot) gives each row's loss and its gradient to z, for a chunk's float32 logits z and
             the mask hot of each row's label: softmax_loss with its z_loss bound, or sigmoid_loss.
         chunk: The most rows per device per step. A bigger chunk is faster and holds more float32 logits.
     """
-    rows = sharding.mesh_axes(jax.typeof(x).sharding.spec[:-1])
-    x = jnp.reshape(x, (-1, x.shape[-1]), out_sharding=jax.P(rows, None))
-    labels, mask = (jnp.reshape(a, (-1,), out_sharding=jax.P(rows)) for a in (labels, mask))
+    x, labels, mask = jnp.reshape(x, (-1, x.shape[-1])), jnp.reshape(labels, (-1,)), jnp.reshape(mask, (-1,))
 
     def forward(x: jt.Array, w: jt.Array, y: jt.Array, m: jt.Array) -> tuple[jt.Array, tuple[jt.Array, jt.Array]]:
         return _fused_forward(x, w, y, m, row_loss, chunk)
@@ -141,10 +138,10 @@ def cross_entropy(
     they are NaN.
 
     Args:
-        logits: The logits or, given weight, the features x, whose logits are x weight^T, split as the rules say.
-        labels: Class ids, resharded as the rules split the rows; a class below 0 is masked (as -100 in PyTorch), and
+        logits: The logits or, given weight, the features x, whose logits are x weight^T.
+        labels: Class ids, resharded as the logits' rows are split; a class below 0 is masked (as -100 in PyTorch), and
             a class of vocab or more makes the loss and its gradients NaN. Without weight, labels can also be target
-            probabilities.
+            probabilities, resharded as the logits are split.
         weight: The weight that makes the logits, (vocab, dim), or None.
         mask: The positions that count.
         z_loss: The weight of lse^2.
@@ -153,8 +150,8 @@ def cross_entropy(
     Raises:
         ValueError: Given weight, labels that are probabilities.
     """
-    names, soft = sharding.row_names(logits.ndim - 1), jnp.issubdtype(labels.dtype, jnp.floating)
-    rows, spec = sharding.logical(names), sharding.logical((*names, "act_vocab"))
+    spec, soft = jax.typeof(logits).sharding.spec, jnp.issubdtype(labels.dtype, jnp.floating)
+    rows = jax.P(*spec[:-1])
     if soft and weight is not None:
         raise ValueError("given weight, labels are class ids, not probabilities")
     vocab = logits.shape[-1] if weight is None else weight.shape[0]
@@ -197,9 +194,10 @@ def sigmoid_cross_entropy(
 
     Args:
         logits: The logits, (*rows, cols), with one logit per row as (*rows, 1); or, given weight, the features x,
-            whose logits are x weight^T. They are split as the rules say.
-        labels: Targets in [0, 1], resharded as the rules split the logits; or, given weight, the positive column of
-            each row. A column below 0 means none, and a column of cols or more makes the loss and its gradients NaN.
+            whose logits are x weight^T.
+        labels: Targets in [0, 1], resharded as the logits are split; or, given weight, the positive column of
+            each row, resharded as the rows of x are split. A column below 0 means none, and a column of cols or
+            more makes the loss and its gradients NaN.
         weight: The weight that makes the logits, (cols, dim), or None.
         mask: The positions (given weight, the rows) that count.
         chunk: Given weight, the rows per device per step of fused_cross_entropy.
@@ -209,8 +207,9 @@ def sigmoid_cross_entropy(
     """
     if weight is None and logits.ndim < 2:
         raise ValueError(f"the logits of shape {logits.shape} have no axis of columns: give one logit per row as (*rows, 1)")
-    names = sharding.row_names(logits.ndim - 1)
-    spec, shape = (sharding.logical((*names, "act_vocab")), logits.shape) if weight is None else (sharding.logical(names), logits.shape[:-1])
+    spec, shape = jax.typeof(logits).sharding.spec, logits.shape
+    if weight is not None:
+        spec, shape = jax.P(*spec[:-1]), shape[:-1]
     m, labels = jax.reshard(jnp.broadcast_to(mask, shape), spec), jax.reshard(labels, spec)
     count = jnp.maximum(jnp.sum(jnp.any(m, axis=-1) if weight is None else m, dtype=jnp.float32), 1.0)
     if weight is not None:

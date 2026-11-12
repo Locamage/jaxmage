@@ -119,7 +119,7 @@ def newton_schulz(grad: jt.Float[jt.Array, "*stack m n"], steps: int, *, dtype: 
         steps: The number of quintic Newton-Schulz iterations.
         dtype: The dtype of the iterations.
     """
-    rows = jnp.reshape(grad, (1, -1), out_sharding=jax.P(None, *jax.typeof(grad).sharding.spec)) if grad.ndim < 2 else grad
+    rows = jnp.reshape(grad, (1, -1)) if grad.ndim < 2 else grad
     spec, sizes = jax.typeof(rows).sharding.spec, jax.typeof(rows).sharding.mesh.shape
     axes = sharding.mesh_axes(spec)
     specs = [jax.P(axes[:i] or None, *(tuple(a for a in sharding.mesh_axes((entry,)) if a not in axes[:i]) or None for entry in spec[-2:])) for i in range(len(axes) + 1)]
@@ -355,7 +355,7 @@ class Muon(Rule):
             for i, flip, d in zip(ids, flips, done):
                 x, n = updates[i].value, _layers(updates[i])
                 fan_in, fan_out = (x.shape[-1], x.shape[-2]) if x.ndim - n == 2 else (math.prod(x.shape[n:-1]), x.shape[-1])
-                d = jnp.reshape(d.mT if flip else d, x.shape, out_sharding=jax.typeof(x).sharding.spec)
+                d = jnp.reshape(d.mT if flip else d, x.shape)
                 updates[i] = updates[i].replace(value=d.astype(x.dtype) * self.lr_scale(fan_in, fan_out))
         return treedef.unflatten(updates), s
 

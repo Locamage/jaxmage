@@ -66,11 +66,10 @@ class Linear(module.Module):
 class Embed(module.Module):
     """A table of num vectors, looked up in dtype, where an id outside [0, num) looks up NaNs.
 
-    The lookup splits the table over dim by all of its sharding's axes (dim must divide by their size), so ids and
-    rows move between devices, not the table or its gradient. attend is the tied output layer.
-
-    Raises:
-        ValueError: The ids are not split as the rules split ("batch", "length"): XLA would reshard them silently.
+    The lookup runs where the rules place the table's axes before the batch: the table split over dim by all of its
+    mesh axes (dim must divide by their size), and the ids by the batch's other mesh axes. Then the looked-up rows
+    move to where the rules place the batch first. So ids and rows move between devices, not the table or its
+    gradient. attend is the tied output layer.
     """
 
     w: module.Param
@@ -92,11 +91,13 @@ class Embed(module.Module):
 
     @jax.named_scope("Embed")
     def __call__(self, ids: jt.Int[jt.Array, "*batch"]) -> jt.Float[jt.Array, "*batch dim"]:
-        names, spec = sharding.row_names(ids.ndim), jax.typeof(ids).sharding.spec
-        if spec != (want := sharding.logical(names)):
-            raise ValueError(f"the ids are split as {spec}, but the rules split {names} as {want}: split the ids so, or set other rules with jm.rules")
-        table = jax.reshard(self.w.value, jax.P(None, sharding.mesh_axes(jax.typeof(self.w.value).sharding.spec)))
-        return table.at[ids].get(mode="fill", fill_value=jnp.nan, wrap_negative_indices=False, out_sharding=sharding.logical((*names, "act_embed"))).astype(self.dtype)
+        names = sharding.row_names(ids.ndim)
+        table_first, batch_first = sharding.logical((*self.w.axes, *names)), sharding.logical((*names, *self.w.axes))
+        dim, rows = sharding.mesh_axes(table_first[:2]), table_first[2:]
+        table, ids = jax.reshard(self.w.value, jax.P(None, dim)), jax.reshard(ids, jax.P(*rows))
+        y = table.at[ids].get(mode="fill", fill_value=jnp.nan, wrap_negative_indices=False, out_sharding=jax.P(*rows, dim))
+        y = jax.reshard(y, jax.P(*batch_first[:-2], sharding.mesh_axes(batch_first[-2:])))
+        return jax.reshard(y, sharding.logical((*names, "act_embed"))).astype(self.dtype)
 
     @jax.named_scope("Embed.attend")
     def attend(self, x: jt.Float[jt.Array, "*batch dim"]) -> jt.Float[jt.Array, "*batch num"]:
@@ -317,7 +318,7 @@ class Attention(module.Module):
     v), "context" and "out_proj" name its values for remat policies.
 
     Raises:
-        NotImplementedError: The rules or the inputs split the sequence axis.
+        NotImplementedError: The rules split the sequence axis.
         ValueError: Cross-attention gets only one of segment_ids and kv_segment_ids.
     """
 
@@ -369,7 +370,7 @@ class Attention(module.Module):
         rope: Rope | None = None,
     ) -> jt.Float[jt.Array, "batch q_seq dim"]:
         rows = sharding.logical(("batch", "length"))
-        if sharding.logical(("length",))[0] or jax.typeof(q).sharding.spec[1] or (k is not None and jax.typeof(k).sharding.spec[1]):
+        if rows[1]:
             raise NotImplementedError("attention needs whole sequences on each device")
         if k is None and kv_segment_ids is None:
             kv_segment_ids = segment_ids
@@ -474,9 +475,9 @@ class Stacked[L: Callable[..., jt.Array]](module.Module):
     """n layers from make(key), stacked on a leading axis and run in a lax.scan.
 
     Every Variable's leading axis is named "layers", for rules and for Muon and Hyperball, which step each layer alone.
-    Each layer's weights split over the batch's mesh axes (as FSDP's "fsdp", not tensor parallelism's) are gathered
-    once in its step and named "weights". A call's key is split into one key per layer, passed to each as key (as for
-    dropout); its other arguments go to every layer.
+    Each layer's weights move once in its step to where the rules place their axes beside the batch (FSDP's "fsdp"
+    is gathered, tensor parallelism's "tp" is kept), and those that move are named "weights". A call's key is split
+    into one key per layer, passed to each as key (as for dropout); its other arguments go to every layer.
 
     Attributes:
         remat: The names of the values each layer's backward keeps ("qkv", "context", "out_proj", "mlp_up",
@@ -511,18 +512,17 @@ class Stacked[L: Callable[..., jt.Array]](module.Module):
 
     @jax.named_scope("Stacked")
     def __call__(self, x: jt.Array, *args: Any, key: jt.Key[jt.Array, ""] | None = None, **kwargs: Any) -> jt.Array:
-        batch_axes = set(sharding.mesh_axes(sharding.logical(("batch",))))
-
-        def gather(w: jt.Array) -> jt.Array:
-            """Returns w unsplit over the batch axes, keeping its other axes, or w itself if they do not split it."""
-            spec = jax.typeof(w).sharding.spec
-            if not batch_axes & set(sharding.mesh_axes(spec)):
-                return w
-            kept = [tuple(a for a in jax.tree.leaves(e) if a not in batch_axes) for e in spec]
-            return ad_checkpoint.checkpoint_name(jax.reshard(w, jax.P(*(e or None for e in kept))), "weights")
+        def gather(v: Any) -> Any:
+            """Returns the Variable v where the rules place its value's axes beside the batch, named "weights" if it moves."""
+            if not isinstance(v, module.Variable):
+                return v
+            want = jax.P(*sharding.logical(("batch", *v.axes[len(v.axes) - v.value.ndim :]))[1:])
+            if jax.typeof(v.value).sharding.spec == want:
+                return v
+            return v.replace(value=ad_checkpoint.checkpoint_name(jax.reshard(v.value, want), "weights"))
 
         def step(h: jt.Array, xs: tuple[L, jt.Key[jt.Array, ""] | None]) -> tuple[jt.Array, None]:
-            layer, k = jax.tree.map(gather, xs[0]), xs[1]
+            layer, k = jax.tree.map(gather, xs[0], is_leaf=module.is_variable), xs[1]
             return (layer(h, *args, **kwargs) if k is None else layer(h, *args, key=k, **kwargs)), None
 
         run = step if self.remat is None else jax.checkpoint(step, policy=jax.checkpoint_policies.save_only_these_names(*self.remat), prevent_cse=self.unroll != 1)
@@ -535,11 +535,8 @@ class Dropout(module.Module):
 
     Make each step's key from the step, as key = jax.random.fold_in(jax.random.key(seed), opt.step) inside the
     train step: it needs no random state in the checkpoint, is the same after a resume, and is the same on every
-    process and mesh (threefry is partitionable, so a sharded mask equals the unsharded one).
-
-    Attributes:
-        axis: The name of x's last axis, as "act_mlp" after an up projection: with the names "batch" and "length", it
-            gives the mask's sharding.
+    process and mesh (threefry is partitionable, so a sharded mask equals the unsharded one). The mask is split as
+    x is.
 
     Raises:
         ValueError: Called while training with a rate above 0 and no key.
@@ -547,7 +544,6 @@ class Dropout(module.Module):
 
     rate: float = jax.tree.static()
     training: bool = jax.tree.static(default=True)
-    axis: str | None = jax.tree.static(default="act_embed")
 
     @jax.named_scope("Dropout")
     def __call__(self, x: jt.Float[jt.Array, "*shape"], key: jt.Key[jt.Array, ""] | None = None) -> jt.Float[jt.Array, "*shape"]:
@@ -556,5 +552,5 @@ class Dropout(module.Module):
         if key is None:
             raise ValueError("Dropout needs a key while training: pass one, or call model.train(False)")
         keep = 1.0 - self.rate
-        mask = jax.random.bernoulli(key, keep, x.shape, out_sharding=sharding.logical((*sharding.row_names(x.ndim - 1), self.axis)))
+        mask = jax.random.bernoulli(key, keep, x.shape, out_sharding=jax.typeof(x).sharding.spec)
         return jnp.where(mask, x * (1.0 / keep if keep else 0.0), 0)

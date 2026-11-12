@@ -79,13 +79,13 @@ manager: `jm.DP` by default, which splits only the batch, over `("data", "fsdp")
 over `"fsdp"` too; `jm.TP` for tensor parallelism on a third `"tp"` axis; and `jm.TP_VOCAB` to split the vocab
 over `("tp", "fsdp")` too. Layers read the rules when they make their weights and when they run. A jitted
 function reads them when it traces, and keeps them. `jm.logical(names)` gives the `PartitionSpec` of an array with those names,
-for the `out_sharding` of your own layers. Each axis, major first, takes its name's mesh axes unless an earlier
-axis took one of them, and a `None` rule only declares its name. So `jm.FSDP` splits each weight's major axis: the
+for the `out_sharding` of your own layers. Each axis, major first, takes the mesh axes of its name's rule that no
+earlier axis took, and a `None` rule only declares its name. So `jm.FSDP` splits each weight's major axis: the
 embedding table by vocab, and each `Linear` weight, stored `(dout, din)` as in PyTorch, by `dout`. A name with
 no rule raises, as does a name with two placements: build other placements from `jm.REPLICATED`, which splits
-nothing. A `Linear` whose `dout` is named `"hidden"` also needs a pair for `"act_hidden"`, its output. `jm.specs(tree, rules)` gives a tree's specs under other rules, for `jax.reshard`. `Embed` raises when
-its ids are not split as the rules split `("batch", "length")`, and a mesh is always required (`jax.set_mesh`).
-There are no fallbacks: an impossible layout raises JAX's error instead of quietly running slowly.
+nothing. A `Linear` whose `dout` is named `"hidden"` also needs a pair for `"act_hidden"`, its output.
+`jm.specs(tree, rules)` gives a tree's specs under other rules, for `jax.reshard`. A mesh is always required
+(`jax.set_mesh`). There are no fallbacks: an impossible layout raises JAX's error instead of quietly running slowly.
 
 **Precision** is `dtype` (what a layer computes in) and `param_dtype` (what it stores), both float32 by
 default. `dtype=jnp.bfloat16` gives bf16 compute with float32 weights. Norms and losses compute their
@@ -347,9 +347,8 @@ TensorFlow is installed: epath then goes through its `gfile`, or through gcsfs w
 - **Embedding lookups move ids and rows, not the table.** A vocab-sharded table is looked up through its
   `dim`-split layout. On 256 v6e chips with a 128k vocab, that replaced a 525 MB table gather and a 1.05 GB
   float32 gradient all-reduce per step with 34 MB all-to-alls.
-- **Losses take labels sharded any way.** The losses reshard labels and masks as the rules split the
-  logits. For CLIP's text-to-image direction (`cross_entropy(logits.T, labels)`), enter rules that split
-  `"act_vocab"` over the batch's mesh axes, as `COLUMNS` in [tests/test_e2e.py](tests/test_e2e.py).
+- **Losses take labels sharded any way.** The losses reshard labels and masks as the logits are split.
+  So CLIP's text-to-image direction needs no other rules: `cross_entropy(logits.T, labels)`.
 - **Contrastive logits stay float32.** The fused losses make logits in float32 from bf16 inputs; rounded
   to bf16, at a logit scale of 100, they would be good to only about ±0.25.
 
