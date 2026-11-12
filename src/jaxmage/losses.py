@@ -203,7 +203,12 @@ def sigmoid_cross_entropy(
         weight: The weight that makes the logits, (cols, dim), or None.
         mask: The positions (given weight, the rows) that count.
         chunk: Given weight, the rows per device per step of fused_cross_entropy.
+
+    Raises:
+        ValueError: Without weight, logits of one axis, which would be one row.
     """
+    if weight is None and logits.ndim < 2:
+        raise ValueError(f"the logits of shape {logits.shape} have no axis of columns: give one logit per row as (*rows, 1)")
     names = sharding.row_names(logits.ndim - 1)
     spec, shape = (sharding.logical((*names, "act_vocab")), logits.shape) if weight is None else (sharding.logical(names), logits.shape[:-1])
     m, labels = jax.reshard(jnp.broadcast_to(mask, shape), spec), jax.reshard(labels, spec)

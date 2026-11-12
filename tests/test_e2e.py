@@ -1571,12 +1571,15 @@ def test_sigmoid_cross_entropy_is_each_rows_sum_averaged_over_the_rows(loss: Cal
     """The sigmoid loss, from logits and fused, matches big_vision's SigLIP loss in float64, so the two paths match.
 
     8 rows of 4 features and a weight of 8 classes. The mask leaves out the first 2 rows, and the next 2 have a label
-    of -1: no positive. The loss is the sum over each row's columns, averaged over the 6 rows that count.
+    of -1: no positive. The loss is the sum over each row's columns, averaged over the 6 rows that count. Logits of one
+    axis, which have no columns, raise.
     """
     r = np.random.default_rng(0)
     x, w, t = r.standard_normal((8, 4)).astype(np.float32), r.standard_normal((8, 4)).astype(np.float32), r.integers(0, 8, 8).astype(np.int32)
     t[:2], t[2:4] = -100, -1
     assert_matches_float64(loss, big_vision_sigmoid, (x, w), t, first=2, atol=1e-7)
+    with jax.set_mesh(mesh()), pytest.raises(ValueError, match=r"one logit per row as \(\*rows, 1\)"):
+        jm.sigmoid_cross_entropy(*jm.global_array((x[:, 0], np.ones(8, np.float32))))
 
 
 def layer_norm(x: jax.Array) -> jax.Array:
