@@ -185,17 +185,19 @@ def sigmoid_cross_entropy(
     mask: jt.Bool[jt.Array, "*shape"] | bool = True,
     chunk: int = 2048,
 ) -> jt.Float[jt.Array, ""]:
-    """Returns the mean of softplus(logits) - labels * logits over the positions where mask, in float32.
+    """Returns each row's sum of softplus(logits) - labels * logits where mask, averaged over the rows, in float32.
 
-    Given weight, the loss never makes all the logits (see fused_cross_entropy). This is the SigLIP loss: the sum over
-    the columns of each row, averaged over the rows. It is computed as labels * softplus(-logits) + (1 - labels) *
-    softplus(logits), so the loss and its gradient stay accurate when a logit is far on its label's side, where
-    softplus(logits) - logits rounds to 0. A term whose factor is 0 is 0, so a logit of -inf at a label of 0, or of
-    +inf at a label of 1, adds no loss and no gradient. A masked position's logit (given weight, a masked row's
-    features) gets no gradient, even when it is NaN.
+    This is the SigLIP loss, as big_vision computes it: the sum over the columns (the last axis) of each row, averaged
+    over the rows that have a position where mask. Given weight, the loss never makes all the logits (see
+    fused_cross_entropy). It is computed as labels * softplus(-logits) + (1 - labels) * softplus(logits), so the loss
+    and its gradient stay accurate when a logit is far on its label's side, where softplus(logits) - logits rounds to
+    zero. A term whose factor is 0 is 0, so a logit of -inf at a label of 0, or of +inf at a label of 1, adds no loss
+    and no gradient. A masked position's logit (given weight, a masked row's features) gets no gradient, even when it
+    is NaN.
 
     Args:
-        logits: The logits or, given weight, the features x, whose logits are x weight^T, split as the rules say.
+        logits: The logits, (*rows, cols), with one logit per row as (*rows, 1); or, given weight, the features x,
+            whose logits are x weight^T. They are split as the rules say.
         labels: Targets in [0, 1], resharded as the rules split the logits; or, given weight, the positive column of
             each row. A column below 0 means none, and a column of cols or more makes the loss and its gradients NaN.
         weight: The weight that makes the logits, (cols, dim), or None.
@@ -205,7 +207,7 @@ def sigmoid_cross_entropy(
     names = sharding.row_names(logits.ndim - 1)
     spec, shape = (sharding.logical((*names, "act_vocab")), logits.shape) if weight is None else (sharding.logical(names), logits.shape[:-1])
     m, labels = jax.reshard(jnp.broadcast_to(mask, shape), spec), jax.reshard(labels, spec)
-    count = jnp.maximum(jnp.sum(m, dtype=jnp.float32), 1.0)
+    count = jnp.maximum(jnp.sum(jnp.any(m, axis=-1) if weight is None else m, dtype=jnp.float32), 1.0)
     if weight is not None:
         labels = labels.astype(jnp.int32)
         valid = jnp.where(jnp.any(m & (labels >= weight.shape[0])), jnp.nan, 1.0)

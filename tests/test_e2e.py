@@ -1004,7 +1004,7 @@ class HalfPooled(Vision):
 
 
 def plain_sigmoid(logits: jax.Array, labels: jax.Array) -> jax.Array:
-    return jnp.mean(-labels * jax.nn.log_sigmoid(logits) - (1 - labels) * jax.nn.log_sigmoid(-logits))
+    return jnp.mean(jnp.sum(-labels * jax.nn.log_sigmoid(logits) - (1 - labels) * jax.nn.log_sigmoid(-logits), axis=-1))
 
 
 @jax.jit(donate_argnums=0, static_argnums=4)
@@ -1278,7 +1278,7 @@ def siglip(m: Towers, images: jax.Array, ids: jax.Array, shift: int = 0) -> jax.
 
 
 def siglip_dense(m: Towers, images: jax.Array, ids: jax.Array) -> jax.Array:
-    """The mean over the batch x batch logits times the batch: SigLIP's sum over each row.
+    """The sigmoid loss from the batch x batch logits: SigLIP's sum over each row, averaged over the rows.
 
     The labels are sharded by row against logits.T sharded by column.
     """
@@ -1286,7 +1286,7 @@ def siglip_dense(m: Towers, images: jax.Array, ids: jax.Array) -> jax.Array:
     logits = jnp.exp(m.scale.value) * jnp.dot(x, t.T, out_sharding=jax.typeof(x).sharding.spec) + m.bias.value
     eye = jax.reshard(jnp.eye(x.shape[0]), jax.typeof(logits).sharding.spec)
     with jm.rules(COLUMNS):
-        return jm.sigmoid_cross_entropy(logits.T, eye) * x.shape[0]
+        return jm.sigmoid_cross_entropy(logits.T, eye)
 
 
 def towers_opt() -> jm.Optimizer:
@@ -1334,8 +1334,8 @@ def standard(z: jax.Array, t: jax.Array, z_loss: float = 0.0) -> jax.Array:
 
 
 def standard_sigmoid(z: jax.Array, t: jax.Array) -> jax.Array:
-    """The sigmoid cross-entropy summed over each row's columns: the reference, in float64."""
-    return plain_sigmoid(z, jax.nn.one_hot(t, z.shape[-1])) * z.shape[-1]
+    """The sigmoid cross-entropy, each row's sum over its columns averaged over the rows: the reference, in float64."""
+    return plain_sigmoid(z, jax.nn.one_hot(t, z.shape[-1]))
 
 
 def logits_softmax(z: jax.Array, t: jax.Array, z_loss: float = 0.0) -> jax.Array:
@@ -1348,7 +1348,7 @@ def identity_softmax(z: jax.Array, t: jax.Array, z_loss: float = 0.0) -> jax.Arr
 
 
 def logits_sigmoid(z: jax.Array, t: jax.Array) -> jax.Array:
-    return jm.sigmoid_cross_entropy(z, jax.nn.one_hot(t, z.shape[-1])) * z.shape[-1]
+    return jm.sigmoid_cross_entropy(z, jax.nn.one_hot(t, z.shape[-1]))
 
 
 def identity_sigmoid(z: jax.Array, t: jax.Array) -> jax.Array:
@@ -1490,8 +1490,8 @@ def test_cross_entropy_from_logits_takes_infinite_logits_and_masked_nans(loss: C
 
 
 def masked_sigmoid(z: jax.Array, t: jax.Array) -> jax.Array:
-    """The sigmoid loss from logits, summed over each row's columns. A label below 0 masks its row."""
-    return jm.sigmoid_cross_entropy(z, jax.nn.one_hot(t, z.shape[-1]), mask=(t >= 0)[:, None]) * z.shape[-1]
+    """The sigmoid loss from logits. A label below 0 masks its row."""
+    return jm.sigmoid_cross_entropy(z, jax.nn.one_hot(t, z.shape[-1]), mask=(t >= 0)[:, None])
 
 
 def finite_sigmoid(z: jax.Array, t: jax.Array) -> jax.Array:
@@ -1546,6 +1546,37 @@ def test_fused_cross_entropy_takes_masked_nan_features(loss: Callable[..., jax.A
     assert_matches_float64(loss, want, (x, w), t, first=1, atol=1e-7)
     with jax.set_mesh(mesh()), pytest.raises(ValueError, match="class ids"):
         jm.cross_entropy(*jm.global_array((x, jax.nn.one_hot(t, 8), w)))
+
+
+def row_masked_sigmoid(xw: tuple[jax.Array, jax.Array], t: jax.Array) -> jax.Array:
+    """The sigmoid loss from the logits x w^T. A label below -1 masks its row, and a label of -1 is no positive."""
+    z = jnp.dot(xw[0], xw[1].T, out_sharding=jax.typeof(xw[0]).sharding.spec)
+    return jm.sigmoid_cross_entropy(z, jax.nn.one_hot(t, z.shape[-1]), mask=(t >= -1)[:, None])
+
+
+def row_masked_fused_sigmoid(xw: tuple[jax.Array, jax.Array], t: jax.Array) -> jax.Array:
+    """The fused sigmoid loss of the features and the weight xw, in chunks of 5 rows. Labels as in row_masked_sigmoid."""
+    return jm.sigmoid_cross_entropy(xw[0], t, xw[1], mask=t >= -1, chunk=5)
+
+
+def big_vision_sigmoid(xw: tuple[jax.Array, jax.Array], t: jax.Array) -> jax.Array:
+    """big_vision's SigLIP loss of the logits x w^T: nll = -sum(log_sigmoid(+-logits), axis=-1), then mean(nll)."""
+    z = xw[0] @ xw[1].T
+    return jnp.mean(-jnp.sum(jax.nn.log_sigmoid(jnp.where(jax.nn.one_hot(t, z.shape[-1], dtype=bool), z, -z)), axis=-1))
+
+
+@cpu4
+@pytest.mark.parametrize("loss", [row_masked_sigmoid, row_masked_fused_sigmoid])
+def test_sigmoid_cross_entropy_is_each_rows_sum_averaged_over_the_rows(loss: Callable[..., jax.Array]) -> None:
+    """The sigmoid loss, from logits and fused, matches big_vision's SigLIP loss in float64, so the two paths match.
+
+    8 rows of 4 features and a weight of 8 classes. The mask leaves out the first 2 rows, and the next 2 have a label
+    of -1: no positive. The loss is the sum over each row's columns, averaged over the 6 rows that count.
+    """
+    r = np.random.default_rng(0)
+    x, w, t = r.standard_normal((8, 4)).astype(np.float32), r.standard_normal((8, 4)).astype(np.float32), r.integers(0, 8, 8).astype(np.int32)
+    t[:2], t[2:4] = -100, -1
+    assert_matches_float64(loss, big_vision_sigmoid, (x, w), t, first=2, atol=1e-7)
 
 
 def layer_norm(x: jax.Array) -> jax.Array:
