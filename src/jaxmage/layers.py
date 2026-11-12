@@ -296,17 +296,23 @@ def apply_rope(x: jt.Float[jt.Array, "batch seq heads head_dim"], rope: Rope, la
 
     x is (batch, seq, heads, head_dim), or (batch, heads, seq, head_dim) with layout "bhtk".
 
-    The half turn is a roll, or on TPU a matmul with a 0/1 permutation, the activations at HIGHEST precision, which
-    spares the half-width slices TPU lays out in padded lanes.
+    The half turn is a roll, or on TPU a matmul with a 0/1 permutation, which spares the half-width slices TPU lays out
+    in padded lanes. The matmul takes x in its own dtype, before the cast to float32, and gives float32. Its precision
+    is DEFAULT for bfloat16, which one bfloat16 pass keeps, and HIGHEST for each other dtype. The gradient to x is then
+    the sum of two terms in x's dtype, each rounded to it, where the roll gives one float32 sum rounded one time.
     """
     half, xf = x.shape[-1] // 2, x.astype(jnp.float32)
     cos, sin = (r[..., : x.shape[1], None, :] if layout == "bthk" else r[..., None, : x.shape[2], :] for r in rope)
 
-    def permute(v: jt.Array) -> jt.Array:
-        perm = np.roll(np.eye(x.shape[-1], dtype=np.float32), half, axis=-1)
-        return jax.lax.dot_general(v, perm, (((v.ndim - 1,), (0,)), ((), ())), precision=(jax.lax.Precision.HIGHEST, jax.lax.Precision.DEFAULT))
+    def permute(v: jt.Array, vf: jt.Array) -> jt.Array:
+        perm = np.roll(np.eye(v.shape[-1], dtype=v.dtype), half, axis=-1)
+        precision = jax.lax.Precision.DEFAULT if v.dtype == jnp.bfloat16 else jax.lax.Precision.HIGHEST
+        return jax.lax.dot_general(v, perm, (((v.ndim - 1,), (0,)), ((), ())), precision=(precision, jax.lax.Precision.DEFAULT), preferred_element_type=jnp.float32)
 
-    return (xf * cos + jax.lax.platform_dependent(xf, tpu=permute, default=lambda v: jnp.roll(v, half, axis=-1)) * sin).astype(x.dtype)
+    def roll(v: jt.Array, vf: jt.Array) -> jt.Array:
+        return jnp.roll(vf, half, axis=-1)
+
+    return (xf * cos + jax.lax.platform_dependent(x, xf, tpu=permute, default=roll) * sin).astype(x.dtype)
 
 
 class Attention(module.Module):

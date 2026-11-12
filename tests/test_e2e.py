@@ -18,7 +18,7 @@ import tempfile
 from typing import Any, ClassVar, Literal, NamedTuple
 
 import jax
-from jax import ad_checkpoint
+from jax import ad_checkpoint, export
 import jax.numpy as jnp
 import numpy as np
 import optax
@@ -1858,6 +1858,23 @@ def test_head_major_weights_go_where_the_heads_of_the_activations_go() -> None:
         x = jm.global_array(np.ones((BATCH, SEQ, DIM), np.float32))
         text = str(jax.jit(jax.value_and_grad(squared_attention)).lower(attn, x).compile().as_text())
     assert "all-to-all" not in text
+
+
+@cpu4
+@pytest.mark.parametrize("dtype", [jnp.bfloat16, jnp.float16, jnp.float32])
+def test_rope_half_turn_on_tpu_is_the_roll(dtype: Any) -> None:
+    """The matmul that apply_rope gives TPU for the half turn returns each bit of the roll that other platforms get.
+
+    The cos table is 0 and the sin table is 1, so the result is the half turn alone. The export lowers the branch for
+    TPU, and CPU runs it. CPU ignores the precision, so the test reads it: HIGHEST for each dtype but bfloat16.
+    """
+    with jax.set_mesh(mesh()):
+        x = jm.global_array(np.random.default_rng(0).standard_normal((BATCH, SEQ, HEADS, 2 * DIM // HEADS)).astype(dtype))
+        rope = (jnp.zeros((SEQ, x.shape[-1]), jnp.float32), jnp.ones((SEQ, x.shape[-1]), jnp.float32))
+        exported = export.export(jax.jit(jm.apply_rope), platforms=["tpu"], disabled_checks=[export.DisabledSafetyCheck.platform()])(x, rope)
+        assert "dot_general" in exported.mlir_module()
+        assert ("HIGHEST" in exported.mlir_module()) == (dtype != jnp.bfloat16)
+        np.testing.assert_array_equal(exported.call(x, rope), jnp.roll(x, x.shape[-1] // 2, axis=-1))
 
 
 def test_newton_schulz_float32_matches_float64_and_optax() -> None:
