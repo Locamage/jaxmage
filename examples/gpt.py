@@ -124,7 +124,7 @@ def main(
     def init() -> jm.Optimizer[GPT]:
         return jm.Optimizer(
             GPT(256, 256, 6, 8, jax.random.key(0), impl=impl, unroll=backend == "gpu"),
-            jm.Muon(muon_lr, wd=0.05, wrt="blocks/.*/w"),
+            jm.Muon(muon_lr, wd=0.05, wrt="blocks/.*/w", chunk=None if backend == "gpu" else 1),
             jm.AdamW(adam_lr, wd=0.05, wrt=jm.Param),
         )
 

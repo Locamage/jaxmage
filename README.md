@@ -183,11 +183,13 @@ per chip.
 (`bias_correction=True` gives optax's debiased mean momentum, to rounding). Newton–Schulz runs in the rule's
 `dtype`. The default is float32. `dtype=jnp.bfloat16` is faster and less accurate. jaxmage sends whole matrices
 to the devices that split them, so the work is spread out rather than repeated. Matrices of the same sizes and
-placement run as one batch. A leading axis named `"layers"`, as `Stacked` names it, gives one matrix per layer. A
-`Stacked` inside a `Stacked` names two such axes, and gives one matrix per inner layer. A weight with more axes,
-such as a conv's `(*kernel, in, out)`, is the matrix `(out, in × kernel)`. Muon raises on a vector: list a rule
-for it, such as AdamW, first. Hyperball (Wen et al., 2026) wraps any rule and holds each Variable, or each
-layer of a stacked one, at its initial norm in place of weight decay:
+placement run as one batch, and each device runs at most `chunk` of them per matmul. The default `chunk` is 1,
+which is fastest on TPU. On GPU, set `chunk=None`: one matmul then takes all of a device's matrices. A leading
+axis named `"layers"`, as `Stacked` names it, gives one matrix per layer. A `Stacked` inside a `Stacked` names
+two such axes, and gives one matrix per inner layer. A weight with more axes, such as a conv's `(*kernel, in,
+out)`, is the matrix `(out, in × kernel)`. Muon raises on a vector: list a rule for it, such as AdamW, first.
+Hyperball (Wen et al., 2026) wraps any rule and holds each Variable, or each layer of a stacked one, at its
+initial norm in place of weight decay:
 
 ```python
 model = Net(jax.random.key(3))

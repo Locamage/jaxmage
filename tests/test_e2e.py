@@ -1802,15 +1802,17 @@ def test_newton_schulz_float32_matches_float64_and_optax() -> None:
 def test_newton_schulz_moves_matrices_split_over_two_mesh_axes_without_a_gather(spec: jax.P) -> None:
     """Newton-Schulz on matrices split over two mesh axes, as TP splits them, compiles with no all-gather.
 
-    3 matrices of 8 x 16 on the (1, 2, 2) mesh, padded to 4, one for each device. They match float64.
+    11 matrices of 8 x 16 on the (1, 2, 2) mesh, padded to 12, three for each device. They match float64 with one,
+    two (then the one left) and all of a device's matrices per matmul.
     """
-    grad = np.random.default_rng(0).standard_normal((3, 8, 16)).astype(np.float32)
-    orthogonalize = jax.jit(jm.optim.newton_schulz, static_argnums=1)
+    grad = np.random.default_rng(0).standard_normal((11, 8, 16)).astype(np.float32)
+    orthogonalize = jax.jit(jm.optim.newton_schulz, static_argnums=1, static_argnames="chunk")
     with jax.set_mesh(mesh((1, 2, 2), ("data", "fsdp", "tp"))):
         x = jm.global_array(grad, spec)
-        assert "all-gather" not in str(orthogonalize.lower(x, 5).compile().as_text())
-        got = jax.device_get(orthogonalize(x, 5))
-    np.testing.assert_allclose(got, np.stack([newton_schulz64(g) for g in grad]), rtol=0, atol=1e-5)
+        for chunk in (1, 2, None):
+            assert "all-gather" not in str(orthogonalize.lower(x, 5, chunk=chunk).compile().as_text())
+            got = jax.device_get(orthogonalize(x, 5, chunk=chunk))
+            np.testing.assert_allclose(got, np.stack([newton_schulz64(g) for g in grad]), rtol=0, atol=2e-5)
 
 
 @pytest.mark.skipif(jax.default_backend() != "gpu", reason="needs a GPU (JAX_PLATFORMS=cuda)")

@@ -104,35 +104,47 @@ def _matrices(x: jt.Array, lead: int) -> jt.Array:
 
 
 @jax.named_scope("newton_schulz")
-def newton_schulz(grad: jt.Float[jt.Array, "*stack m n"], steps: int, *, dtype: jax.typing.DTypeLike = jnp.float32) -> jt.Float[jt.Array, "*stack m n"]:
+def newton_schulz(grad: jt.Float[jt.Array, "*stack m n"], steps: int, *, dtype: jax.typing.DTypeLike = jnp.float32, chunk: int | None = 1) -> jt.Float[jt.Array, "*stack m n"]:
     """Returns about U V^T of the SVD grad = U S V^T over the last two axes, with leading axes a batch.
 
     A vector is one row. It runs in dtype, with whole matrices sent to the devices that split grad, the batch
     padded with zero matrices to divide among them. The matrices move one mesh axis at a time, each by an
     all-to-all. A move over two axes at once, as under tensor parallelism, makes XLA gather them whole on every
-    device. Each iteration is X <- a X + B X, with A = X X^T and B = b A + c A^2. B is combined in float32, and a X
-    is added to B X in float32, outside the matmul. The iterations are unrolled, which runs faster than a loop over
-    them: on TPU, a loop copies the whole X each iteration.
+    device. Each device runs its matrices chunk at a time. Each iteration is X <- a X + B X, with A = X X^T and
+    B = b A + c A^2. B is combined in float32, and a X is added to B X in float32, outside the matmul. The
+    iterations are unrolled, which runs faster than a loop over them: on TPU, a loop copies the whole X each
+    iteration.
 
     Args:
         grad: The matrices.
         steps: The number of quintic Newton-Schulz iterations.
         dtype: The dtype of the iterations.
+        chunk: The most matrices per device per matmul, or None for all. A bigger chunk runs fewer, larger matmuls
+            but holds more intermediates: on TPU, 1 keeps them in on-chip memory, and on GPU, None runs fastest.
     """
+
+    def iterate(x: jt.Array) -> jt.Array:
+        """Returns x, one matrix for each device, after the iterations."""
+        for _ in range(steps):
+            gram = x @ x.mT
+            b = (-4.7750 * gram.astype(jnp.float32) + 2.0315 * jnp.matmul(gram, gram, preferred_element_type=jnp.float32)).astype(dtype)
+            x = (3.4445 * x.astype(jnp.float32) + jnp.matmul(b, x, preferred_element_type=jnp.float32)).astype(dtype)
+        return x
+
     rows = jnp.reshape(grad, (1, -1)) if grad.ndim < 2 else grad
     spec, sizes = jax.typeof(rows).sharding.spec, jax.typeof(rows).sharding.mesh.shape
     axes = sharding.mesh_axes(spec)
+    devices = math.prod(sizes[a] for a in axes)
     specs = [jax.P(axes[:i] or None, *(tuple(a for a in sharding.mesh_axes((entry,)) if a not in axes[:i]) or None for entry in spec[-2:])) for i in range(len(axes) + 1)]
     x = jnp.reshape(rows.astype(dtype), (-1, *rows.shape[-2:]), out_sharding=specs[0])
     count = x.shape[0]
-    x = functools.reduce(jax.reshard, specs[1:], jnp.pad(x, [(0, -count % math.prod(sizes[a] for a in axes)), (0, 0), (0, 0)]))
+    x = functools.reduce(jax.reshard, specs[1:], jnp.pad(x, [(0, -count % devices), (0, 0), (0, 0)]))
     x = (x / (_norm(x, 1) + 1e-7)).astype(dtype)
     if tall := x.shape[-2] > x.shape[-1]:
         x = x.mT
-    for _ in range(steps):
-        gram = x @ x.mT
-        b = (-4.7750 * gram.astype(jnp.float32) + 2.0315 * jnp.matmul(gram, gram, preferred_element_type=jnp.float32)).astype(dtype)
-        x = (3.4445 * x.astype(jnp.float32) + jnp.matmul(b, x, preferred_element_type=jnp.float32)).astype(dtype)
+    x = jnp.reshape(x, (devices, -1, *x.shape[-2:]), out_sharding=jax.P(axes, None, None, None))
+    x = jnp.moveaxis(jax.lax.map(iterate, jnp.moveaxis(x, 1, 0), batch_size=chunk or 0), 0, 1)
+    x = jnp.reshape(x, (-1, *x.shape[-2:]), out_sharding=specs[-1])
     x = functools.reduce(jax.reshard, specs[-2::-1], x.mT if tall else x)[:count]
     return jnp.reshape(x, grad.shape, out_sharding=jax.typeof(grad).sharding.spec).astype(grad.dtype)
 
@@ -315,6 +327,9 @@ class Muon(Rule):
         bias_correction: The mean momentum m = mu m + (1 - mu) g, debiased as in optax's scale_by_muon, rather than
             the sum m = mu m + g.
         dtype: The dtype of Newton-Schulz. bfloat16 is faster and less accurate.
+        chunk: The most matrices per device per matmul of Newton-Schulz, or None for all. A bigger chunk runs
+            fewer, larger matmuls but holds more intermediates: on TPU, 1 keeps them in on-chip memory, and on GPU,
+            None runs fastest.
 
     Raises:
         ValueError: wrt picks a vector or a scalar.
@@ -323,6 +338,7 @@ class Muon(Rule):
     momentum: float = jax.tree.static(default=0.95, kw_only=True)
     ns_steps: int = jax.tree.static(default=5, kw_only=True)
     dtype: jax.typing.DTypeLike = jax.tree.static(default=jnp.float32, kw_only=True)
+    chunk: int | None = jax.tree.static(default=1, kw_only=True)
     lr_scale: Callable[[int, int], float] = jax.tree.static(default=spectral_scale, kw_only=True)
     bias_correction: bool = jax.tree.static(default=False, kw_only=True)
 
@@ -351,7 +367,7 @@ class Muon(Rule):
         for ids in groups.values():
             flips = [orders[i] != orders[ids[0]] for i in ids]
             batch = jnp.concatenate([matrices[i].mT if flip else matrices[i] for i, flip in zip(ids, flips)])
-            done = jnp.split(newton_schulz(batch, self.ns_steps, dtype=self.dtype), np.cumsum([matrices[i].shape[0] for i in ids])[:-1])
+            done = jnp.split(newton_schulz(batch, self.ns_steps, dtype=self.dtype, chunk=self.chunk), np.cumsum([matrices[i].shape[0] for i in ids])[:-1])
             for i, flip, d in zip(ids, flips, done):
                 x, n = updates[i].value, _layers(updates[i])
                 fan_in, fan_out = (x.shape[-1], x.shape[-2]) if x.ndim - n == 2 else (math.prod(x.shape[n:-1]), x.shape[-1])

@@ -115,7 +115,7 @@ def main(
     def init() -> jm.Optimizer[ViT]:
         return jm.Optimizer(
             ViT(128, 4, 4, jax.random.key(0)),
-            jm.Muon(muon_lr, wd=0.05, wrt="blocks/.*/w"),
+            jm.Muon(muon_lr, wd=0.05, wrt="blocks/.*/w", chunk=None if jax.default_backend() == "gpu" else 1),
             jm.AdamW(adam_lr, wd=0.05, wrt=jm.Param),
         )
 
