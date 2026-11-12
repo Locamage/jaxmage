@@ -63,13 +63,10 @@ class Variable(Module):
     Attributes:
         value: The array.
         axes: Its axes' logical names (see jaxmage.sharding), or () when unnamed.
-        parts: The row counts of the matrices joined along its fan-out axis, as a fused QKV weight's, or () for one
-            matrix. Muon and Hyperball step each part as a matrix of its own.
     """
 
     value: jt.Array
     axes: tuple[str | None, ...] = jax.tree.static(default=(), kw_only=True)
-    parts: tuple[int, ...] = jax.tree.static(default=(), kw_only=True)
 
     def __repr__(self) -> str:
         value = jax.typeof(self.value) if isinstance(self.value, jax.Array) else repr(self.value)
@@ -92,7 +89,7 @@ def _match(f: Filter, path: jax.tree_util.KeyPath, x: Any) -> bool:
     """Returns whether the filter f picks the leaf x at path.
 
     Args:
-        f: A Variable type, a regex of a Param's whole path (as "blocks/attn/qkv/w"; other Variables never match),
+        f: A Variable type, a regex of a Param's whole path (as "blocks/attn/q/w"; other Variables never match),
             or a function of the path and the Variable.
         path: The leaf's key path.
         x: The leaf. Only Variables are picked.

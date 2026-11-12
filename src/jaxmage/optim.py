@@ -97,24 +97,10 @@ def _norm(x: jt.Array, lead: int) -> jt.Array:
     return jnp.linalg.vector_norm(x.astype(jnp.float32), axis=tuple(range(lead, x.ndim)), keepdims=True)
 
 
-def _split(x: module.Variable, value: jt.Array) -> tuple[list[jt.Array], int]:
-    """Returns value split into x.parts along x's fan-out axis, and that axis.
-
-    The fan-out axis is the first after the "layers" axes of a (fan_out, fan_in) matrix, and the last of a weight of
-    more axes. Without parts, the split is [value].
-    """
-    n = _layers(x)
-    axis = n if value.ndim - n == 2 else value.ndim - 1
-    return jnp.split(value, np.cumsum(x.parts)[:-1], axis=axis), axis
-
-
-def _norms(x: module.Variable, value: jt.Array) -> jt.Array:
-    """Returns _norm of value for each layer of x, or with x.parts, each part's norm at each row of the part."""
-    n = _layers(x)
-    if not x.parts:
-        return _norm(value, n)
-    parts, axis = _split(x, value)
-    return jnp.concatenate([jnp.repeat(_norm(part, n), part.shape[axis], axis=axis) for part in parts], axis=axis)
+def _matrices(x: jt.Array, lead: int) -> jt.Array:
+    """Returns x as (batch, rows, columns): its first lead axes the batch, its last axis the columns, the axes between the rows."""
+    spec = jax.typeof(x).sharding.spec
+    return jnp.reshape(x, (-1, math.prod(x.shape[lead:-1]), x.shape[-1]), out_sharding=jax.P(None, spec[-2] if x.ndim - lead == 2 else None, spec[-1]))
 
 
 @jax.named_scope("newton_schulz")
@@ -319,9 +305,8 @@ class Muon(Rule):
     wrt picks weights of two or more axes. Each is one matrix, or one per layer of its leading axes named "layers":
     jm.Stacked names one, and each jm.Stacked around it one more. Two axes are (fan_out, fan_in), as jm.Linear stores
     them. More axes, as jm.Conv's (*kernel, in, out), are the matrix (out, in * kernel): the last axis is the fan out.
-    A weight with parts, as jm.Attention's fused QKV weight, is one matrix per part of its fan-out axis, as
-    modded-nanogpt orthogonalizes q, k and v: Newton-Schulz runs on each, the parts of one shape in a batch, and
-    lr_scale takes each part's fan out.
+    Newton-Schulz runs once on each batch of the matrices that have the same two sizes with the same placement, in
+    either order: a transposed matrix gives the transposed result. lr_scale takes each weight's own fans.
 
     Attributes:
         lr_scale: lr_scale(fan_in, fan_out) scales each update: spectral_scale by default, or ConsistentRMS(rms)
@@ -352,35 +337,36 @@ class Muon(Rule):
         new = 1.0 - mu if self.bias_correction else 1.0
         s = jax.tree.map(lambda b, g: (mu * b + new * g).astype(b.dtype), s, g)
 
-        def matrices(x: jt.Array, n: int) -> jt.Array:
-            spec = jax.typeof(x).sharding.spec
-            if x.ndim - n == 2:
-                return newton_schulz(x, self.ns_steps, dtype=self.dtype) * self.lr_scale(x.shape[-1], x.shape[-2])
-            m = jnp.reshape(x, (*x.shape[:n], -1, x.shape[-1]), out_sharding=jax.P(*spec[:n], None, spec[-1]))
-            u = newton_schulz(m, self.ns_steps, dtype=self.dtype) * self.lr_scale(m.shape[-2], m.shape[-1])
-            return jnp.reshape(u, x.shape, out_sharding=spec)
-
-        def orthogonal(g: module.Variable, b: module.Variable) -> module.Variable:
-            x, y, n = g.value, b.value, _layers(g)
+        def nesterov(g: jt.Array, b: jt.Array) -> jt.Array:
             if self.bias_correction:
-                x, y = new * x / (1 - mu**t), y / (1 - mu ** (t + 1))
-            parts, axis = _split(g, x + mu * y)
-            sizes = [part.shape[axis] for part in parts]
-            batches = {size: jnp.stack([part for part in parts if part.shape[axis] == size], axis=n) for size in dict.fromkeys(sizes)}
-            done = {size: iter(jnp.unstack(matrices(batch, n + 1), axis=n)) for size, batch in batches.items()}
-            return g.replace(value=jnp.concatenate([next(done[size]) for size in sizes], axis=axis))
+                g, b = new * g / (1 - mu**t), b / (1 - mu ** (t + 1))
+            return g + mu * b
 
-        return jax.tree.map(orthogonal, g, s, is_leaf=module.is_variable), s
+        updates, treedef = jax.tree.flatten(jax.tree.map(nesterov, g, s), is_leaf=module.is_variable)
+        matrices = [_matrices(u.value, _layers(u)) for u in updates]
+        orders = [list(zip(m.shape[1:], map(str, jax.typeof(m).sharding.spec[1:]))) for m in matrices]
+        groups: dict[tuple[tuple[int, str], ...], list[int]] = {}
+        for i, order in enumerate(orders):
+            groups.setdefault(tuple(sorted(order)), []).append(i)
+        for ids in groups.values():
+            flips = [orders[i] != orders[ids[0]] for i in ids]
+            batch = jnp.concatenate([matrices[i].mT if flip else matrices[i] for i, flip in zip(ids, flips)])
+            done = jnp.split(newton_schulz(batch, self.ns_steps, dtype=self.dtype), np.cumsum([matrices[i].shape[0] for i in ids])[:-1])
+            for i, flip, d in zip(ids, flips, done):
+                x, n = updates[i].value, _layers(updates[i])
+                fan_in, fan_out = (x.shape[-1], x.shape[-2]) if x.ndim - n == 2 else (math.prod(x.shape[n:-1]), x.shape[-1])
+                d = jnp.reshape(d.mT if flip else d, x.shape, out_sharding=jax.typeof(x).sharding.spec)
+                updates[i] = updates[i].replace(value=d.astype(x.dtype) * self.lr_scale(fan_in, fan_out))
+        return treedef.unflatten(updates), s
 
 
 class Hyperball(module.Module):
     """rule with each Variable held at its norm R at init, in place of weight decay (Wen et al., 2026).
 
     A Variable holds one norm per layer of its leading axes named "layers", as a loop over the layers does: jm.Stacked
-    names one, and each jm.Stacked around it one more. A Variable with parts, as jm.Attention's fused QKV weight, holds
-    one norm per part, as separate weights do: the state has it at each row of the part. p steps lr * R along rule's
-    direction u / |u| and returns to norm R. A Variable (or a layer or a part of one) that is zero at init stays zero:
-    list a plain rule for it before the Hyperball.
+    names one, and each jm.Stacked around it one more. p steps lr * R along rule's direction u / |u| and returns to
+    norm R. A Variable (or a layer of one) that is zero at init stays zero: list a plain rule for it before the
+    Hyperball.
 
     Raises:
         ValueError: rule has weight decay.
@@ -397,16 +383,16 @@ class Hyperball(module.Module):
         return self.rule.wrt
 
     def init(self, p: jt.PyTree) -> tuple[jt.PyTree, jt.PyTree]:
-        return self.rule.init(p), jax.tree.map(lambda x: x.replace(value=_norms(x, x.value)), p, is_leaf=module.is_variable)
+        return self.rule.init(p), jax.tree.map(lambda x: x.replace(value=_norm(x.value, _layers(x))), p, is_leaf=module.is_variable)
 
     def apply(self, p: jt.PyTree, g: jt.PyTree, s: jt.PyTree, step: Count) -> tuple[jt.PyTree, jt.PyTree]:
         u, inner = self.rule.direction(g, s[0], step)
         lr = self.rule.lr(step)
 
         def project(p: module.Variable, u: module.Variable, radius: module.Variable) -> module.Variable:
-            r = radius.value
-            w = p.value - lr * r * u.value / jnp.maximum(_norms(u, u.value), 1e-30)
-            return p.replace(value=(r * w / jnp.maximum(_norms(p, w), 1e-30)).astype(p.value.dtype))
+            n, r = _layers(p), radius.value
+            w = p.value - lr * r * u.value / jnp.maximum(_norm(u.value, n), 1e-30)
+            return p.replace(value=(r * w / jnp.maximum(_norm(w, n), 1e-30)).astype(p.value.dtype))
 
         return jax.tree.map(project, p, u, s[1], is_leaf=module.is_variable), (inner, s[1])
 

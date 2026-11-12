@@ -155,13 +155,6 @@ def tag(m: Tagger, ids: jax.Array, labels: jax.Array) -> jax.Array:
 Loss = Callable[[Any, jax.Array, jax.Array], jax.Array]
 
 
-class SharedKV(jm.Attention):
-    """Attention called with q and a copy of it as k, which gives keys and values: two projections."""
-
-    def __call__(self, q: jax.Array, k: Any = None, v: Any = None, **kwargs: Any) -> jax.Array:
-        return super().__call__(q, q + 0, **kwargs)
-
-
 class SegmentedKV(jm.Attention):
     """Attention called with q and a copy of it as k, each side given its segment ids: cross-attention."""
 
@@ -174,13 +167,6 @@ class ReshardedKV(jm.Attention):
 
     def __call__(self, q: jax.Array, k: Any = None, v: Any = None, **kwargs: Any) -> jax.Array:
         return super().__call__(q, jax.reshard(q, jax.P(("fsdp", "data"))), **kwargs)
-
-
-class SeparateQKV(jm.Attention):
-    """Attention called with q and two more copies of it as k and v: three projections."""
-
-    def __call__(self, q: jax.Array, k: Any = None, v: Any = None, **kwargs: Any) -> jax.Array:
-        return super().__call__(q, q + 0, q + 0, **kwargs)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -282,21 +268,22 @@ def test_sharded_training_matches_one_device() -> None:
 
 
 def weight_specs(model: GPT) -> list[jax.P]:
-    """The specs of the embedding table and of the blocks' up, gate, down, qkv and out weights."""
+    """The specs of the embedding table and of the blocks' up, gate, down, q, k, v and out weights."""
     mlp, attn = model.blocks.layers.mlp, model.blocks.layers.attn
-    return [jax.typeof(w.value).sharding.spec for w in (model.embed.w, mlp.up.w, mlp.gate.w, mlp.down.w, attn.qkv.w, attn.out.w)]
+    return [jax.typeof(w.value).sharding.spec for w in (model.embed.w, mlp.up.w, mlp.gate.w, mlp.down.w, attn.q.w, attn.k.w, attn.v.w, attn.out.w)]
 
 
 @cpu4
 def test_rules_place_fsdp_and_tensor_parallel_as_one_device() -> None:
     """A Stacked GPT under jm.FSDP, jm.TP and jm.TP_VOCAB on a (data, fsdp, tp) mesh trains as on one device.
 
-    The table and each block's up, gate, down, qkv and out weights are split as their names and the rules say. The FSDP
-    state loads, and reshards with jm.specs, onto jm.TP bit for bit, as does a Hyperball state, whose norms keep axes of
-    size 1. A name with no rule raises, as do a name with two placements and ids that the rules split otherwise.
+    The table and each block's up, gate, down, q, k, v and out weights are split as their names and the rules say. The
+    FSDP state loads, and reshards with jm.specs, onto jm.TP bit for bit, as does a Hyperball state, whose norms keep
+    axes of size 1. A name with no rule raises, as do a name with two placements and ids that the rules split otherwise.
     """
     major, minor, table = jax.P(None, "tp", "fsdp"), jax.P(None, "fsdp", "tp"), jax.P("fsdp", None)
-    placed = {jm.FSDP: [table, *[jax.P(None, "fsdp", None)] * 5], jm.TP: [table, major, major, minor, major, minor], jm.TP_VOCAB: [jax.P(("tp", "fsdp"), None), major, major, minor, major, minor]}
+    blocks = [major, major, minor, major, major, major, minor]
+    placed = {jm.FSDP: [table, *[jax.P(None, "fsdp", None)] * 7], jm.TP: [table, *blocks], jm.TP_VOCAB: [jax.P(("tp", "fsdp"), None), *blocks]}
     with jax.set_mesh(mesh((1, 1))):
         want = train(jax.jit(functools.partial(init, stack=jm.Stacked))(), tokens())[0]
     curves, states = {}, {}
@@ -491,9 +478,7 @@ def train_optax(tx: optax.GradientTransformation, batches: list[jax.Array]) -> t
     """Trains the GPT's weights with optax on one device, clipping as train_step does.
 
     Every weight is replicated, since optax's Newton-Schulz does not take split weights. The weights are a dict by path
-    ("blocks/attn/out/w/value"), rebuilt into the GPT for the loss. The fused QKV weight is three weights there, of its
-    q, k and v rows ("blocks/attn/q/w/value", of one size, as kv_heads is HEADS), so optax's Muon orthogonalizes each
-    alone, as jaxmage's does its parts.
+    ("blocks/attn/out/w/value"), rebuilt into the GPT for the loss.
 
     Returns:
         The losses and the final weights in the GPT's leaf order.
@@ -501,15 +486,9 @@ def train_optax(tx: optax.GradientTransformation, batches: list[jax.Array]) -> t
     paths, treedef = jax.tree.flatten_with_path(jax.jit(lambda: jax.tree.map(lambda x: jax.reshard(x, jax.P()), GPT(jax.random.key(0))))())
     keys = [jax.tree_util.keystr(p, simple=True, separator="/") for p, _ in paths]
     weights: dict[str, jax.Array] = {k: x for k, (_, x) in zip(keys, paths, strict=True)}
-    fused_qkv, qkv = "blocks/attn/qkv/w/value", [f"blocks/attn/{name}/w/value" for name in "qkv"]
-    weights |= dict(zip(qkv, jnp.split(weights.pop(fused_qkv), 3, axis=1), strict=True))
-
-    def leaves(weights: dict[str, jax.Array]) -> list[jax.Array]:
-        joined = jnp.concatenate([weights[k] for k in qkv], axis=1)
-        return [joined if k == fused_qkv else weights[k] for k in keys]
 
     def loss(weights: dict[str, jax.Array], batch: jax.Array) -> jax.Array:
-        return fused(treedef.unflatten(leaves(weights)), batch[:, :-1], batch[:, 1:])
+        return fused(treedef.unflatten(weights[k] for k in keys), batch[:, :-1], batch[:, 1:])
 
     tx = optax.chain(optax.clip_by_global_norm(1.0), tx)
 
@@ -523,7 +502,7 @@ def train_optax(tx: optax.GradientTransformation, batches: list[jax.Array]) -> t
     for batch in batches:
         weights, state, value = step(weights, state, batch)
         losses.append(value)
-    return np.asarray(losses), leaves(weights)
+    return np.asarray(losses), [weights[k] for k in keys]
 
 
 @cpu4
@@ -668,12 +647,8 @@ CASES = [
     pytest.param(Run(with_kernel(Causal())), Run(), ATOL, id="custom-kernel-as-xla"),
     pytest.param(Run(with_kernel(HeadMajor())), Run(), ATOL, id="head-major-kernel-as-xla"),
     pytest.param(Run(with_kernel(jm.attention.Splash(interpret=True)), data=long_tokens), Run(data=long_tokens), ATOL, id="splash-as-xla"),
-    pytest.param(Run(functools.partial(init, attn=SharedKV)), Run(), ATOL, id="shared-kv-as-fused-qkv"),
-    pytest.param(Run(functools.partial(init, attn=SeparateQKV)), Run(), ATOL, id="separate-qkv-as-fused-qkv"),
-    pytest.param(Run(functools.partial(init, attn=ReshardedKV)), Run(), ATOL, id="resharded-kv-as-fused-qkv"),
-    pytest.param(Run(with_kernel(HeadMajor(), SharedKV)), Run(), ATOL, id="head-major-shared-kv-as-fused-qkv"),
-    pytest.param(Run(with_kernel(HeadMajor(), SeparateQKV)), Run(), ATOL, id="head-major-separate-qkv-as-fused-qkv"),
-    pytest.param(Run(with_kernel(HeadMajor(), ReshardedKV)), Run(), ATOL, id="head-major-resharded-kv-as-fused-qkv"),
+    pytest.param(Run(functools.partial(init, attn=ReshardedKV)), Run(), ATOL, id="resharded-kv-as-self-attention"),
+    pytest.param(Run(with_kernel(HeadMajor(), ReshardedKV)), Run(), ATOL, id="head-major-resharded-kv-as-self-attention"),
     pytest.param(Run(functools.partial(init, dtype=jnp.bfloat16)), Run(), 0.05, id="bfloat16-tracks-float32"),
     pytest.param(Run(functools.partial(init, dim=64)), Run(functools.partial(init, dim=64, head_dim=16)), 0.0, id="default-head-dim-as-dim-over-heads"),
 ]
@@ -887,7 +862,7 @@ def test_finetune_from_checkpoint() -> None:
         tagger = jax.tree.map(lambda s, m: m if isinstance(s, jax.ShapeDtypeStruct) else s, saved, fresh)
         ck.close()
         losses = train(jax.jit(lambda m: jm.Optimizer(m, jm.AdamW(jm.constant(1e-2), wrt=jm.Param)))(tagger), batches[:10], tag)[0]
-    assert jnp.array_equal(tagger.blocks.attn.qkv.w.value, pretrained.model.blocks.attn.qkv.w.value)
+    assert jnp.array_equal(tagger.blocks.attn.q.w.value, pretrained.model.blocks.attn.q.w.value)
     assert jnp.array_equal(tagger.head.w.value, fresh.head.w.value)
     assert_learns(losses, window=3)
 
@@ -1218,7 +1193,7 @@ def test_rules_train_exactly_what_they_pick() -> None:
         losses, opt = train(start, tokens())
         with pytest.raises(ValueError, match=r"AdamW\(wrt='embed/ww'\) picks no Param"):
             jax.eval_shape(typo)
-        with pytest.raises(ValueError, match="no rule picks the Params .*'blocks/attn/qkv/w'"):
+        with pytest.raises(ValueError, match="no rule picks the Params .*'blocks/attn/q/w'"):
             jax.eval_shape(embed_only)
     np.testing.assert_array_equal(regexed.model.bn.mean.value, typed.model.bn.mean.value)
     np.testing.assert_array_equal(opt.model.norm.scale.value, scale)
@@ -1763,34 +1738,40 @@ def test_muon_and_hyperball_step_each_layer_of_a_stacked_as_a_loop_does(stack: A
     assert np.abs(stacked.norm1.scale.value - 1).max() > 1e-3
 
 
-def fused_and_separate(rule: jm.Rule | jm.Hyperball, kv_heads: int) -> tuple[jax.Array, list[jax.Array]]:
-    """Returns an Attention's fused QKV weight after one step of rule, and its q, k and v rows, each stepped as a weight alone.
+def plain_attention(attn: jm.Attention, q: np.ndarray, k: np.ndarray, v: np.ndarray) -> np.ndarray:
+    """Multi-head attention in float64 numpy: q, k and v through their projections, softmax of the scaled scores, then out."""
 
-    The grads are another Attention's QKV weight, and its q, k and v rows.
-    """
-    w, g = (jm.Attention(DIM, jax.random.key(i), heads=HEADS, kv_heads=kv_heads, head_dim=DIM // HEADS).qkv.w for i in range(2))
-    rows = np.cumsum(w.parts)[:-1]
-    separate = zip(jnp.split(w.value, rows), jnp.split(g.value, rows), strict=True)
-    return jm.Optimizer(w, rule).update(g).model.value, [jm.Optimizer(w.replace(value=p, parts=()), rule).update(g.replace(value=q, parts=())).model.value for p, q in separate]
+    def linear(lin: jm.Linear, x: np.ndarray) -> np.ndarray:
+        assert lin.b is not None
+        return x @ np.asarray(lin.w.value, np.float64).T + np.asarray(lin.b.value, np.float64)
+
+    def heads(lin: jm.Linear, x: np.ndarray) -> np.ndarray:
+        y = linear(lin, x).reshape(*x.shape[:-1], -1, attn.head_dim)
+        return np.repeat(y, attn.heads // y.shape[2], axis=2)
+
+    q, k, v = heads(attn.q, q), heads(attn.k, k), heads(attn.v, v)
+    scores = np.einsum("bqhd,bkhd->bhqk", q, k) * attn.head_dim**-0.5
+    weights = np.exp(scores - scores.max(axis=-1, keepdims=True))
+    context = np.einsum("bhqk,bkhd->bqhd", weights / weights.sum(axis=-1, keepdims=True), v)
+    return linear(attn.out, context.reshape(*context.shape[:2], -1))
 
 
 @cpu4
 @pytest.mark.parametrize("kv_heads", [HEADS, 2])
-def test_muon_and_hyperball_step_the_q_k_and_v_of_a_fused_weight_as_three_weights(kv_heads: int) -> None:
-    """Muon and Hyperball(Muon) step an Attention's fused QKV weight as they step its q, k and v rows as three weights.
+@pytest.mark.parametrize("inputs", [1, 2, 3], ids=["self-attention", "cross-attention-shared-kv", "cross-attention"])
+def test_attention_matches_plain_numpy(inputs: int, kv_heads: int) -> None:
+    """Attention matches separate q, k and v projections, then softmax attention, then out, in float64 numpy.
 
-    With kv_heads=HEADS the three matrices are of one shape, in one batch of Newton-Schulz. With kv_heads=2 (GQA), q is
-    of another shape, in a batch of its own, and each part's lr_scale takes its own fan out. On the (1, 4) mesh each
-    device runs one matrix of a batch, as of a weight alone, so Muon's step is the same bit for bit. Hyperball's is the
-    same to float32 rounding.
+    Self-attention takes q. Cross-attention takes keys of another length, which also give the values, or keys and
+    values. With kv_heads=2 (GQA), each key and value head serves two query heads.
     """
-    muon = jm.Muon(jm.constant(0.02), wrt=jm.Param)
-    with jax.set_mesh(mesh((1, 4))):
-        got, want = jax.device_get(jax.jit(functools.partial(fused_and_separate, muon, kv_heads))())
-        held, apart = jax.device_get(jax.jit(functools.partial(fused_and_separate, jm.Hyperball(muon), kv_heads))())
-    assert [len(w) for w in want] == [DIM, kv_heads * DIM // HEADS, kv_heads * DIM // HEADS]
-    np.testing.assert_array_equal(got, np.concatenate(want))
-    np.testing.assert_allclose(held, np.concatenate(apart), rtol=0, atol=5e-7)
+    r = np.random.default_rng(0)
+    q, k, v = (r.standard_normal((BATCH, seq, DIM)).astype(np.float32) for seq in (SEQ, SEQ // 2, SEQ // 2))
+    given = (q, k, v)[:inputs]
+    with jax.set_mesh(mesh()):
+        attn = jax.jit(functools.partial(jm.Attention, DIM, jax.random.key(0), heads=HEADS, kv_heads=kv_heads, head_dim=DIM // HEADS, bias=True))()
+        got = jax.device_get(jax.jit(jm.Attention.__call__)(attn, *map(jm.global_array, given)))
+    np.testing.assert_allclose(got, plain_attention(jax.device_get(attn), q, given[1 % inputs], given[-1]), rtol=0, atol=1e-5)
 
 
 def test_newton_schulz_float32_matches_float64_and_optax() -> None:

@@ -309,21 +309,21 @@ def apply_rope(x: jt.Float[jt.Array, "batch seq heads head_dim"], rope: Rope, la
 
 
 class Attention(module.Module):
-    """Multi-head attention with one fused QKV weight, whose columns are [q | k | v], each head-major.
+    """Multi-head attention with the projections q, k and v, each head-major, and out.
 
-    The weight is stored (fan_out, fan_in), so these are its rows, and its parts are their row counts: Muon
-    orthogonalizes q, k and v as three matrices, and Hyperball holds a norm for each, as for three weights.
-    Without k, the call is self-attention in one matmul; without v, k gives both keys and values. kv_segment_ids are
-    the keys' segment ids, by default the queries' in self-attention. impl is the kernel (see jaxmage.attention),
-    scores are scaled by head_dim**-0.5, and rope's tables cover the longer of q and k. "qkv", "context" and
-    "out_proj" name its values for remat policies.
+    Without k, the call is self-attention; without v, k gives both keys and values. kv_segment_ids are the keys'
+    segment ids, by default the queries' in self-attention. impl is the kernel (see jaxmage.attention), scores are
+    scaled by head_dim**-0.5, and rope's tables cover the longer of q and k. "qkv" (the output of each of q, k and
+    v), "context" and "out_proj" name its values for remat policies.
 
     Raises:
         NotImplementedError: The rules or the inputs split the sequence axis.
         ValueError: Cross-attention gets only one of segment_ids and kv_segment_ids.
     """
 
-    qkv: Linear
+    q: Linear
+    k: Linear
+    v: Linear
     out: Linear
     q_norm: RMSNorm | None
     k_norm: RMSNorm | None
@@ -346,10 +346,11 @@ class Attention(module.Module):
         dtype: jax.typing.DTypeLike = jnp.float32,
         param_dtype: jax.typing.DTypeLike = jnp.float32,
     ) -> None:
-        k1, k2 = jax.random.split(key)
-        qkv = Linear(dim, (heads + 2 * kv_heads) * head_dim, k1, bias=bias, axes=("embed", "heads"), dtype=dtype, param_dtype=param_dtype)
-        self.qkv = qkv.replace(w=qkv.w.replace(parts=(heads * head_dim, kv_heads * head_dim, kv_heads * head_dim)))
-        self.out = Linear(heads * head_dim, dim, k2, bias=bias, axes=("heads", "embed"), dtype=dtype, param_dtype=param_dtype)
+        kq, kk, kv, ko = jax.random.split(key, 4)
+        self.q = Linear(dim, heads * head_dim, kq, bias=bias, axes=("embed", "heads"), dtype=dtype, param_dtype=param_dtype)
+        self.k = Linear(dim, kv_heads * head_dim, kk, bias=bias, axes=("embed", "heads"), dtype=dtype, param_dtype=param_dtype)
+        self.v = Linear(dim, kv_heads * head_dim, kv, bias=bias, axes=("embed", "heads"), dtype=dtype, param_dtype=param_dtype)
+        self.out = Linear(heads * head_dim, dim, ko, bias=bias, axes=("heads", "embed"), dtype=dtype, param_dtype=param_dtype)
         self.q_norm = RMSNorm(head_dim, dtype=dtype, param_dtype=param_dtype) if qk_norm else None
         self.k_norm = RMSNorm(head_dim, dtype=dtype, param_dtype=param_dtype) if qk_norm else None
         self.heads, self.kv_heads, self.head_dim, self.impl = heads, kv_heads, head_dim, impl
@@ -389,17 +390,13 @@ class Attention(module.Module):
 
     def _heads(self, q: jt.Array, k: jt.Array | None, v: jt.Array | None, rope: Rope | None) -> tuple[jt.Array, jt.Array, jt.Array]:
         """Returns the heads of the queries, the keys and the values, after the norms and rope."""
-        h, kv, layout = self.heads, self.kv_heads, self.impl.layout
-        if k is None:
-            q, k, v = jnp.split(self._project(q, 0, h + 2 * kv), [h, h + kv], axis=layout.index("h"))
-        elif v is None:
-            q, (k, v) = self._project(q, 0, h), jnp.split(self._project(k, h, h + 2 * kv), [kv], axis=layout.index("h"))
-        else:
-            q, k, v = self._project(q, 0, h), self._project(k, h, h + kv), self._project(v, h + kv, h + 2 * kv)
+        k = q if k is None else k
+        v = k if v is None else v
+        q, k, v = self._project(self.q, q), self._project(self.k, k), self._project(self.v, v)
         if self.q_norm is not None and self.k_norm is not None:
             q, k = self.q_norm(q), self.k_norm(k)
         if rope is not None:
-            q, k = apply_rope(q, rope, layout), apply_rope(k, rope, layout)
+            q, k = apply_rope(q, rope, self.impl.layout), apply_rope(k, rope, self.impl.layout)
         return q, k, v
 
     def _merge(self, context: jt.Array) -> jt.Array:
@@ -412,21 +409,18 @@ class Attention(module.Module):
         y = jnp.einsum("bhtk,dhk->btd", context, lin.w.value.astype(context.dtype).reshape(-1, h, self.head_dim), out_sharding=sharding.logical(("batch", "length", "act_embed")))
         return ad_checkpoint.checkpoint_name(y if lin.b is None else y + lin.b.value.astype(y.dtype), "out_proj")
 
-    def _project(self, x: jt.Float[jt.Array, "batch seq dim"], start: int, stop: int) -> jt.Array:
-        """Returns x through the fused weight's columns of heads start to stop, as (batch, seq, heads, head_dim).
+    def _project(self, lin: Linear, x: jt.Float[jt.Array, "batch seq dim"]) -> jt.Array:
+        """Returns lin(x) as (batch, seq, heads, head_dim).
 
         An impl of layout "bhtk" gets (batch, heads, seq, head_dim), written directly.
         """
-        hd, lin = self.head_dim, self.qkv
-        if (start, stop) != (0, self.heads + 2 * self.kv_heads):
-            cols = slice(start * hd, stop * hd)
-            lin = lin.replace(w=module.Param(lin.w.value[cols]), b=None if lin.b is None else module.Param(lin.b.value[cols]))
+        hd = self.head_dim
         if self.impl.layout == "bthk":
-            return ad_checkpoint.checkpoint_name(lin(x), "qkv").reshape(*x.shape[:-1], stop - start, hd)
+            return ad_checkpoint.checkpoint_name(lin(x), "qkv").reshape(*x.shape[:-1], -1, hd)
         x = jnp.asarray(x, lin.dtype)
-        w = lin.w.value.astype(x.dtype).reshape(stop - start, hd, x.shape[-1])
+        w = lin.w.value.astype(x.dtype).reshape(-1, hd, x.shape[-1])
         y = jnp.einsum("btd,hkd->bhtk", x, w, out_sharding=sharding.logical(("batch", "act_heads", "length", None)))
-        return ad_checkpoint.checkpoint_name(y if lin.b is None else y + lin.b.value.astype(y.dtype).reshape(stop - start, 1, hd), "qkv")
+        return ad_checkpoint.checkpoint_name(y if lin.b is None else y + lin.b.value.astype(y.dtype).reshape(-1, 1, hd), "qkv")
 
 
 class Block(module.Module):
