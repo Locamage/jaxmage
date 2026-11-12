@@ -25,6 +25,7 @@ import optax
 import pytest
 
 import jaxmage as jm
+from jaxmage import losses
 
 VOCAB, DIM, DEPTH, HEADS, SEQ, BATCH, STEPS = 64, 32, 2, 4, 16, 8, 32
 cpu4 = pytest.mark.skipif(jax.device_count() < 4 or jax.default_backend() != "cpu", reason="needs 4 CPU devices")
@@ -1515,6 +1516,56 @@ def test_fused_cross_entropy_takes_masked_nan_features(loss: Callable[..., jax.A
     assert_matches_float64(loss, want, (x, w), t, first=1, atol=1e-7)
     with jax.set_mesh(mesh()), pytest.raises(ValueError, match="class ids"):
         jm.cross_entropy(*jm.global_array((x, jax.nn.one_hot(t, 8), w)))
+
+
+def summed_softmax(xw: tuple[jax.Array, jax.Array], t: jax.Array) -> jax.Array:
+    """The softmax loss from the logits x w^T, summed over the rows."""
+    return jm.cross_entropy(jnp.dot(xw[0], xw[1].T, out_sharding=jax.typeof(xw[0]).sharding.spec), t) * t.size
+
+
+ROWS, ROWS_TP, COLS_TP = jax.P(("data", "fsdp"), None), jax.P(("data", "fsdp", "tp"), None), jax.P(("data", "fsdp"), "tp")
+
+
+@cpu4
+@pytest.mark.parametrize(
+    ("rules", "shape", "spec", "logits"),
+    [
+        pytest.param(jm.DP, (4, 6), ROWS, ROWS_TP, id="dp"),
+        pytest.param(jm.FSDP, (4, 6), ROWS, ROWS_TP, id="fsdp"),
+        pytest.param(jm.TP, (4, 6), ROWS, ROWS_TP, id="tp"),
+        pytest.param(jm.TP_VOCAB, (4, 6), ROWS, COLS_TP, id="tp-vocab"),
+        pytest.param(jm.TP, (24,), ROWS, ROWS_TP, id="tp-flat-rows"),
+        pytest.param(jm.TP, (24,), COLS_TP, ROWS_TP, id="tp-features-split-by-tp"),
+        pytest.param(jm.TP, (6,), ROWS, ROWS, id="tp-does-not-divide-the-rows"),
+    ],
+)
+def test_fused_cross_entropy_splits_its_rows_over_the_mesh_axes_that_nothing_else_uses(rules: jm.Rules, shape: tuple[int, ...], spec: jax.P, logits: jax.P) -> None:
+    """On a (data, fsdp, tp) mesh no two devices make the same logits, and the fused loss matches the loss from the logits.
+
+    The rows of the features, of dim 8, are split over ("data", "fsdp"), and the weight has 16 classes. Under jm.DP,
+    jm.FSDP and jm.TP, "tp" splits neither the rows nor the vocab, so it splits the rows too: the 24 of 4 sequences or
+    of flat rows, also when it splits their features, but not 6 rows, 3 per device. Under jm.TP_VOCAB it splits the
+    vocab. The loss, in chunks of at most 5 rows, and its gradients to the features and to the weight are within 1e-5
+    (relative) or 1e-6 of those from the logits, and the gradients are split as the features and the weight.
+    """
+    r = np.random.default_rng(0)
+    x, w, t = r.standard_normal((*shape, 8)).astype(np.float32), r.standard_normal((16, 8)).astype(np.float32), r.integers(0, 16, shape).astype(np.int32)
+    placed: list[jax.P] = []
+
+    def row_loss(z: jax.Array, hot: jax.Array) -> tuple[jax.Array, jax.Array]:
+        placed.append(jax.typeof(z).sharding.spec)
+        return losses.softmax_loss(z, hot, 0.0)
+
+    def fused(xw: tuple[jax.Array, jax.Array], t: jax.Array) -> jax.Array:
+        return losses.fused_cross_entropy(xw[0], xw[1], t, t >= 0, row_loss, chunk=5)
+
+    with jax.set_mesh(mesh((1, 2, 2), ("data", "fsdp", "tp"))), jm.rules(rules):
+        xw, t = (jm.global_array(x, spec), jm.global_array(w, jm.logical(("vocab", "embed")))), jm.global_array(t)
+        got, want = (jax.tree.leaves(jax.jit(jax.value_and_grad(loss))(xw, t)) for loss in (fused, summed_softmax))
+    assert set(placed) == {logits}
+    for a, b in zip(got, want, strict=True):
+        np.testing.assert_allclose(a, b, rtol=1e-5, atol=1e-6)
+        assert jax.typeof(a).sharding.spec == jax.typeof(b).sharding.spec
 
 
 def row_masked_sigmoid(xw: tuple[jax.Array, jax.Array], t: jax.Array) -> jax.Array:

@@ -158,7 +158,9 @@ h = blocks(h, jm.rope_tables(64, 32))
 ```
 
 **Losses.** Given a weight, `cross_entropy(x, labels, weight)` never builds the full logits. Each device
-works through its own rows `chunk` at a time and computes the gradients in the same pass. A bigger `chunk`
+works through its own rows `chunk` at a time and computes the gradients in the same pass. A mesh axis that
+splits neither the rows nor the vocab also splits the rows, if its size divides each device's rows: then no two
+devices compute the same logits. A bigger `chunk`
 holds more float32 logits, `chunk` × vocab per device, and in a full step is less than 1% faster (see
 [docs/performance.md](docs/performance.md)). The weight is gathered, except over an axis that splits only its vocab, such as a
 tensor-parallel one. The gradients stay partial sums on each device and are summed once, after the last chunk. The default `chunk` is 2048 rows. The same call covers:

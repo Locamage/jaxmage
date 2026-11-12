@@ -59,8 +59,13 @@ def _unchunks(a: jt.Array, rows: tuple[str, ...], shards: int, n: int) -> jt.Arr
 
 def _fused_forward(x: jt.Array, w: jt.Array, y: jt.Array, m: jt.Array, row_loss: Callable[[jt.Array, jt.Array], tuple[jt.Array, jt.Array]], chunk: int) -> tuple[jt.Array, tuple[jt.Array, jt.Array]]:
     """Returns the summed loss of the flat rows x with labels y where m, and its gradients to x and to w."""
-    rows, vocab = sharding.mesh_axes(jax.typeof(x).sharding.spec[:-1]), sharding.feature_axes(x, w)
-    n, shards = x.shape[0], math.prod(jax.typeof(x).sharding.mesh.shape[a] for a in rows)
+    given, vocab, mesh = jax.typeof(x).sharding.spec, sharding.feature_axes(x, w), jax.typeof(x).sharding.mesh
+    n, rows = x.shape[0], sharding.mesh_axes(given[:-1])
+    for a in mesh.explicit_axes:
+        if a not in rows + (vocab or ()) and n % (mesh.shape[a] * math.prod(mesh.shape[r] for r in rows)) == 0:
+            rows += (a,)
+    shards = math.prod(mesh.shape[a] for a in rows)
+    x, y, m = jax.reshard(x, jax.P(rows, None)), jax.reshard(y, jax.P(rows)), jax.reshard(m, jax.P(rows))
     steps = math.ceil(n // shards / chunk)
     size = math.ceil(n // shards / steps)
     ids = jnp.arange(w.shape[0], out_sharding=jax.P(vocab))
@@ -79,17 +84,18 @@ def _fused_forward(x: jt.Array, w: jt.Array, y: jt.Array, m: jt.Array, row_loss:
 
     zero = jnp.zeros(w.shape, jnp.float32, out_sharding=jax.P(vocab, None, unreduced=set(rows)))
     (dw, total), dx = jax.lax.scan(step, (zero, jnp.float32(0.0)), tuple(_chunks(a, rows, shards, steps, size) for a in (x, y, m)))
-    return total, (jax.reshard(_unchunks(dx, rows, shards, n), jax.typeof(x).sharding.spec).astype(x.dtype), jax.reshard(dw, jax.typeof(w).sharding.spec))
+    return total, (jax.reshard(_unchunks(dx, rows, shards, n), given).astype(x.dtype), jax.reshard(dw, jax.typeof(w).sharding.spec))
 
 
 def fused_cross_entropy(x: jt.Array, w: jt.Array, labels: jt.Array, mask: jt.Array, row_loss: Callable[[jt.Array, jt.Array], tuple[jt.Array, jt.Array]], *, chunk: int = 2048) -> jt.Array:
     """Returns the summed cross-entropy of the logits x w^T over the rows where mask, and never makes all the logits.
 
-    w is gathered, except over the mesh axes that split only its columns (a tensor-parallel vocab). Then each device
-    makes the logits of its own rows and their gradients, chunk rows at a time, in the forward pass. The gradients
-    stay partial sums on each device (unreduced) until after the last chunk, where one reduction sums each. The
-    features of a row outside mask are taken as zeros, so the row adds nothing to the loss or to the gradients,
-    even when it is NaN.
+    w is gathered, except over the mesh axes that split only its columns (a tensor-parallel vocab). The rows of x are
+    also split over each mesh axis that splits neither them nor those columns, if its size divides the rows of each
+    device: then no two devices make the same logits. Then each device makes the logits of its own rows and their
+    gradients, chunk rows at a time, in the forward pass. The gradients stay partial sums on each device (unreduced)
+    until after the last chunk, where one reduction sums each. The features of a row outside mask are taken as zeros,
+    so the row adds nothing to the loss or to the gradients, even when it is NaN.
 
     Args:
         x: The features, (..., dim).
