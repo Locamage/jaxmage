@@ -62,7 +62,8 @@ def _fused_forward(
 ) -> tuple[jt.Array, tuple[jt.Array, jt.Array]]:
     """Returns the summed loss of the flat rows x with labels y where m, and its gradients to x and to w.
 
-    Given classes, the logits of the rows of w from classes on are -inf: see fused_cross_entropy.
+    Given classes, the logits of the rows of w from classes on are cut or, where the rows of w stay split, are -inf:
+    see fused_cross_entropy.
 
     Each step stores its masked chunk of x one time (optimization_barrier). The dot that makes the logits and the dot
     that makes the gradient to w read that stored chunk. Without the barrier, a compiler can fuse the mask into each
@@ -78,7 +79,8 @@ def _fused_forward(
     x, y, m = jax.reshard(x, jax.P(rows, None)), jax.reshard(y, jax.P(rows)), jax.reshard(m, jax.P(rows))
     steps = math.ceil(n // shards / chunk)
     size = math.ceil(n // shards / steps)
-    ids = jnp.arange(w.shape[0], out_sharding=jax.P(vocab))
+    cut = classes is not None and vocab is None
+    ids = jnp.arange(classes if cut else w.shape[0], out_sharding=jax.P(vocab))
     whole = jax.reshard(w, jax.P(vocab, None)).astype(x.dtype)
 
     def step(carry: tuple[jt.Array, jt.Array], c: tuple[jt.Array, ...]) -> tuple[tuple[jt.Array, jt.Array], jt.Array]:
@@ -86,8 +88,12 @@ def _fused_forward(
         xc, yc, mc = c
         xc = jax.lax.optimization_barrier(jnp.where(mc[:, None], xc, 0.0))
         z = jnp.dot(xc, whole.T, preferred_element_type=jnp.float32, out_sharding=jax.P(rows, vocab))
-        loss, g = row_loss(z if classes is None else jnp.where(ids < classes, z, -jnp.inf), yc[:, None] == ids)
+        if cut:
+            z = z[:, : ids.shape[0]]
+        loss, g = row_loss(z if classes is None or cut else jnp.where(ids < classes, z, -jnp.inf), yc[:, None] == ids)
         dl = jnp.where(mc[:, None], g, 0.0).astype(x.dtype)
+        if cut:
+            dl = jnp.pad(dl, [(0, 0), (0, w.shape[0] - ids.shape[0])])
         dw = dw + jnp.dot(dl.T, xc, preferred_element_type=jnp.float32, out_sharding=jax.P(vocab, None, unreduced=set(rows)))
         dx = jnp.dot(dl, whole, preferred_element_type=jnp.float32, out_sharding=jax.P(rows, None, unreduced=set(vocab or ())))
         return (dw, total + jnp.sum(jnp.where(mc, loss, 0.0))), dx
@@ -109,10 +115,13 @@ def fused_cross_entropy(
     until after the last chunk, where one reduction sums each. The features of a row outside mask are taken as zeros,
     so the row adds nothing to the loss or to the gradients, even when it is NaN.
 
-    Given classes, the rows of w from classes on are padding. Their logits are taken as -inf, so finite padding adds
-    nothing to the loss and gets a gradient of exactly 0. The size of w is then free: make its rows on each device a
-    multiple of 128. Then the sum of the gradient to w over the devices starts on a tile of each device's rows, and a
-    compiler can do the sum and the slice that keeps those rows as one reduce-scatter.
+    Given classes, the rows of w from classes on are padding: finite padding adds nothing to the loss and gets a
+    gradient of exactly 0. The size of w is then free: make its rows on each device a multiple of 128. Then the sum
+    of the gradient to w over the devices starts on a tile of each device's rows, and a compiler can do the sum and
+    the slice that keeps those rows as one reduce-scatter. Where each device gathers all the rows of w, the logits
+    of the padding are cut from each chunk, so row_loss takes logits of classes columns, and the gradient of the
+    logits gets columns of zeros for the padding before the dots that make the gradients. Where the rows of w stay
+    split (a tensor-parallel vocab), a cut can make the split uneven, so the logits of the padding are taken as -inf.
 
     Args:
         x: The features, (..., dim).

@@ -1637,6 +1637,12 @@ def test_padding_past_the_classes_adds_no_loss_and_gets_no_gradient(rules: jm.Ru
     the table of 12 without classes, and the gradient to the 4 rows of padding is exactly 0. Padding of zeros and
     padding of values near 1000 give the same bits. A label of 12 makes the loss NaN, and with it the gradient to the
     features of a row whose label is a class, except from sigmoid logits. Classes of 17 raises.
+
+    The fused losses cut the logits of the padding where each device gathers all the weight's rows (DP, FSDP, TP):
+    the traced program and the compiled program then have as many selects as those of the table of 12 without
+    classes. Each has more where a mask makes the padding's logits -inf: in the fused losses under TP_VOCAB, which
+    keeps the weight's rows split, and in the softmax loss from logits. The sigmoid loss from logits takes the
+    padding out of its mask with no select.
     """
     r = np.random.default_rng(0)
     x, w, t = r.standard_normal((4, 6, 8)).astype(np.float32), r.standard_normal((12, 8)).astype(np.float32), r.integers(0, 12, (4, 6)).astype(np.int32)
@@ -1646,10 +1652,18 @@ def test_padding_past_the_classes_adds_no_loss_and_gets_no_gradient(rules: jm.Ru
     with jax.set_mesh(mesh((1, 2, 2), ("data", "fsdp", "tp"))), jm.rules(rules):
         run = jax.jit(jax.value_and_grad(loss), static_argnums=2)
 
+        def place(w: np.ndarray, t: np.ndarray) -> tuple[tuple[jax.Array, jax.Array], jax.Array]:
+            return (jm.global_array(x, ROWS), jm.global_array(w, jm.logical(("vocab", "embed")))), jm.global_array(t)
+
         def at(w: np.ndarray, t: np.ndarray, classes: int | None) -> tuple[np.ndarray, tuple[np.ndarray, np.ndarray]]:
-            return jax.tree.map(np.asarray, run((jm.global_array(x, ROWS), jm.global_array(w, jm.logical(("vocab", "embed")))), jm.global_array(t), classes))
+            return jax.tree.map(np.asarray, run(*place(w, t), classes))
+
+        def selects(w: np.ndarray, classes: int | None) -> tuple[int, int]:
+            lowered = run.lower(*place(w, t), classes)
+            return lowered.as_text().count("stablehlo.select"), str(lowered.compile().as_text()).count(" select(")
 
         (want, (want_dx, want_dw)), (got, (dx, dw)), other, nan = at(w, t, None), at(zeros, t, 12), at(large, t, 12), at(zeros, past, 12)
+        plain, padded = selects(w, None), selects(zeros, 12)
         with pytest.raises(ValueError, match="classes is 17, more than"):
             at(zeros, t, 17)
     np.testing.assert_allclose(got, want, rtol=1e-6)
@@ -1658,6 +1672,8 @@ def test_padding_past_the_classes_adds_no_loss_and_gets_no_gradient(rules: jm.Ru
     np.testing.assert_array_equal(dw[12:], 0.0)
     assert [a.tobytes() for a in jax.tree.leaves(other)] == [a.tobytes() for a in (got, dx, dw)]
     assert [bool(np.isnan(a)) for a in (nan[0], nan[1][0][2, 2, 0])] == [loss is not padded_dense_sigmoid] * 2
+    masked = loss in (padded_dense_softmax, padded_dense_softmax_z_loss) or (rules is jm.TP_VOCAB and loss is not padded_dense_sigmoid)
+    assert [(a > b, a >= b) for a, b in zip(padded, plain, strict=True)] == [(masked, True)] * 2
 
 
 def row_masked_sigmoid(xw: tuple[jax.Array, jax.Array], t: jax.Array) -> jax.Array:
