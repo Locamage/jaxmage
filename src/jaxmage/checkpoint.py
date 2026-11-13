@@ -1,7 +1,7 @@
 """Checkpoints of a run with Orbax v1. Placement is the caller's: load into an abstract tree made under the mesh."""
 
 import asyncio
-from collections.abc import Awaitable
+from collections.abc import Awaitable, Sequence
 import contextlib
 import json
 from typing import Any, cast
@@ -51,6 +51,17 @@ class PerProcess(ocp.StatefulCheckpointable):
         return read()
 
 
+class Kept(ocp.training.preservation_policies.PreservationPolicy):
+    """An Orbax preservation policy that keeps the checkpoints whose metrics have a true "keep".
+
+    Orbax writes a checkpoint's metrics in its folder and reads them when it opens the run, so a job that starts again
+    keeps them too.
+    """
+
+    def should_preserve(self, checkpoints: Sequence[Any], *, context: ocp.training.preservation_policies.PreservationContext) -> list[bool]:
+        return [bool(c.metrics and c.metrics.get("keep")) for c in checkpoints]
+
+
 class Checkpoints:
     """The checkpoints of a run, with Orbax v1's Checkpointer: saves a train state (any pytree) and loads it back.
 
@@ -61,7 +72,8 @@ class Checkpoints:
         directory: An absolute path or a gs:// URL.
         every: Save every `every` steps and at a preemption; each process decides alone (see docs/performance.md
             for why there is no time-based interval).
-        max_to_keep: How many of the latest checkpoints stay.
+        max_to_keep: How many of the latest checkpoints stay, next to those kept for good: by keep_every, or by
+            save's keep=True.
         keep_every: Also keep for good the checkpoints of steps that are multiples of this, or None for none.
         step_digits: Name the step folders with this many digits, zero-padded (000012), so that they sort as text, or
             None for plain numbers.
@@ -88,8 +100,8 @@ class Checkpoints:
     ) -> None:
         decisions, preservation = ocp.training.save_decision_policies, ocp.training.preservation_policies
         when: Any = decisions.AnySavePolicy([decisions.FixedIntervalPolicy(every), decisions.PreemptionCheckpointingPolicy()])
-        latest = preservation.LatestN(max_to_keep)
-        keep: Any = latest if keep_every is None else preservation.AnyPreservationPolicy([latest, preservation.EveryNSteps(keep_every)])
+        policies: list[Any] = [preservation.LatestN(max_to_keep), Kept()] + ([] if keep_every is None else [preservation.EveryNSteps(keep_every)])
+        keep: Any = preservation.AnyPreservationPolicy(policies)
         names = None if step_digits is None else ocp.path.step.standard_name_format(step_format_fixed_length=step_digits)
         self.orbax = ocp.training.Checkpointer(directory, context=context, save_decision_policy=when, preservation_policy=keep, step_name_format=names, cleanup_tmp_directories=cleanup_tmp)
         self._partial = ocp.Context(context)
@@ -105,8 +117,8 @@ class Checkpoints:
         """Returns the Orbax metadata of the latest checkpoint (or step's), or None before the first."""
         return None if step is None and self.latest is None else self.orbax.metadata(step)
 
-    def save(self, step: int, tree: Any, *, data: Json | ocp.StatefulCheckpointable = None, metadata: dict[str, Json] | None = None, force: bool = False) -> None:
-        """Saves tree asynchronously every `every` steps and at a preemption, or now on force.
+    def save(self, step: int, tree: Any, *, data: Json | ocp.StatefulCheckpointable = None, metadata: dict[str, Json] | None = None, force: bool = False, keep: bool = False) -> None:
+        """Saves tree asynchronously every `every` steps and at a preemption, or now on force or keep.
 
         Args:
             step: The step.
@@ -115,10 +127,14 @@ class Checkpoints:
                 process's JSON value, or a Grain iterator, whose state each process writes; or None.
             metadata: A dict of JSON values (Orbax's custom metadata), written by the primary process, or None.
             force: Save now.
+            keep: Save now, and keep this checkpoint for good, such as the one at the end of an epoch or at an
+                evaluation: no save of a later step deletes it, in this job or in one that opens the run again. Orbax
+                records it as the checkpoint's metrics {"keep": true}. A later save of the same step without keep
+                replaces the checkpoint, and the mark with it.
         """
-        if force or self.orbax.should_save(step):
+        if force or keep or self.orbax.should_save(step):
             items = {"state": tree} if data is None else {"state": tree, "data": data}
-            self.orbax.save_checkpointables_async(step, items, force=True, overwrite=True, custom_metadata=metadata)
+            self.orbax.save_checkpointables_async(step, items, force=True, overwrite=True, metrics={"keep": True} if keep else None, custom_metadata=metadata)
 
     def load[T](self, abstract: T, *, step: int | None = None, partial: bool = False) -> T:
         """Returns the train state saved at step, shaped, typed and placed as abstract.

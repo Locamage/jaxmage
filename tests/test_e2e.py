@@ -395,6 +395,34 @@ def test_checkpoint_folders() -> None:
         assert left == ["1", "2.orbax-checkpoint-tmp"] and latest == 1 and sorted(os.listdir(d)) == ["3"]
 
 
+def test_checkpoints_saved_with_keep_stay_for_good() -> None:
+    """A save with keep=True stays for good, also in a job that opens the run again, and saves off the interval.
+
+    Of the steps 1 to 10 saved with max_to_keep=2, with keep=True at 3 and 7, the folders 3, 7, 9 and 10 are left. A
+    new Checkpoints on the run saves 11 and 12, and 3 and 7 are still there. A third, with every=100, saves nothing at
+    13 and saves 14 with keep=True. The metadata of step 3 is the dict it was saved with.
+    """
+    tree = {"w": jnp.arange(4.0)}
+    with tempfile.TemporaryDirectory() as d:
+        ck = jm.Checkpoints(d, every=1, max_to_keep=2)
+        for step in range(1, 11):
+            ck.save(step, tree, metadata={"epoch": step}, keep=step in (3, 7))
+        ck.close()
+        first = sorted(os.listdir(d), key=int)
+        ck = jm.Checkpoints(d, every=1, max_to_keep=2)
+        for step in (11, 12):
+            ck.save(step, tree)
+        ck.close()
+        second = sorted(os.listdir(d), key=int)
+        ck = jm.Checkpoints(d, every=100, max_to_keep=2)
+        ck.save(13, tree)
+        ck.save(14, tree, keep=True)
+        epoch = ck.metadata(3)
+        ck.close()
+        third = sorted(os.listdir(d), key=int)
+    assert (first, second, third, epoch) == (["3", "7", "9", "10"], ["3", "7", "11", "12"], ["3", "7", "12", "14"], {"epoch": 3})
+
+
 @jax.jit(donate_argnums=0)
 def accumulated_step(opt: jm.Optimizer, tokens: jax.Array) -> tuple[jm.Optimizer, jax.Array]:
     def value_and_grad(m: GPT, t: jax.Array) -> tuple[jax.Array, Any]:
