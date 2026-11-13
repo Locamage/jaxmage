@@ -15,6 +15,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import types
 from typing import Any, ClassVar, Literal, NamedTuple
 
 import jax
@@ -593,6 +594,59 @@ def test_optimizer_sharded_matches_one_device(rule: str) -> None:
     assert_learns(curves[(1, 1)])
     for shape in ((2, 2), (1, 4)):
         np.testing.assert_allclose(curves[shape], curves[(1, 1)], rtol=0, atol=ATOL)
+
+
+@jm.schedule
+def listed(xp: types.ModuleType, step: jm.optim.Count, *, values: tuple[float, ...]) -> jm.optim.Scalar:
+    """Returns values[step]."""
+    return xp.asarray(values, xp.float32)[step]
+
+
+def scheduled(rule: str, lr: jm.Schedule) -> jm.Optimizer:
+    """A fresh train state whose rules all read lr."""
+    rules = {
+        "adamw": (jm.AdamW(lr, wd=0.01, wrt=jm.Param),),
+        "muon_bias_corrected": (jm.Muon(lr, wrt="blocks/.*/w", bias_correction=True), jm.AdamW(lr, wrt=jm.Param)),
+        "hyperball_adamw": (jm.Hyperball(jm.AdamW(lr, wrt="blocks/.*/w|norm/scale")), jm.AdamW(lr, wrt=jm.Param)),
+    }[rule]
+    return jm.Optimizer(GPT(jax.random.key(0)), *rules)
+
+
+@jax.jit(donate_argnums=0)
+def positioned_step(opt: jm.Optimizer, batch: jax.Array, position: jax.Array) -> tuple[jm.Optimizer, jax.Array]:
+    value, grads = jax.value_and_grad(fused)(opt.model, batch[:, :-1], batch[:, 1:])
+    return opt.update(opt.clip(grads, 1.0), position=position), value
+
+
+@cpu4
+@pytest.mark.parametrize("rule", ["adamw", "muon_bias_corrected", "hyperball_adamw"])
+@pytest.mark.parametrize("dtype", [jnp.int32, jnp.float32])
+def test_position_sets_the_learning_rate_and_the_step_the_bias_correction(rule: str, dtype: Any) -> None:
+    """A run that gives update the tokens seen as position trains bit for bit as one whose schedule lists those rates by step.
+
+    The schedule is a line over 4096 tokens, between powers of 2, so numpy and the compiled step give each rate with no
+    rounding. The count of tokens per step varies, so the position is no multiple of the step. The reference
+    run reads listed(values)[step] with no position, where values[i] is the line at the tokens seen at step i: equal
+    losses, weights and rule states show that the rate is the schedule at position and that the bias correction of
+    AdamW and Muon keeps the step. The position is traced, as an int32 or a float32, so the step compiled ahead of time
+    for the first position takes each of them.
+    """
+    lr = jm.linear(start=2**-5, end=2**-8, steps=2**12)
+    seen = np.cumsum(np.random.default_rng(0).integers(1, 2**13 // STEPS, STEPS))
+    assert seen[STEPS // 2] < 2**12 < seen[-1] and np.any(seen != seen[0] * np.arange(1, STEPS + 1))
+    with jax.set_mesh(mesh()):
+        batches = tokens()
+        want, reference = train(jax.jit(scheduled, static_argnums=(0, 1))(rule, listed(values=tuple(float(lr.np(p)) for p in seen))), batches)
+        opt, got = jax.jit(scheduled, static_argnums=(0, 1))(rule, lr), []
+        compiled = positioned_step.lower(opt, batches[0], dtype(seen[0])).compile()
+        for batch, p in zip(batches, seen, strict=True):
+            opt, loss = compiled(opt, batch, dtype(p))
+            got.append(loss)
+        got, leaves, reference_leaves = np.asarray(got), jax.device_get(jax.tree.leaves(opt)), jax.device_get(jax.tree.leaves(reference))
+    assert_learns(want)
+    np.testing.assert_array_equal(got, want)
+    for leaf, ref in zip(leaves, reference_leaves, strict=True):
+        np.testing.assert_array_equal(leaf, ref)
 
 
 def byte_tokens() -> list[jax.Array]:

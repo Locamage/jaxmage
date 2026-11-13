@@ -219,6 +219,13 @@ a rule per group: `jm.AdamW(lr, wd=0.1, wrt="blocks/.*/w")` then `jm.AdamW(lr, w
 the blocks' weight matrices. Hyperball keeps a zero-initialized matrix at zero, so list a plain rule for one,
 such as a zero-initialized output projection, before the Hyperball.
 
+**Schedules.** Each rule reads its learning rate schedule at the step count. To decay on the examples or tokens
+seen instead, give `update` a position: `opt.update(grads, position=tokens_seen)`. Write the parameters of the
+schedule in the unit of the position. The position is a traced int or float32 scalar, so a new value does not
+compile again. The step count is 0 at the first update, so count the position the same way: the tokens seen
+before the batch. The bias correction of AdamW and Muon keeps the step count. To log the rate, put
+`lr.np(tokens_seen)` in the metrics: a schedule that you give to the `Logger` is read at the `Logger`'s step.
+
 **Randomness.** Keys are explicit, as in Equinox: layers take a `key` to initialize, and `Dropout` takes
 one per call while training (`model.train(False)` needs none). `Stacked` splits a call's key into one per
 layer. Make each step's key from the step inside the train step:

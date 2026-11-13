@@ -23,18 +23,19 @@ type Count = jt.Int[jt.Array, ""] | int
 class Schedule:
     """fn(xp, step, **params) of the step, in jax.numpy when called.
 
-    Optimizers call it on the traced step, and the Logger computes it by np on the host, without pulling a value off
-    the accelerator. Schedules of the same fn and params are equal, however the params were passed, so a train state
-    made again (by a restore, or jax.eval_shape to compile ahead) reuses the compiled step.
+    Optimizers call it on the traced step, or on the position that Optimizer.update gets in place of it, and the
+    Logger computes it by np on the host, without pulling a value off the accelerator. Schedules of the same fn and
+    params are equal, however the params were passed, so a train state made again (by a restore, or jax.eval_shape to
+    compile ahead) reuses the compiled step.
     """
 
     fn: Callable[..., Scalar]
     params: tuple[tuple[str, object], ...]
 
-    def __call__(self, step: Count) -> Scalar:
+    def __call__(self, step: Count | Scalar) -> Scalar:
         return self.fn(jnp, step, **dict(self.params))
 
-    def np(self, step: Count) -> Scalar:
+    def np(self, step: Count | Scalar) -> Scalar:
         """Returns the schedule at step, in numpy."""
         return self.fn(np, step, **dict(self.params))
 
@@ -233,7 +234,7 @@ class Rule(module.Module):
     """An optimizer for the Variables that wrt picks.
 
     Its state starts from init, by default zeros in mu_dtype. direction(g, state, step) gives the update u, and
-    apply steps p - lr * (u + wd * p), with weight decay decoupled.
+    apply steps p - lr * (u + wd * p), with weight decay decoupled and lr the Schedule at position.
 
     Attributes:
         lr: The learning rate Schedule.
@@ -253,10 +254,10 @@ class Rule(module.Module):
     def direction(self, g: jt.PyTree, s: jt.PyTree, step: Count) -> tuple[jt.PyTree, jt.PyTree]:
         raise NotImplementedError
 
-    def apply(self, p: jt.PyTree, g: jt.PyTree, s: jt.PyTree, step: Count) -> tuple[jt.PyTree, jt.PyTree]:
+    def apply(self, p: jt.PyTree, g: jt.PyTree, s: jt.PyTree, step: Count, position: Count | Scalar) -> tuple[jt.PyTree, jt.PyTree]:
         with jax.named_scope(type(self).__name__):
             u, s = self.direction(g, s, step)
-            lr = self.lr(step)
+            lr = self.lr(position)
             return jax.tree.map(lambda p, u: (p - lr * (u + self.wd * p)).astype(p.dtype), p, u), s
 
 
@@ -401,9 +402,9 @@ class Hyperball(module.Module):
     def init(self, p: jt.PyTree) -> tuple[jt.PyTree, jt.PyTree]:
         return self.rule.init(p), jax.tree.map(lambda x: x.replace(value=_norm(x.value, _layers(x))), p, is_leaf=module.is_variable)
 
-    def apply(self, p: jt.PyTree, g: jt.PyTree, s: jt.PyTree, step: Count) -> tuple[jt.PyTree, jt.PyTree]:
+    def apply(self, p: jt.PyTree, g: jt.PyTree, s: jt.PyTree, step: Count, position: Count | Scalar) -> tuple[jt.PyTree, jt.PyTree]:
         u, inner = self.rule.direction(g, s[0], step)
-        lr = self.rule.lr(step)
+        lr = self.rule.lr(position)
 
         def project(p: module.Variable, u: module.Variable, radius: module.Variable) -> module.Variable:
             n, r = _layers(p), radius.value
@@ -424,7 +425,7 @@ class Frozen(module.Module):
     def init(self, p: jt.PyTree) -> tuple[()]:
         return ()
 
-    def apply(self, p: jt.PyTree, g: jt.PyTree, s: tuple[()], step: Count) -> tuple[jt.PyTree, tuple[()]]:
+    def apply(self, p: jt.PyTree, g: jt.PyTree, s: tuple[()], step: Count, position: Count | Scalar) -> tuple[jt.PyTree, tuple[()]]:
         return p, s
 
 
@@ -456,17 +457,23 @@ class Optimizer[M](module.Module):
         self.state = tuple(r.init(part) for r, part in zip(rules, parts))
 
     @jax.named_scope("Optimizer.update")
-    def update(self, grads: M, model: M | None = None) -> Self:
+    def update(self, grads: M, model: M | None = None, *, position: Count | Scalar | None = None) -> Self:
         """Returns the state after each rule steps its Variables.
 
         Args:
             grads: The gradients, with the structure of the model.
             model: The model to step instead of self.model, as one with BatchNorm's updated statistics.
+            position: Where each rule reads its learning rate Schedule instead of at self.step, as the count of the
+                examples or tokens seen before this update (self.step is the count of the updates before it): a
+                traced int or float32 scalar, so a new value does not compile again. The params of the Schedule are
+                then in its unit. Bias correction keeps the step. A count past 2**31 does not fit an int32: give it
+                as a float32.
         """
         filters = [r.wrt for r in self.rules]
         *parts, rest = module.split(self.model if model is None else model, *filters)
         *grads_parts, _ = module.split(grads, *filters)
-        out = [r.apply(p, g, s, self.step) for r, p, g, s in zip(self.rules, parts, grads_parts, self.state)]
+        at = self.step if position is None else position
+        out = [r.apply(p, g, s, self.step, at) for r, p, g, s in zip(self.rules, parts, grads_parts, self.state)]
         return self.replace(model=module.merge(rest, *(p for p, _ in out)), step=self.step + 1, state=tuple(s for _, s in out))
 
     @jax.named_scope("Optimizer.grad_norm")
