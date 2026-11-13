@@ -1580,6 +1580,86 @@ def test_fused_cross_entropy_splits_its_rows_over_the_mesh_axes_that_nothing_els
         assert jax.typeof(a).sharding.spec == jax.typeof(b).sharding.spec
 
 
+def padded_logits(xw: tuple[jax.Array, jax.Array]) -> jax.Array:
+    """The logits x w^T, split as the rules place the logits of a batch."""
+    return jnp.dot(xw[0], xw[1].T, out_sharding=jm.logical(("batch", "length", "act_vocab")))
+
+
+def padded_fused_softmax(xw: tuple[jax.Array, jax.Array], t: jax.Array, classes: int | None) -> jax.Array:
+    """The fused softmax loss of the features and the weight xw, in chunks of 5 rows. A label below 0 masks its row."""
+    return jm.cross_entropy(xw[0], t, xw[1], chunk=5, classes=classes)
+
+
+def padded_fused_softmax_z_loss(xw: tuple[jax.Array, jax.Array], t: jax.Array, classes: int | None) -> jax.Array:
+    """As padded_fused_softmax, with a z_loss of 0.01."""
+    return jm.cross_entropy(xw[0], t, xw[1], z_loss=0.01, chunk=5, classes=classes)
+
+
+def padded_dense_softmax(xw: tuple[jax.Array, jax.Array], t: jax.Array, classes: int | None) -> jax.Array:
+    """The softmax loss from the logits x w^T. A label below 0 masks its row."""
+    return jm.cross_entropy(padded_logits(xw), t, classes=classes)
+
+
+def padded_dense_softmax_z_loss(xw: tuple[jax.Array, jax.Array], t: jax.Array, classes: int | None) -> jax.Array:
+    """As padded_dense_softmax, with a z_loss of 0.01."""
+    return jm.cross_entropy(padded_logits(xw), t, z_loss=0.01, classes=classes)
+
+
+def padded_fused_sigmoid(xw: tuple[jax.Array, jax.Array], t: jax.Array, classes: int | None) -> jax.Array:
+    """The fused sigmoid loss of the features and the weight xw, in chunks of 5 rows. A label below 0 masks its row."""
+    return jm.sigmoid_cross_entropy(xw[0], t, xw[1], mask=t >= 0, chunk=5, classes=classes)
+
+
+def padded_dense_sigmoid(xw: tuple[jax.Array, jax.Array], t: jax.Array, classes: int | None) -> jax.Array:
+    """The sigmoid loss from the logits x w^T, which takes targets and so does not check a label. A label below 0 masks its row."""
+    z = padded_logits(xw)
+    return jm.sigmoid_cross_entropy(z, jax.nn.one_hot(t, z.shape[-1]), mask=(t >= 0)[..., None], classes=classes)
+
+
+@cpu4
+@pytest.mark.parametrize("rules", [jm.DP, jm.FSDP, jm.TP, jm.TP_VOCAB], ids=["dp", "fsdp", "tp", "tp-vocab"])
+@pytest.mark.parametrize(
+    "loss",
+    [
+        pytest.param(padded_fused_softmax, id="fused-softmax"),
+        pytest.param(padded_fused_softmax_z_loss, id="fused-softmax-z-loss"),
+        pytest.param(padded_dense_softmax, id="dense-softmax"),
+        pytest.param(padded_dense_softmax_z_loss, id="dense-softmax-z-loss"),
+        pytest.param(padded_fused_sigmoid, id="fused-sigmoid"),
+        pytest.param(padded_dense_sigmoid, id="dense-sigmoid"),
+    ],
+)
+def test_padding_past_the_classes_adds_no_loss_and_gets_no_gradient(rules: jm.Rules, loss: Callable[..., jax.Array]) -> None:
+    """A table of 12 classes padded to 16 rows trains as the table of 12, whatever the padding holds.
+
+    4 sequences of 6 rows of 8 features on a (data, fsdp, tp) mesh, and one label masks its row. With classes 12, the
+    loss and its gradients to the features and to the 12 rows are within 1e-6 and 1e-5 (relative) or 1e-6 of those of
+    the table of 12 without classes, and the gradient to the 4 rows of padding is exactly 0. Padding of zeros and
+    padding of values near 1000 give the same bits. A label of 12 makes the loss NaN, and with it the gradient to the
+    features of a row whose label is a class, except from sigmoid logits. Classes of 17 raises.
+    """
+    r = np.random.default_rng(0)
+    x, w, t = r.standard_normal((4, 6, 8)).astype(np.float32), r.standard_normal((12, 8)).astype(np.float32), r.integers(0, 12, (4, 6)).astype(np.int32)
+    t[0, 0] = -100
+    zeros, large, past = np.concatenate([w, np.zeros((4, 8), np.float32)]), np.concatenate([w, 1e3 * r.standard_normal((4, 8)).astype(np.float32)]), t.copy()
+    past[1, 1] = 12
+    with jax.set_mesh(mesh((1, 2, 2), ("data", "fsdp", "tp"))), jm.rules(rules):
+        run = jax.jit(jax.value_and_grad(loss), static_argnums=2)
+
+        def at(w: np.ndarray, t: np.ndarray, classes: int | None) -> tuple[np.ndarray, tuple[np.ndarray, np.ndarray]]:
+            return jax.tree.map(np.asarray, run((jm.global_array(x, ROWS), jm.global_array(w, jm.logical(("vocab", "embed")))), jm.global_array(t), classes))
+
+        (want, (want_dx, want_dw)), (got, (dx, dw)), other, nan = at(w, t, None), at(zeros, t, 12), at(large, t, 12), at(zeros, past, 12)
+        with pytest.raises(ValueError, match="classes is 17, more than"):
+            at(zeros, t, 17)
+    np.testing.assert_allclose(got, want, rtol=1e-6)
+    np.testing.assert_allclose(dx, want_dx, rtol=1e-5, atol=1e-6)
+    np.testing.assert_allclose(dw[:12], want_dw, rtol=1e-5, atol=1e-6)
+    np.testing.assert_array_equal(dw[12:], 0.0)
+    assert [a.tobytes() for a in jax.tree.leaves(other)] == [a.tobytes() for a in (got, dx, dw)]
+    assert [bool(np.isnan(a)) for a in (nan[0], nan[1][0][2, 2, 0])] == [loss is not padded_dense_sigmoid] * 2
+
+
 def row_masked_sigmoid(xw: tuple[jax.Array, jax.Array], t: jax.Array) -> jax.Array:
     """The sigmoid loss from the logits x w^T. A label below -1 masks its row, and a label of -1 is no positive."""
     z = jnp.dot(xw[0], xw[1].T, out_sharding=jax.typeof(xw[0]).sharding.spec)

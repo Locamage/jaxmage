@@ -181,6 +181,15 @@ On one H100 with a 128k vocab, dim 4096 and 16k tokens, the fused LLM loss takes
 against 226 ms and 16.8 GB for building the logits. With 2M tokens on 256 TPU v6e chips it needs 0.16 GB
 per chip.
 
+The weight can have more rows than there are classes. `cross_entropy(x, labels, weight, classes=n)` takes the
+rows of `weight` from `n` on as padding. Keep the padding finite, for example zeros. These rows then add
+nothing to the loss, and their gradient is exactly 0. Pad the weight so that each device holds a multiple of 128
+of its rows. For 128256 classes, 129024 rows do this on 2, 4, 8 or 16 devices, and 131072 rows do it on each
+power of two up to 1024. Then a compiler can sum the weight's gradient over the devices and keep each device's
+rows in one operation, a reduce-scatter. Make the padded size a fixed number in the model. Do not calculate it
+from the mesh, because then a checkpoint does not load on a mesh of a different size. `sigmoid_cross_entropy`
+takes `classes` too.
+
 **Muon and Hyperball.** Muon orthogonalizes each matrix's momentum update with Newton–Schulz
 (`bias_correction=True` gives optax's debiased mean momentum, to rounding). Newton–Schulz runs in the rule's
 `dtype`. The default is float32. `dtype=jnp.bfloat16` is faster and less accurate. jaxmage sends whole matrices
