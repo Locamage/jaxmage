@@ -16,14 +16,16 @@ class Module:
 
     Modules compare by identity. A subclass without an __init__ keeps its parent's and may add only fields with
     defaults. jax's unflatten and replace call the class with every field by keyword, skipping __init__, so
-    defining an __init__ with a parameter for every field raises. Without an __init__, a __post_init__ runs on each
-    unflatten too, with any values in place of the fields (as Orbax's save args), so do not check fields there.
+    defining an __init__ with a parameter for every field raises. A __post_init__ raises too. Without an __init__,
+    unflatten would run it with any values in place of the fields, such as Orbax's save args.
     """
 
     __dataclass_fields__: ClassVar[dict[str, dataclasses.Field[Any]]]
 
     def __init_subclass__(cls: Any) -> None:
         super().__init_subclass__()
+        if hasattr(cls, "__post_init__"):
+            raise TypeError(f"{cls.__name__} has a __post_init__. Unflatten can run it with any values. Put the check in __init__ or in the method that uses the field.")
         own, custom = cls.__dict__.get("__init__"), hasattr(cls, "_fields")
         dataclasses.dataclass(cls, init=not own and not custom, repr=cls.__repr__ is object.__repr__, eq=False)
         jax.tree_util.register_dataclass(cls)
