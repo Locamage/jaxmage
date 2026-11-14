@@ -1758,6 +1758,75 @@ def test_padding_past_the_classes_adds_no_loss_and_gets_no_gradient(rules: jm.Ru
     assert [(a > b, a >= b) for a, b in zip(padded, plain, strict=True)] == [(masked, True)] * 2
 
 
+def excluded(rows: dict[str, jax.Array], cols: dict[str, jax.Array]) -> jax.Array:
+    """The pairs that add no term: the other columns of a row's label's group (the id mod 4), the columns that are not
+    valid, and the rows to drop."""
+    label, col = rows["label"][:, None], cols["id"][None, :]
+    return ((label % 4 == col % 4) & (label != col)) | ~cols["valid"][None, :] | rows["drop"][:, None]
+
+
+def contrastive(xwb: tuple[jax.Array, jax.Array, jax.Array], t: jax.Array, values: dict[str, Any]) -> tuple[jax.Array, jax.Array]:
+    """The fused sigmoid loss with a bias, the excluded pairs and 12 classes of 16 rows, in chunks of 5 rows, and each row's correct."""
+    x, w, b = xwb
+    exclude = (excluded, values["rows"], values["cols"])
+    return jm.sigmoid_cross_entropy(x, t, w, mask=values["mask"], chunk=5, classes=12, bias=b, exclude=exclude, return_correct=True)
+
+
+def contrastive64(x: np.ndarray, w: np.ndarray, b: float, t: np.ndarray, mask: np.ndarray, drop: np.ndarray, valid: np.ndarray) -> tuple[Any, ...]:
+    """contrastive's reference from all the logits, in float64: the loss, its gradients to x, w and b, and correct."""
+    xs, ws = x.reshape(-1, x.shape[-1]).astype(np.float64), w[:12].astype(np.float64)
+    label, col = t.reshape(-1, 1), np.arange(12)
+    counted = mask.reshape(-1, 1) & ~(((label % 4 == col % 4) & (label != col)) | ~valid[None, :12] | drop.reshape(-1, 1))
+    z, hot = np.where(counted, xs @ ws.T + b, 0.0), (label == col) & counted
+    away, count = np.where(hot, -z, z), mask.sum()
+    loss = np.sum(np.where(counted, np.logaddexp(0.0, away), 0.0)) / count
+    dz = np.where(counted, np.where(hot, -1.0, 1.0) / (1.0 + np.exp(-away)), 0.0) / count
+    dw = np.zeros(w.shape)
+    dw[:12] = dz.T @ xs
+    correct = mask.reshape(-1) & counted.any(axis=-1) & (np.argmax(np.where(counted, z, -np.inf), axis=-1) == label[:, 0])
+    return loss, (dz @ ws).reshape(x.shape), dw, dz.sum(), correct.reshape(t.shape)
+
+
+@cpu4
+@pytest.mark.parametrize("rules", [jm.DP, jm.FSDP, jm.TP, jm.TP_VOCAB], ids=["dp", "fsdp", "tp", "tp-vocab"])
+def test_fused_sigmoid_takes_a_bias_and_excluded_pairs_and_gives_each_rows_correct(rules: jm.Rules) -> None:
+    """The fused sigmoid loss with a bias, excluded pairs and padding matches float64 from all the logits, and so does correct.
+
+    4 sequences of 7 rows of 8 features on a (data, fsdp, tp) mesh, a weight of 12 classes padded to 16 rows, and a bias
+    of 0.25. Each device's 7 or 14 rows take a row of padding in their chunks of at most 5 rows. Each row excludes the other columns of its label's group, column 7 is not valid, and row 5 is dropped:
+    the features of row 5 and the weight of column 7 are near 1e30, with signs that make their logit NaN. One row's
+    label is column 7, one has no label, and one is outside mask; row 5 and the masked row have the label 0, the first
+    column, which the masked row's equal logits (the bias) pick. The loss and its gradients to the features, the
+    weight and the bias are within 1e-5 (relative) or 1e-6 of float64, and correct, split as the rows, is the same.
+    Column 7, the padding, row 5 and the masked row get a gradient of exactly 0. Columns 1 and 2 are equal and are the
+    largest logits of rows 0 and 1: row 0, whose label is 1, is correct, and row 1, whose label is 2, is not.
+    Without weight, bias, exclude and return_correct raise.
+    """
+    r = np.random.default_rng(0)
+    x, w, t = r.standard_normal((4, 7, 8)).astype(np.float32), r.standard_normal((16, 8)).astype(np.float32), r.integers(0, 12, (4, 7)).astype(np.int32)
+    w[2], w[12:] = w[1], 1e3 * w[12:]
+    x[0, 0], x[0, 1], t[0, 0], t[0, 1] = 3 * w[1], 3 * w[1], 1, 2
+    x[0, 5], w[7] = 1e30, 1e30 * np.tile([1.0, -1.0], 4)
+    t[1, 0], t[1, 1], t[0, 5], t[1, 2] = 7, -1, 0, 0
+    mask, drop, valid = np.ones((4, 7), bool), np.zeros((4, 7), bool), np.arange(16) != 7
+    mask[1, 2], drop[0, 5] = False, True
+    with jax.set_mesh(mesh((1, 2, 2), ("data", "fsdp", "tp"))), jm.rules(rules):
+        xwb = jm.global_array(x, ROWS), jm.global_array(w, jm.logical(("vocab", "embed"))), jm.global_array(np.float32(0.25), jax.P())
+        values = {"mask": jm.global_array(mask), "rows": jm.global_array({"label": t, "drop": drop}), "cols": jm.global_array({"id": np.arange(16), "valid": valid}, jax.P())}
+        (loss, correct), grads = jax.jit(jax.value_and_grad(contrastive, has_aux=True))(xwb, jm.global_array(t), values)
+        assert jax.typeof(correct).sharding.spec == jax.P(("data", "fsdp"), None)
+        with pytest.raises(ValueError, match="need weight"):
+            jm.sigmoid_cross_entropy(xwb[0], jm.global_array(np.zeros((4, 7, 8), np.float32), ROWS), bias=xwb[2])
+    want = contrastive64(x, w, 0.25, t, mask, drop, valid)
+    np.testing.assert_allclose(loss, want[0], rtol=1e-5)
+    for got, ref in zip(grads, want[1:4], strict=True):
+        np.testing.assert_allclose(got, ref, rtol=1e-5, atol=1e-6)
+    np.testing.assert_array_equal(correct, want[4])
+    dx, dw, correct = np.asarray(grads[0]), np.asarray(grads[1]), np.asarray(correct)
+    assert not np.any(dw[7]) and not np.any(dw[12:]) and not np.any(dx[0, 5]) and not np.any(dx[1, 2])
+    assert correct[0, 0] and not correct[0, 1] and not correct[0, 5] and not correct[1, 0] and not correct[1, 1] and not correct[1, 2]
+
+
 def row_masked_sigmoid(xw: tuple[jax.Array, jax.Array], t: jax.Array) -> jax.Array:
     """The sigmoid loss from the logits x w^T. A label below -1 masks its row, and a label of -1 is no positive."""
     z = jnp.dot(xw[0], xw[1].T, out_sharding=jax.typeof(xw[0]).sharding.spec)

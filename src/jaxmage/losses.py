@@ -3,12 +3,15 @@
 from collections.abc import Callable
 import functools
 import math
+from typing import Any, Literal, overload
 
 import jax
 import jax.numpy as jnp
 import jaxtyping as jt
 
 from jaxmage import sharding
+
+type Exclude = tuple[Callable[[Any, Any], jt.Bool[jt.Array, "rows cols"]], Any, Any]
 
 
 def softmax_loss(z: jt.Float[jt.Array, "*rows vocab"], hot: jt.Bool[jt.Array, "*rows vocab"], z_loss: float) -> tuple[jt.Array, jt.Array]:
@@ -52,18 +55,31 @@ def _chunks(a: jt.Array, rows: tuple[str, ...], shards: int, steps: int, size: i
 
 def _unchunks(a: jt.Array, rows: tuple[str, ...], shards: int, n: int) -> jt.Array:
     """Returns the n rows whose _chunks are a, without the padding."""
-    steps, size, d = a.shape[0], a.shape[1] // shards, a.shape[2]
-    a = jnp.swapaxes(jnp.reshape(jax.reshard(a, jax.P(None, rows, None)), (steps, shards, size, d), out_sharding=jax.P(None, rows, None, None)), 0, 1)
-    return jnp.reshape(jnp.reshape(a, (shards, steps * size, d))[:, : n // shards], (n, d), out_sharding=jax.P(rows, None))
+    steps, size, tail = a.shape[0], a.shape[1] // shards, a.shape[2:]
+    rest = [None] * len(tail)
+    a = jnp.swapaxes(jnp.reshape(jax.reshard(a, jax.P(None, rows, *rest)), (steps, shards, size, *tail), out_sharding=jax.P(None, rows, None, *rest)), 0, 1)
+    return jnp.reshape(jnp.reshape(a, (shards, steps * size, *tail))[:, : n // shards], (n, *tail), out_sharding=jax.P(rows, *rest))
 
 
 def _fused_forward(
-    x: jt.Array, w: jt.Array, y: jt.Array, m: jt.Array, row_loss: Callable[[jt.Array, jt.Array], tuple[jt.Array, jt.Array]], chunk: int, classes: int | None
-) -> tuple[jt.Array, tuple[jt.Array, jt.Array]]:
-    """Returns the summed loss of the flat rows x with labels y where m, and its gradients to x and to w.
+    x: jt.Array,
+    w: jt.Array,
+    bias: jt.Array | None,
+    y: jt.Array,
+    m: jt.Array,
+    row_values: Any,
+    col_values: Any,
+    exclude: Callable[[Any, Any], jt.Array] | None,
+    row_loss: Callable[[jt.Array, jt.Array], tuple[jt.Array, jt.Array]],
+    chunk: int,
+    classes: int | None,
+    correct: bool,
+) -> tuple[tuple[jt.Array, jt.Array | None], tuple[jt.Array, jt.Array, jt.Array | None]]:
+    """Returns the summed loss and each row's correct (or None), and the gradients to x, w and bias.
 
-    Given classes, the logits of the rows of w from classes on are cut or, where the rows of w stay split, are -inf:
-    see fused_cross_entropy.
+    The loss is that of the flat rows x with labels y where m. Given classes, the logits of the rows of w from classes on are cut or, where the rows of w stay split, are -inf:
+    see fused_cross_entropy. The logits of the pairs that exclude(row_values, col_values) gives are -inf too, and their
+    columns are not labels.
 
     Each step stores its masked chunk of x one time (optimization_barrier). The dot that makes the logits and the dot
     that makes the gradient to w read that stored chunk. Without the barrier, a compiler can fuse the mask into each
@@ -77,34 +93,96 @@ def _fused_forward(
             rows += (a,)
     shards = math.prod(mesh.shape[a] for a in rows)
     x, y, m = jax.reshard(x, jax.P(rows, None)), jax.reshard(y, jax.P(rows)), jax.reshard(m, jax.P(rows))
+    row_values = jax.tree.map(lambda a: jax.reshard(a, jax.P(rows, *[None] * (a.ndim - 1))), row_values)
+    col_values = jax.tree.map(lambda a: jax.reshard(a, jax.P(vocab, *[None] * (a.ndim - 1))), col_values)
     steps = math.ceil(n // shards / chunk)
     size = math.ceil(n // shards / steps)
     cut = classes is not None and vocab is None
     ids = jnp.arange(classes if cut else w.shape[0], out_sharding=jax.P(vocab))
     whole = jax.reshard(w, jax.P(vocab, None)).astype(x.dtype)
 
-    def step(carry: tuple[jt.Array, jt.Array], c: tuple[jt.Array, ...]) -> tuple[tuple[jt.Array, jt.Array], jt.Array]:
-        dw, total = carry
-        xc, yc, mc = c
+    def step(carry: tuple[jt.Array, jt.Array | None, jt.Array], c: tuple[Any, ...]) -> tuple[tuple[jt.Array, jt.Array | None, jt.Array], tuple[jt.Array, jt.Array | None]]:
+        dw, db, total = carry
+        xc, yc, mc, rc = c
         xc = jax.lax.optimization_barrier(jnp.where(mc[:, None], xc, 0.0))
         z = jnp.dot(xc, whole.T, preferred_element_type=jnp.float32, out_sharding=jax.P(rows, vocab))
+        if bias is not None:
+            z = z + bias
         if cut:
             z = z[:, : ids.shape[0]]
-        loss, g = row_loss(z if classes is None or cut else jnp.where(ids < classes, z, -jnp.inf), yc[:, None] == ids)
-        dl = jnp.where(mc[:, None], g, 0.0).astype(x.dtype)
+        keep, out = None if classes is None or cut else ids < classes, None
+        if exclude is not None:
+            out = exclude(rc, col_values)
+            out = out[:, : ids.shape[0]] if cut else out
+            keep = ~out if keep is None else keep & ~out
+        z = z if keep is None else jnp.where(keep, z, -jnp.inf)
+        loss, g = row_loss(z, yc[:, None] == ids if out is None else (yc[:, None] == ids) & ~out)
+        g = jnp.where(mc[:, None], g, 0.0)
+        dl = g.astype(x.dtype)
         if cut:
             dl = jnp.pad(dl, [(0, 0), (0, w.shape[0] - ids.shape[0])])
         dw = dw + jnp.dot(dl.T, xc, preferred_element_type=jnp.float32, out_sharding=jax.P(vocab, None, unreduced=set(rows)))
         dx = jnp.dot(dl, whole, preferred_element_type=jnp.float32, out_sharding=jax.P(rows, None, unreduced=set(vocab or ())))
-        return (dw, total + jnp.sum(jnp.where(mc, loss, 0.0))), dx
+        ok = None
+        if correct:
+            top = z == jnp.max(z, axis=-1, keepdims=True)
+            first = jnp.min(jnp.where(top if keep is None else top & keep, ids, w.shape[0]), axis=-1)
+            ok = mc & (first == yc) & (yc < w.shape[0])
+        return (dw, None if db is None else db + jnp.sum(g), total + jnp.sum(jnp.where(mc, loss, 0.0))), (dx, ok)
 
     zero = jnp.zeros(w.shape, jnp.float32, out_sharding=jax.P(vocab, None, unreduced=set(rows)))
-    (dw, total), dx = jax.lax.scan(step, (zero, jnp.float32(0.0)), tuple(_chunks(a, rows, shards, steps, size) for a in (x, y, m)))
-    return total, (jax.reshard(_unchunks(dx, rows, shards, n), given).astype(x.dtype), jax.reshard(dw, jax.typeof(w).sharding.spec))
+    chunks = jax.tree.map(lambda a: _chunks(a, rows, shards, steps, size), (x, y, m, row_values))
+    (dw, db, total), (dx, ok) = jax.lax.scan(step, (zero, None if bias is None else jnp.float32(0.0), jnp.float32(0.0)), chunks)
+    ok = None if ok is None else jax.reshard(_unchunks(ok, rows, shards, n), jax.P(*given[:-1]))
+    return (total, ok), (jax.reshard(_unchunks(dx, rows, shards, n), given).astype(x.dtype), jax.reshard(dw, jax.typeof(w).sharding.spec), db)
+
+
+def _fused(
+    x: jt.Array,
+    w: jt.Array,
+    labels: jt.Array,
+    mask: jt.Array,
+    row_loss: Callable[[jt.Array, jt.Array], tuple[jt.Array, jt.Array]],
+    *,
+    chunk: int,
+    classes: int | None,
+    bias: jt.Array | None,
+    exclude: Exclude | None,
+    correct: bool,
+) -> tuple[jt.Array, jt.Array | None]:
+    """Returns fused_cross_entropy's loss, and each row's correct (see sigmoid_cross_entropy) if correct, else None."""
+    shape, spec = x.shape[:-1], jax.typeof(x).sharding.spec
+    x, labels, mask = jnp.reshape(x, (-1, x.shape[-1])), jnp.reshape(labels, (-1,)), jnp.reshape(mask, (-1,))
+    fn, row_values, col_values = (None, None, None) if exclude is None else exclude
+    row_values = jax.tree.map(lambda a: jnp.reshape(a, (-1, *a.shape[len(shape) :])), row_values)
+
+    def forward(x: jt.Array, w: jt.Array, b: jt.Array | None, y: jt.Array, m: jt.Array, rv: Any, cv: Any) -> Any:
+        return _fused_forward(x, w, b, y, m, rv, cv, fn, row_loss, chunk, classes, correct)
+
+    @jax.custom_vjp
+    def run(x: jt.Array, w: jt.Array, b: jt.Array | None, y: jt.Array, m: jt.Array, rv: Any, cv: Any) -> tuple[jt.Array, jt.Array | None]:
+        return forward(x, w, b, y, m, rv, cv)[0]
+
+    def backward(grads: tuple[jt.Array, jt.Array, jt.Array | None], cotangents: tuple[jt.Array, Any]) -> tuple[Any, ...]:
+        g, (dx, dw, db) = cotangents[0], grads
+        return (g * dx).astype(x.dtype), (g * dw).astype(w.dtype), None if db is None or bias is None else (g * db).astype(bias.dtype), None, None, None, None
+
+    run.defvjp(forward, backward)
+    total, ok = run(x, w, bias, labels, mask, row_values, col_values)
+    return total, None if ok is None else jnp.reshape(ok, shape, out_sharding=jax.P(*spec[:-1]))
 
 
 def fused_cross_entropy(
-    x: jt.Array, w: jt.Array, labels: jt.Array, mask: jt.Array, row_loss: Callable[[jt.Array, jt.Array], tuple[jt.Array, jt.Array]], *, chunk: int = 2048, classes: int | None = None
+    x: jt.Array,
+    w: jt.Array,
+    labels: jt.Array,
+    mask: jt.Array,
+    row_loss: Callable[[jt.Array, jt.Array], tuple[jt.Array, jt.Array]],
+    *,
+    chunk: int = 2048,
+    classes: int | None = None,
+    bias: jt.Float[jt.Array, ""] | None = None,
+    exclude: Exclude | None = None,
 ) -> jt.Array:
     """Returns the summed cross-entropy of the logits x w^T over the rows where mask, and never makes all the logits.
 
@@ -133,21 +211,20 @@ def fused_cross_entropy(
             the mask hot of each row's label: softmax_loss with its z_loss bound, or sigmoid_loss.
         chunk: The most rows per device per step. A bigger chunk is faster and holds more float32 logits.
         classes: The number of leading rows of w that are classes, or None if all are.
+        bias: A float32 scalar added to every logit, x w^T + bias, or None. Its gradient is the sum of the gradients of
+            the logits that count. A temperature needs no argument: scale x by it before the call.
+        exclude: (fn, row_values, col_values), or None. row_values is a pytree of arrays with a leading axis per row
+            of x (as labels), split as the rows of x; col_values is a pytree of arrays with a leading axis per row of
+            w, placed as the rows of w. Each step calls fn(rows, col_values) with the rows of row_values of its chunk,
+            so a row's index must come from row_values, not from its place in the chunk. fn also gets the padding rows
+            of a chunk, whose values are zeros, and their result does not count. fn gives a Bool (chunk, rows of w):
+            True where the pair adds no term, as a false negative or a column that is not valid. The logit of such a
+            pair is taken as -inf, and its column is not the label, so with sigmoid_loss it adds no loss and its logit
+            gets a gradient of exactly 0, even when the logit is NaN. Then the pair adds nothing to the gradients of
+            finite x and w (a NaN in them still reaches the gradients through the dots). With softmax_loss, a row
+            needs a column that counts.
     """
-    x, labels, mask = jnp.reshape(x, (-1, x.shape[-1])), jnp.reshape(labels, (-1,)), jnp.reshape(mask, (-1,))
-
-    def forward(x: jt.Array, w: jt.Array, y: jt.Array, m: jt.Array) -> tuple[jt.Array, tuple[jt.Array, jt.Array]]:
-        return _fused_forward(x, w, y, m, row_loss, chunk, classes)
-
-    @jax.custom_vjp
-    def run(x: jt.Array, w: jt.Array, y: jt.Array, m: jt.Array) -> jt.Array:
-        return forward(x, w, y, m)[0]
-
-    def backward(grads: tuple[jt.Array, jt.Array], g: jt.Array) -> tuple[jt.Array, jt.Array, None, None]:
-        return (g * grads[0]).astype(x.dtype), (g * grads[1]).astype(w.dtype), None, None
-
-    run.defvjp(forward, backward)
-    return run(x, w, labels, mask)
+    return _fused(x, w, labels, mask, row_loss, chunk=chunk, classes=classes, bias=bias, exclude=exclude, correct=False)[0]
 
 
 @jax.named_scope("cross_entropy")
@@ -216,6 +293,36 @@ def cross_entropy(
     return jnp.sum(jnp.where(m, loss, 0.0)) / count * valid
 
 
+@overload
+def sigmoid_cross_entropy(
+    logits: jt.Float[jt.Array, "*shape"],
+    labels: jt.Float[jt.Array, "*shape"] | jt.Int[jt.Array, "*batch"],
+    weight: jt.Float[jt.Array, "cols dim"] | None = None,
+    *,
+    mask: jt.Bool[jt.Array, "*shape"] | bool = True,
+    chunk: int = 2048,
+    classes: int | None = None,
+    bias: jt.Float[jt.Array, ""] | None = None,
+    exclude: Exclude | None = None,
+    return_correct: Literal[False] = False,
+) -> jt.Float[jt.Array, ""]: ...
+
+
+@overload
+def sigmoid_cross_entropy(
+    logits: jt.Float[jt.Array, "*shape"],
+    labels: jt.Float[jt.Array, "*shape"] | jt.Int[jt.Array, "*batch"],
+    weight: jt.Float[jt.Array, "cols dim"] | None = None,
+    *,
+    mask: jt.Bool[jt.Array, "*shape"] | bool = True,
+    chunk: int = 2048,
+    classes: int | None = None,
+    bias: jt.Float[jt.Array, ""] | None = None,
+    exclude: Exclude | None = None,
+    return_correct: Literal[True],
+) -> tuple[jt.Float[jt.Array, ""], jt.Bool[jt.Array, "*batch"]]: ...
+
+
 @jax.named_scope("sigmoid_cross_entropy")
 def sigmoid_cross_entropy(
     logits: jt.Float[jt.Array, "*shape"],
@@ -225,7 +332,10 @@ def sigmoid_cross_entropy(
     mask: jt.Bool[jt.Array, "*shape"] | bool = True,
     chunk: int = 2048,
     classes: int | None = None,
-) -> jt.Float[jt.Array, ""]:
+    bias: jt.Float[jt.Array, ""] | None = None,
+    exclude: Exclude | None = None,
+    return_correct: bool = False,
+) -> jt.Float[jt.Array, ""] | tuple[jt.Float[jt.Array, ""], jt.Bool[jt.Array, "*batch"]]:
     """Returns each row's sum of softplus(logits) - labels * logits where mask, averaged over the rows, in float32.
 
     This is the SigLIP loss, as big_vision computes it: the sum over the columns (the last axis) of each row, averaged
@@ -240,6 +350,13 @@ def sigmoid_cross_entropy(
     taken as -inf, which adds no term. Use it to make the rows of weight on each device a multiple of 128 (see
     fused_cross_entropy).
 
+    Given weight, bias adds a learned bias to the logits, exclude takes pairs out of the loss, and return_correct gives
+    the accuracy of retrieval, in the same pass over the chunks (see fused_cross_entropy). To scale the logits by a
+    learned temperature, scale the features by it before the call. A row is correct where it counts, its label is a
+    column, and the first column of its largest logit, of the logits that count (not padding, not excluded), is its
+    label: a tie goes to the first column, as jnp.argmax does. A row whose label is below 0, or that has no logit that
+    counts, or whose largest logit is NaN, is not correct.
+
     Args:
         logits: The logits, (*rows, cols), with one logit per row as (*rows, 1); or, given weight, the features x,
             whose logits are x weight^T.
@@ -250,12 +367,22 @@ def sigmoid_cross_entropy(
         mask: The positions (given weight, the rows) that count.
         chunk: Given weight, the rows per device per step of fused_cross_entropy.
         classes: The number of leading columns that are classes, or None if all are.
+        bias: Given weight, a float32 scalar added to every logit, or None.
+        exclude: Given weight, (fn, row_values, col_values): fn gives the pairs that add no term (see
+            fused_cross_entropy). Without weight, put the pairs outside mask.
+        return_correct: Given weight, also return whether each row is correct, split as the rows.
+
+    Returns:
+        The loss or, with return_correct, the loss and the Bool of each row (*rows).
 
     Raises:
-        ValueError: Without weight, logits of one axis, which would be one row. Or classes more than cols.
+        ValueError: Without weight, logits of one axis, which would be one row, or bias, exclude or return_correct.
+            Or classes more than cols.
     """
     if weight is None and logits.ndim < 2:
         raise ValueError(f"the logits of shape {logits.shape} have no axis of columns: give one logit per row as (*rows, 1)")
+    if weight is None and (bias is not None or exclude is not None or return_correct):
+        raise ValueError("bias, exclude and return_correct need weight: without it, add the bias to the logits and put the pairs outside mask")
     spec, shape, cols = jax.typeof(logits).sharding.spec, logits.shape, logits.shape[-1] if weight is None else weight.shape[0]
     if classes is not None and classes > cols:
         raise ValueError(f"classes is {classes}, more than the {cols} columns")
@@ -268,7 +395,8 @@ def sigmoid_cross_entropy(
     if weight is not None:
         labels = labels.astype(jnp.int32)
         valid = jnp.where(jnp.any(m & (labels >= (cols if classes is None else classes))), jnp.nan, 1.0)
-        return fused_cross_entropy(logits, weight, labels, m, sigmoid_loss, chunk=chunk, classes=classes) / count * valid
+        loss, correct = _fused(logits, weight, labels, m, sigmoid_loss, chunk=chunk, classes=classes, bias=bias, exclude=exclude, correct=return_correct)
+        return (loss / count * valid, correct) if correct is not None else loss / count * valid
     z, y = jnp.where(m, logits.astype(jnp.float32), 0.0), labels.astype(jnp.float32)
     loss = jnp.where(y == 0.0, 0.0, y * jax.nn.softplus(-z)) + jnp.where(y == 1.0, 0.0, (1.0 - y) * jax.nn.softplus(z))
     return jnp.sum(jnp.where(m, loss, 0.0)) / count

@@ -190,6 +190,29 @@ rows in one operation, a reduce-scatter. Make the padded size a fixed number in 
 from the mesh, because then a checkpoint does not load on a mesh of a different size. `sigmoid_cross_entropy`
 takes `classes` too.
 
+The fused `sigmoid_cross_entropy` also takes three parts of a contrastive loss. They work in the same pass over
+the chunks, also when the vocab is split:
+
+```python
+def same_sample(rows: tuple[jax.Array, jax.Array], cols: tuple[jax.Array, jax.Array]) -> jax.Array:
+    (sample, label), (col_sample, col) = rows, cols
+    return (sample[:, None] == col_sample[None, :]) & (label[:, None] != col[None, :])
+
+
+ids = jm.global_array(np.arange(32, dtype=np.int32) // 2)  # rows 2k and 2k + 1 are the same sample
+bias = jnp.zeros((), jnp.float32, out_sharding=jax.P())
+exclude = (same_sample, (ids, pairs), (ids, pairs))  # pairs is also the index of each column
+loss, correct = jm.sigmoid_cross_entropy(img, pairs, txt, bias=bias, exclude=exclude, return_correct=True)
+```
+
+- `bias` is a float32 scalar that the loss adds to each logit, and it gets its gradient. For a temperature, scale
+  the features before the call.
+- `exclude=(fn, row_values, col_values)` takes pairs out of the loss, such as false negatives or columns that are
+  not valid. `fn` gets the row values of a chunk and all the column values, and returns True where a pair adds
+  no term. An excluded pair gets a gradient of exactly 0. If its column is the label, the row has no positive.
+- `return_correct=True` also returns, for each row, whether its largest logit that counts is its label. This is
+  the retrieval accuracy. A tie goes to the first column, as in `jnp.argmax`.
+
 **Muon and Hyperball.** Muon orthogonalizes each matrix's momentum update with Newton–Schulz
 (`bias_correction=True` gives optax's debiased mean momentum, to rounding). Newton–Schulz runs in the rule's
 `dtype`. The default is float32. `dtype=jnp.bfloat16` is faster and less accurate. jaxmage sends whole matrices
