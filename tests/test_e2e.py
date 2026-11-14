@@ -439,6 +439,46 @@ def test_checkpoints_with_no_interval_save_only_on_force_or_keep() -> None:
     assert (none, saved) == ([], ["5", "6"])
 
 
+class Square(jm.Module):
+    """One 4 x 4 weight of ones."""
+
+    w: jm.Param
+
+    def __init__(self) -> None:
+        self.w = jm.Param(jnp.ones((4, 4)))
+
+
+def hyperball_state() -> jm.Optimizer:
+    return jm.Optimizer(Square(), jm.Hyperball(jm.Muon(jm.wsd(peak=1e-2, warmup=1, steps=10, decay=2), wrt=jm.Param)))
+
+
+@cpu4
+def test_checkpoints_save_and_load_a_hyperball_state() -> None:
+    """A state with a Hyperball rule saves and loads back: the rule is a Hyperball, and the radii are those saved.
+
+    A step compiled for a state made by another call takes the loaded state, as the rules are pytree nodes (as static
+    fields, a rule would compare by identity, and the step would reject it).
+    """
+    with jax.set_mesh(mesh()), tempfile.TemporaryDirectory() as d:
+        opt = jax.jit(hyperball_state)()
+        ck = jm.Checkpoints(d, every=1)
+        ck.save(1, opt, force=True)
+        ck.close()
+        ck = jm.Checkpoints(d, every=1)
+        loaded = ck.load(jax.eval_shape(hyperball_state), step=1)
+        ck.close()
+
+        def step(opt: jm.Optimizer) -> jm.Optimizer:
+            return opt.update(jax.tree.map(jnp.ones_like, opt.model))
+
+        compiled = jax.jit(step).lower(hyperball_state()).compile()
+        stepped = compiled(loaded)
+    assert type(loaded.rules[0]) is jm.Hyperball and type(loaded.rules[0].rule) is jm.Muon
+    np.testing.assert_array_equal(loaded.state[0][1].w.value, opt.state[0][1].w.value)
+    np.testing.assert_array_equal(loaded.model.w.value, opt.model.w.value)
+    assert int(stepped.step) == 1
+
+
 @jax.jit(donate_argnums=0)
 def accumulated_step(opt: jm.Optimizer, tokens: jax.Array) -> tuple[jm.Optimizer, jax.Array]:
     def value_and_grad(m: GPT, t: jax.Array) -> tuple[jax.Array, Any]:
@@ -633,8 +673,8 @@ def test_optimizer_sharded_matches_one_device(rule: str) -> None:
             curves[shape], opt = train(opt, tokens())
         if rule.startswith("hyperball"):
             np.testing.assert_allclose(norms(opt, where), start, rtol=1e-5)
-            with pytest.raises(ValueError, match="weight decay"):
-                jm.Hyperball(jm.AdamW(jm.constant(1e-3), wd=0.1, wrt=jm.Param))
+            with jax.set_mesh(mesh()), pytest.raises(ValueError, match="weight decay"):
+                jm.Optimizer(GPT(jax.random.key(0)), jm.Hyperball(jm.AdamW(jm.constant(1e-3), wd=0.1, wrt=jm.Param)))
     assert_learns(curves[(1, 1)])
     for shape in ((2, 2), (1, 4)):
         np.testing.assert_allclose(curves[shape], curves[(1, 1)], rtol=0, atol=ATOL)

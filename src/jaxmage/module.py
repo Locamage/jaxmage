@@ -16,7 +16,8 @@ class Module:
 
     Modules compare by identity. A subclass without an __init__ keeps its parent's and may add only fields with
     defaults. jax's unflatten and replace call the class with every field by keyword, skipping __init__, so
-    defining an __init__ with a parameter for every field raises.
+    defining an __init__ with a parameter for every field raises. Without an __init__, a __post_init__ runs on each
+    unflatten too, with any values in place of the fields (as Orbax's save args), so do not check fields there.
     """
 
     __dataclass_fields__: ClassVar[dict[str, dataclasses.Field[Any]]]

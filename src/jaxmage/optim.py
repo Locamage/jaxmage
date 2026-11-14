@@ -386,20 +386,18 @@ class Hyperball(module.Module):
     Hyperball.
 
     Raises:
-        ValueError: rule has weight decay.
+        ValueError: rule has weight decay (on init, as jm.Optimizer makes the state).
     """
 
     rule: Rule
-
-    def __post_init__(self) -> None:
-        if self.rule.wd:
-            raise ValueError("Hyperball holds each norm in place of weight decay: give its rule wd=0")
 
     @property
     def wrt(self) -> module.Filter:
         return self.rule.wrt
 
     def init(self, p: jt.PyTree) -> tuple[jt.PyTree, jt.PyTree]:
+        if self.rule.wd:
+            raise ValueError("Hyperball holds each norm in place of weight decay: give its rule wd=0")
         return self.rule.init(p), jax.tree.map(lambda x: x.replace(value=_norm(x.value, _layers(x))), p, is_leaf=module.is_variable)
 
     def apply(self, p: jt.PyTree, g: jt.PyTree, s: jt.PyTree, step: Count, position: Count | Scalar) -> tuple[jt.PyTree, jt.PyTree]:
