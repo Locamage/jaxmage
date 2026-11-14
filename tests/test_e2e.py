@@ -359,11 +359,22 @@ KILLED_SAVE = """
 import os, sys
 import jax.numpy as jnp
 import jaxmage as jm
+
+
+class Killed(jm.PerProcess):
+    async def save(self, directory):
+        async def kill():
+            await directory.await_creation()
+            os._exit(1)
+
+        return kill()
+
+
 ckpt = jm.Checkpoints(sys.argv[1], every=1)
 ckpt.save(1, {"w": jnp.zeros(4)}, force=True)
 ckpt.orbax.wait()
-ckpt.save(2, {"w": jnp.zeros((4096, 4096))}, force=True)
-os._exit(1)
+ckpt.save(2, {"w": jnp.zeros(4)}, data=Killed(), force=True)
+ckpt.orbax.wait()
 """
 
 
@@ -371,7 +382,7 @@ def test_checkpoint_folders() -> None:
     """Checkpoints names its folders by step_digits, and cleanup_tmp clears what a killed save left.
 
     With step_digits=6, a save at step 12 is the folder 000012, which a new Checkpoints finds as latest and loads. A
-    process killed during a save leaves that save's tmp folder. Opened with cleanup_tmp=True, the run's latest is the
+    process killed during a save (by its data, once the save's folder exists) leaves that save's tmp folder. Opened with cleanup_tmp=True, the run's latest is the
     last committed step, and the folder is gone once the next save starts.
     """
     tree = {"w": jnp.arange(4.0)}
