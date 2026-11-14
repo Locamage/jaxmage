@@ -410,8 +410,8 @@ def test_checkpoints_saved_with_keep_stay_for_good() -> None:
     """A save with keep=True stays for good, also in a job that opens the run again, and saves off the interval.
 
     Of the steps 1 to 10 saved with max_to_keep=2, with keep=True at 3 and 7, the folders 3, 7, 9 and 10 are left. A
-    new Checkpoints on the run saves 11 and 12, and 3 and 7 are still there. A third, with every=100, saves nothing at
-    13 and saves 14 with keep=True. The metadata of step 3 is the dict it was saved with.
+    new Checkpoints on the run saves 11 and 12, and 3 and 7 are still there. A third, with every=None, saves nothing at
+    13, saves 14 with keep=True and 15 with force=True. The metadata of step 3 is the dict it was saved with.
     """
     tree = {"w": jnp.arange(4.0)}
     with tempfile.TemporaryDirectory() as d:
@@ -425,29 +425,14 @@ def test_checkpoints_saved_with_keep_stay_for_good() -> None:
             ck.save(step, tree)
         ck.close()
         second = sorted(os.listdir(d), key=int)
-        ck = jm.Checkpoints(d, every=100, max_to_keep=2)
+        ck = jm.Checkpoints(d, every=None, max_to_keep=2)
         ck.save(13, tree)
         ck.save(14, tree, keep=True)
+        ck.save(15, tree, force=True)
         epoch = ck.metadata(3)
         ck.close()
         third = sorted(os.listdir(d), key=int)
-    assert (first, second, third, epoch) == (["3", "7", "9", "10"], ["3", "7", "11", "12"], ["3", "7", "12", "14"], {"epoch": 3})
-
-
-def test_checkpoints_with_no_interval_save_only_on_force_or_keep() -> None:
-    """With every=None, a save writes only on force or keep: steps 1 to 4 without them, then 5 on force and 6 on keep."""
-    tree = {"w": jnp.arange(4.0)}
-    with tempfile.TemporaryDirectory() as d:
-        ck = jm.Checkpoints(d, every=None, max_to_keep=2)
-        for step in range(1, 5):
-            ck.save(step, tree)
-        ck.orbax.wait()
-        none = os.listdir(d)
-        ck.save(5, tree, force=True)
-        ck.save(6, tree, keep=True)
-        ck.close()
-        saved = sorted(os.listdir(d), key=int)
-    assert (none, saved) == ([], ["5", "6"])
+    assert (first, second, third, epoch) == (["3", "7", "9", "10"], ["3", "7", "11", "12"], ["3", "7", "14", "15"], {"epoch": 3})
 
 
 class Square(jm.Module):
@@ -478,11 +463,7 @@ def test_checkpoints_save_and_load_a_hyperball_state() -> None:
         ck = jm.Checkpoints(d, every=1)
         loaded = ck.load(jax.eval_shape(hyperball_state), step=1)
         ck.close()
-
-        def step(opt: jm.Optimizer) -> jm.Optimizer:
-            return opt.update(jax.tree.map(jnp.ones_like, opt.model))
-
-        compiled = jax.jit(step).lower(hyperball_state()).compile()
+        compiled = jax.jit(lambda opt: opt.update(jax.tree.map(jnp.ones_like, opt.model))).lower(hyperball_state()).compile()
         stepped = compiled(loaded)
     assert type(loaded.rules[0]) is jm.Hyperball and type(loaded.rules[0].rule) is jm.Muon
     np.testing.assert_array_equal(loaded.state[0][1].w.value, opt.state[0][1].w.value)
@@ -492,13 +473,7 @@ def test_checkpoints_save_and_load_a_hyperball_state() -> None:
 
 @jax.jit(donate_argnums=0)
 def accumulated_step(opt: jm.Optimizer, tokens: jax.Array) -> tuple[jm.Optimizer, jax.Array]:
-    def value_and_grad(m: GPT, t: jax.Array) -> tuple[jax.Array, Any]:
-        return jax.value_and_grad(sparse)(m, t[:, :-1], t[:, 1:])
-
-    def labels(t: jax.Array) -> jax.Array:
-        return jnp.sum(t[:, 1:] >= VOCAB // 4)
-
-    value, grads = jm.accumulate(value_and_grad, 2, weight=labels)(opt.model, tokens)
+    value, grads = jm.accumulate(lambda m, t: jax.value_and_grad(sparse)(m, t[:, :-1], t[:, 1:]), 2, weight=lambda t: jnp.sum(t[:, 1:] >= VOCAB // 4))(opt.model, tokens)
     return opt.update(opt.clip(grads, 1.0)), value
 
 
@@ -639,8 +614,7 @@ def test_state_made_again_runs_on_the_step_compiled_ahead() -> None:
 
         return init
 
-    def rms() -> Callable[[int, int], float]:
-        return jm.ConsistentRMS(0.2)
+    rms = functools.partial(jm.ConsistentRMS, 0.2)
 
     def by_lambda() -> Callable[[int, int], float]:
         return lambda fan_in, fan_out: 0.2 * max(fan_in, fan_out) ** 0.5
@@ -963,26 +937,23 @@ def test_stacked_matches_manual_scan() -> None:
 class Residual(jm.Module):
     """A residual MLP, run as one global program or, with local, in a shard_map over the batch that gathers its weights."""
 
-    up: jm.Linear
-    down: jm.Linear
+    mlp: jm.MLP
     local: bool = jax.tree.static()
 
     def __init__(self, key: jax.Array, local: bool) -> None:
-        up, down = jax.random.split(key)
-        self.up, self.down = jm.Linear(DIM, 4 * DIM, up, axes=("embed", "mlp")), jm.Linear(4 * DIM, DIM, down, axes=("mlp", "embed"))
-        self.local = local
+        self.mlp, self.local = jm.MLP(DIM, 4 * DIM, key, bias=True), local
 
     def __call__(self, x: jax.Array) -> jax.Array:
         if not self.local:
-            return x + self.down(jax.nn.gelu(self.up(x)))
+            return x + self.mlp(x)
 
         @jax.shard_map(out_specs=jax.P(("data", "fsdp")), check_vma=False)
-        def run(layer: Residual, x: jax.Array) -> jax.Array:
-            layer = jm.gather_weights(layer)
+        def run(mlp: jm.MLP, x: jax.Array) -> jax.Array:
+            mlp = jm.gather_weights(mlp)
             with jm.rules(jm.REPLICATED):
-                return x + layer.down(jax.nn.gelu(layer.up(x)))
+                return x + mlp(x)
 
-        return run(self, x)
+        return run(self.mlp, x)
 
 
 @cpu4
@@ -1273,13 +1244,10 @@ def test_batchnorm_axis_name_trains_in_shard_map_as_explicit() -> None:
             (value, model), grads = jax.value_and_grad(f, has_aux=True)(opt.model)
         return opt.update(jax.tree.map(lambda g: jax.lax.pmean(g, axes), grads), model), jax.lax.pmean(value, axes)
 
-    def init() -> jm.Optimizer:
-        return jm.Optimizer(vision(axes)(), jm.AdamW(jm.constant(1e-2), wrt=jm.Param))
-
     step = jax.jit(jax.shard_map(local, in_specs=(jax.P(), jax.P(axes), jax.P(axes)), out_specs=jax.P(), check_vma=False))
     with jax.set_mesh(mesh((2, 2), axes)):
         want = train_vision(vision(()), plain_sigmoid)[0]
-        opt, got = jax.jit(init, out_shardings=jax.P())(), []
+        opt, got = jax.jit(lambda: jm.Optimizer(vision(axes)(), jm.AdamW(jm.constant(1e-2), wrt=jm.Param)), out_shardings=jax.P())(), []
         for x, y in images():
             opt, value = step(opt, x, y)
             got.append(value)
@@ -1385,24 +1353,15 @@ def test_rules_train_exactly_what_they_pick() -> None:
     def vision() -> Vision:
         return Vision(jax.random.key(0))
 
-    def frozen() -> jm.Optimizer:
-        return jm.Optimizer(GPT(jax.random.key(0)), jm.Frozen(wrt="norm/scale"), jm.AdamW(jm.constant(3e-2), wrt=jm.Param))
-
-    def typo() -> jm.Optimizer:
-        return jm.Optimizer(GPT(jax.random.key(0)), jm.AdamW(jm.constant(1e-2), wrt="embed/ww"), jm.AdamW(jm.constant(1e-2), wrt=jm.Param))
-
-    def embed_only() -> jm.Optimizer:
-        return jm.Optimizer(GPT(jax.random.key(0)), jm.AdamW(jm.constant(1e-2), wrt="embed/w"))
-
     with jax.set_mesh(mesh()):
         (by_type, typed), (_, regexed) = (train_vision(vision, plain_sigmoid, jm.AdamW(jm.constant(1e-2), wd=0.1, wrt=wrt)) for wrt in (jm.Param, ".*"))
-        start = jax.jit(frozen)()
+        start = jax.jit(lambda: jm.Optimizer(GPT(jax.random.key(0)), jm.Frozen(wrt="norm/scale"), jm.AdamW(jm.constant(3e-2), wrt=jm.Param)))()
         scale = jax.device_get(start.model.norm.scale.value)
         losses, opt = train(start, tokens())
         with pytest.raises(ValueError, match=r"AdamW\(wrt='embed/ww'\) picks no Param"):
-            jax.eval_shape(typo)
+            jax.eval_shape(lambda: jm.Optimizer(GPT(jax.random.key(0)), jm.AdamW(jm.constant(1e-2), wrt="embed/ww"), jm.AdamW(jm.constant(1e-2), wrt=jm.Param)))
         with pytest.raises(ValueError, match="no rule picks the Params .*'blocks/attn/q/w'"):
-            jax.eval_shape(embed_only)
+            jax.eval_shape(lambda: jm.Optimizer(GPT(jax.random.key(0)), jm.AdamW(jm.constant(1e-2), wrt="embed/w")))
     np.testing.assert_array_equal(regexed.model.bn.mean.value, typed.model.bn.mean.value)
     np.testing.assert_array_equal(opt.model.norm.scale.value, scale)
     assert_learns(by_type, 0.7, window=4)
@@ -1591,14 +1550,7 @@ def test_cross_entropy_is_accurate_at_any_margin(loss: Callable[..., jax.Array],
     Softmax Collapse ("A Fix for Softmax and Cross-Entropy", arXiv:2610.31642): at large margins the standard float32
     form rounds the label's gradient to 0. At a tie with the largest logit, a max splits its gradient.
     """
-
-    def got(z: jax.Array, t: jax.Array) -> jax.Array:
-        return loss(z, t, z_loss)
-
-    def want(z: jax.Array, t: jax.Array) -> jax.Array:
-        return standard(z, t, z_loss)
-
-    assert_matches_float64(got, want, *margins())
+    assert_matches_float64(functools.partial(loss, z_loss=z_loss), functools.partial(standard, z_loss=z_loss), *margins())
 
 
 @cpu4
@@ -1696,14 +1648,14 @@ def test_sigmoid_cross_entropy_from_logits_takes_infinite_logits_and_masked_nans
             assert np.isposinf(jm.sigmoid_cross_entropy(*jm.global_array((part, np.full_like(part, 0.5)))))
 
 
-def masked_fused_softmax(xw: tuple[jax.Array, jax.Array], t: jax.Array) -> jax.Array:
+def masked_fused_softmax(xw: tuple[jax.Array, jax.Array], t: jax.Array, classes: int | None = None, z_loss: float = 0.0) -> jax.Array:
     """The fused softmax loss of the features and the weight xw, in chunks of 5 rows. A label below 0 masks its row."""
-    return jm.cross_entropy(xw[0], t, xw[1], chunk=5)
+    return jm.cross_entropy(xw[0], t, xw[1], z_loss=z_loss, chunk=5, classes=classes)
 
 
-def masked_fused_sigmoid(xw: tuple[jax.Array, jax.Array], t: jax.Array) -> jax.Array:
+def masked_fused_sigmoid(xw: tuple[jax.Array, jax.Array], t: jax.Array, classes: int | None = None) -> jax.Array:
     """The fused sigmoid loss of the features and the weight xw, in chunks of 5 rows. A label below 0 masks its row."""
-    return jm.sigmoid_cross_entropy(xw[0], t, xw[1], mask=t >= 0, chunk=5)
+    return jm.sigmoid_cross_entropy(xw[0], t, xw[1], mask=t >= 0, chunk=5, classes=classes)
 
 
 @cpu4
@@ -1781,16 +1733,6 @@ def padded_logits(xw: tuple[jax.Array, jax.Array]) -> jax.Array:
     return jnp.dot(xw[0], xw[1].T, out_sharding=jm.logical(("batch", "length", "act_vocab")))
 
 
-def padded_fused_softmax(xw: tuple[jax.Array, jax.Array], t: jax.Array, classes: int | None) -> jax.Array:
-    """The fused softmax loss of the features and the weight xw, in chunks of 5 rows. A label below 0 masks its row."""
-    return jm.cross_entropy(xw[0], t, xw[1], chunk=5, classes=classes)
-
-
-def padded_fused_softmax_z_loss(xw: tuple[jax.Array, jax.Array], t: jax.Array, classes: int | None) -> jax.Array:
-    """As padded_fused_softmax, with a z_loss of 0.01."""
-    return jm.cross_entropy(xw[0], t, xw[1], z_loss=0.01, chunk=5, classes=classes)
-
-
 def padded_dense_softmax(xw: tuple[jax.Array, jax.Array], t: jax.Array, classes: int | None) -> jax.Array:
     """The softmax loss from the logits x w^T. A label below 0 masks its row."""
     return jm.cross_entropy(padded_logits(xw), t, classes=classes)
@@ -1799,11 +1741,6 @@ def padded_dense_softmax(xw: tuple[jax.Array, jax.Array], t: jax.Array, classes:
 def padded_dense_softmax_z_loss(xw: tuple[jax.Array, jax.Array], t: jax.Array, classes: int | None) -> jax.Array:
     """As padded_dense_softmax, with a z_loss of 0.01."""
     return jm.cross_entropy(padded_logits(xw), t, z_loss=0.01, classes=classes)
-
-
-def padded_fused_sigmoid(xw: tuple[jax.Array, jax.Array], t: jax.Array, classes: int | None) -> jax.Array:
-    """The fused sigmoid loss of the features and the weight xw, in chunks of 5 rows. A label below 0 masks its row."""
-    return jm.sigmoid_cross_entropy(xw[0], t, xw[1], mask=t >= 0, chunk=5, classes=classes)
 
 
 def padded_dense_sigmoid(xw: tuple[jax.Array, jax.Array], t: jax.Array, classes: int | None) -> jax.Array:
@@ -1817,11 +1754,11 @@ def padded_dense_sigmoid(xw: tuple[jax.Array, jax.Array], t: jax.Array, classes:
 @pytest.mark.parametrize(
     "loss",
     [
-        pytest.param(padded_fused_softmax, id="fused-softmax"),
-        pytest.param(padded_fused_softmax_z_loss, id="fused-softmax-z-loss"),
+        pytest.param(masked_fused_softmax, id="fused-softmax"),
+        pytest.param(functools.partial(masked_fused_softmax, z_loss=0.01), id="fused-softmax-z-loss"),
         pytest.param(padded_dense_softmax, id="dense-softmax"),
         pytest.param(padded_dense_softmax_z_loss, id="dense-softmax-z-loss"),
-        pytest.param(padded_fused_sigmoid, id="fused-sigmoid"),
+        pytest.param(masked_fused_sigmoid, id="fused-sigmoid"),
         pytest.param(padded_dense_sigmoid, id="dense-sigmoid"),
     ],
 )
@@ -1975,10 +1912,6 @@ def test_sigmoid_cross_entropy_is_each_rows_sum_averaged_over_the_rows(loss: Cal
         jm.sigmoid_cross_entropy(*jm.global_array((x[:, 0], np.ones(8, np.float32))))
 
 
-def layer_norm(x: jax.Array) -> jax.Array:
-    return jm.LayerNorm(x.shape[-1], dtype=jnp.float32, param_dtype=jnp.float32)(x)
-
-
 @cpu4
 def test_layernorm_matches_float64_at_a_large_mean() -> None:
     """LayerNorm of 8 rows of 64 unit normals plus 3e3, on one device and on four, is within 1e-3 of float64.
@@ -1990,7 +1923,7 @@ def test_layernorm_matches_float64_at_a_large_mean() -> None:
     want = (wide - wide.mean(axis=-1, keepdims=True)) / np.sqrt(wide.var(axis=-1, keepdims=True) + 1e-5)
     for shape in ((1, 1), (2, 2)):
         with jax.set_mesh(mesh(shape)):
-            np.testing.assert_allclose(jax.jit(layer_norm)(jm.global_array(x)), want, rtol=0, atol=1e-3)
+            np.testing.assert_allclose(jax.jit(lambda x: jm.LayerNorm(x.shape[-1])(x))(jm.global_array(x)), want, rtol=0, atol=1e-3)
 
 
 def batch_norm(x: jax.Array) -> tuple[jax.Array, jax.Array]:
@@ -2082,10 +2015,6 @@ def muon_direction() -> tuple[Convs, Convs]:
     return model, rule.direction(model, rule.init(model), 0)[0]
 
 
-def muon_vector() -> jm.Optimizer:
-    return jm.Optimizer(GPT(jax.random.key(0)), jm.Muon(jm.constant(0.02), wrt="blocks/.*/w|norm/scale"), jm.AdamW(jm.constant(3e-2), wrt=jm.Param))
-
-
 def conv_muon64(w: np.ndarray) -> np.ndarray:
     """One layer's conv weight (*kernel, in, out) after muon_step, in float64, from its matrix (out, in * kernel)."""
     m = np.moveaxis(w.astype(np.float64), -1, 0).reshape(w.shape[-1], -1)
@@ -2105,7 +2034,7 @@ def test_muon_takes_a_conv_weight_as_one_matrix_per_layer() -> None:
         weights, directions = map(jax.tree.leaves, jax.jit(muon_direction)())
         assert [jax.typeof(d).sharding.spec for d in directions] == [jax.typeof(w).sharding.spec for w in weights] == [jax.P(None, None, None, "fsdp"), jax.P(None, None, "fsdp", None)]
         with pytest.raises(ValueError, match=r"picks the vectors \['norm/scale'\]"):
-            jax.eval_shape(muon_vector)
+            jax.eval_shape(lambda: jm.Optimizer(GPT(jax.random.key(0)), jm.Muon(jm.constant(0.02), wrt="blocks/.*/w|norm/scale"), jm.AdamW(jm.constant(3e-2), wrt=jm.Param)))
     np.testing.assert_allclose(after.conv.w.value, conv_muon64(before.conv.w.value), rtol=0, atol=1e-5)
     for got, w in zip(after.stack.layers.w.value, before.stack.layers.w.value, strict=True):
         np.testing.assert_allclose(got, conv_muon64(w), rtol=0, atol=1e-5)
@@ -2113,11 +2042,7 @@ def test_muon_takes_a_conv_weight_as_one_matrix_per_layer() -> None:
 
 def nested(make: Callable[[jax.Array], jm.Block], n: int, key: jax.Array) -> jm.Stacked:
     """n jm.Stackeds of 2 layers each, inside one jm.Stacked."""
-
-    def pair(k: jax.Array) -> jm.Stacked:
-        return jm.Stacked(make, 2, k)
-
-    return jm.Stacked(pair, n, key)
+    return jm.Stacked(lambda k: jm.Stacked(make, 2, k), n, key)
 
 
 def layer(stack: Any, i: tuple[int, ...]) -> Any:
@@ -2201,11 +2126,6 @@ def test_attention_matches_plain_numpy(inputs: int, kv_heads: int) -> None:
     np.testing.assert_allclose(got, plain_attention(jax.device_get(attn), q, given[1 % inputs], given[-1]), rtol=0, atol=1e-5)
 
 
-def squared_attention(attn: jm.Attention, x: jax.Array) -> jax.Array:
-    """The sum of the squares of attn's causal self-attention of x."""
-    return jnp.sum(attn(x, is_causal=True) ** 2)
-
-
 @cpu4
 def test_head_major_weights_go_where_the_heads_of_the_activations_go() -> None:
     """A "bhtk" Attention compiles with no all-to-all under rules that give "act_heads" a mesh axis that the batch takes.
@@ -2217,7 +2137,7 @@ def test_head_major_weights_go_where_the_heads_of_the_activations_go() -> None:
     with jax.set_mesh(mesh((1, 2, 2), ("data", "fsdp", "tp"))), jm.rules(rules):
         attn = jax.jit(functools.partial(jm.Attention, DIM, jax.random.key(0), heads=HEADS, kv_heads=HEADS, head_dim=DIM // HEADS, impl=HeadMajor()))()
         x = jm.global_array(np.ones((BATCH, SEQ, DIM), np.float32))
-        text = str(jax.jit(jax.value_and_grad(squared_attention)).lower(attn, x).compile().as_text())
+        text = str(jax.jit(jax.value_and_grad(lambda attn, x: jnp.sum(attn(x, is_causal=True) ** 2))).lower(attn, x).compile().as_text())
     assert "all-to-all" not in text
 
 
