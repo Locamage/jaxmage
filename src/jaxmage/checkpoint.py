@@ -148,9 +148,8 @@ class Checkpoints:
             partial: Whether abstract may be part of the saved state, as {"model": jax.eval_shape(lambda: model)} for
                 a saved Optimizer's weights when fine-tuning. Leaves the checkpoint lacks come back as abstract's.
         """
-        target: Any = abstract
         with self._partial if partial else contextlib.nullcontext():
-            return cast(T, self.orbax.load(step, target))
+            return cast(T, self.orbax.load(step, cast(Any, abstract)))
 
     def data(self, step: int | None = None, into: ocp.StatefulCheckpointable | None = None) -> Any:
         """Returns the data saved with the latest checkpoint (or step's), or None if there is none.

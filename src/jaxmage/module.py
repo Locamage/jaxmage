@@ -52,11 +52,7 @@ class Module:
 
     def train(self, mode: bool = True) -> Self:
         """Returns a copy with training set to mode here and in every submodule that has it (Dropout, BatchNorm)."""
-
-        def visit(x: Any) -> Any:
-            return x.train(mode) if isinstance(x, Module) else x
-
-        out = jax.tree.map(visit, self, is_leaf=lambda x: isinstance(x, Module) and x is not self)
+        out = jax.tree.map(lambda x: x.train(mode) if isinstance(x, Module) else x, self, is_leaf=lambda x: isinstance(x, Module) and x is not self)
         return out.replace(training=mode) if hasattr(out, "training") else out
 
 
@@ -119,11 +115,7 @@ def split[T](tree: T, *filters: Filter) -> tuple[T, ...]:
 
 def merge[T](*trees: T) -> T:
     """The inverse of split: at each leaf, the first value that is not None."""
-
-    def first(*xs: Any) -> Any:
-        return next((x for x in xs if x is not None), None)
-
-    return jax.tree.map(first, *trees, is_leaf=lambda x: x is None or isinstance(x, Variable))
+    return jax.tree.map(lambda *xs: next((x for x in xs if x is not None), None), *trees, is_leaf=lambda x: x is None or isinstance(x, Variable))
 
 
 def count(tree: Any, where: Filter = Param) -> int:

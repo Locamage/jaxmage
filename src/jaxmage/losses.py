@@ -37,10 +37,7 @@ def softmax_loss(z: jt.Float[jt.Array, "*rows vocab"], hot: jt.Bool[jt.Array, "*
 
 
 def sigmoid_loss(z: jt.Float[jt.Array, "*rows cols"], hot: jt.Bool[jt.Array, "*rows cols"]) -> tuple[jt.Array, jt.Array]:
-    """Returns each row's sum of softplus(-z) at the target hot and softplus(z) elsewhere, and its gradient to z.
-
-    Both are accurate at any logit.
-    """
+    """Returns each row's sum of softplus(-z) at the target hot and softplus(z) elsewhere, and its gradient to z, both accurate at any logit."""
     away = jnp.where(hot, -z, z)
     return jnp.sum(jax.nn.softplus(away), axis=-1), jnp.where(hot, -1.0, 1.0) * jax.nn.sigmoid(away)
 
@@ -86,8 +83,9 @@ def _fused_forward(
     of these dots: then the dot computes the masked chunk again as it reads it, and gets a smaller tiling than on a
     stored operand.
     """
-    given, vocab, mesh = jax.typeof(x).sharding.spec, sharding.feature_axes(x, w), jax.typeof(x).sharding.mesh
+    given, mesh = jax.typeof(x).sharding.spec, jax.typeof(x).sharding.mesh
     n, rows = x.shape[0], sharding.mesh_axes(given[:-1])
+    vocab = tuple(a for a in sharding.mesh_axes(jax.typeof(w).sharding.spec[:1]) if a not in rows) or None
     for a in mesh.explicit_axes:
         if a not in rows + (vocab or ()) and n % (mesh.shape[a] * math.prod(mesh.shape[r] for r in rows)) == 0:
             rows += (a,)
@@ -156,8 +154,7 @@ def _fused(
     fn, row_values, col_values = (None, None, None) if exclude is None else exclude
     row_values = jax.tree.map(lambda a: jnp.reshape(a, (-1, *a.shape[len(shape) :])), row_values)
 
-    def forward(x: jt.Array, w: jt.Array, b: jt.Array | None, y: jt.Array, m: jt.Array, rv: Any, cv: Any) -> Any:
-        return _fused_forward(x, w, b, y, m, rv, cv, fn, row_loss, chunk, classes, correct)
+    forward = functools.partial(_fused_forward, exclude=fn, row_loss=row_loss, chunk=chunk, classes=classes, correct=correct)
 
     @jax.custom_vjp
     def run(x: jt.Array, w: jt.Array, b: jt.Array | None, y: jt.Array, m: jt.Array, rv: Any, cv: Any) -> tuple[jt.Array, jt.Array | None]:
