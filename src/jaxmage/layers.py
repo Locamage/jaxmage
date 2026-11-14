@@ -483,17 +483,11 @@ class Block(module.Module):
 
 
 def gather_weights[T](tree: T) -> T:
-    """Returns tree inside a shard_map, with each Variable gathered as Stacked gathers it outside one.
+    """Returns tree inside a shard_map, each Variable gathered as Stacked gathers it outside one, named "weights" if it moves.
 
-    A layer that runs in a shard_map and is stacked by Stacked(gather=False) calls it on itself first, under the rules
-    that place its weights. Its backward then reduce-scatters each weight's gradient, where a gather before the
-    shard_map all-reduces the whole gradient and slices it.
-
-    Args:
-        tree (T): The layer, whose Variables hold this device's shards where the rules place them.
-
-    Returns:
-        T: tree with each Variable that the rules split over the batch's mesh axes all-gathered over them, named "weights".
+    tree's Variables hold this device's shards where the rules place them. A layer stacked by Stacked(gather=False)
+    calls it on itself first, under the rules that place its weights. Its backward then reduce-scatters each weight's
+    gradient, where a gather before the shard_map all-reduces the whole gradient and slices it.
     """
 
     def leaf(v: Any) -> Any:

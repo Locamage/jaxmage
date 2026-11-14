@@ -72,17 +72,10 @@ class Splash:
         if mask is not None:
             raise NotImplementedError("splash attention takes is_causal and segment_ids, not mask")
         n, m = q.shape[2], k.shape[2]
+        bq, bkv = math.gcd(n, 1024), math.gcd(m, 1024)
         layout = splash_attention.QKVLayout.HEAD_DIM_MINOR if q.shape[3] % 128 == 0 else splash_attention.QKVLayout.SEQ_MINOR
         blocks = self.blocks or splash_attention.BlockSizes(
-            block_q=math.gcd(n, 1024),
-            block_kv=math.gcd(m, 1024),
-            block_q_dkv=math.gcd(n, 1024),
-            block_kv_dkv=math.gcd(m, 1024),
-            block_kv_dkv_compute=math.gcd(m, 512),
-            use_fused_bwd_kernel=True,
-            q_layout=layout,
-            k_layout=layout,
-            v_layout=layout,
+            block_q=bq, block_kv=bkv, block_q_dkv=bq, block_kv_dkv=bkv, block_kv_dkv_compute=math.gcd(m, 512), use_fused_bwd_kernel=True, q_layout=layout, k_layout=layout, v_layout=layout
         )
         head = splash_attention.CausalMask((n, m)) if is_causal else splash_attention.FullMask((n, m))
         kernel: Any = splash_attention.make_splash_mha(splash_attention.MultiHeadMask([head] * q.shape[1]), block_sizes=blocks, head_shards=1, q_seq_shards=1, interpret=self.interpret)

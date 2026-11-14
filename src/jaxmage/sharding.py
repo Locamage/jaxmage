@@ -54,12 +54,6 @@ def mesh_axes(spec: jax.P | tuple[Any, ...]) -> tuple[str, ...]:
     return tuple(jax.tree.leaves(tuple(spec)))
 
 
-def feature_axes(x: jt.Array, w: jt.Array) -> tuple[str, ...] | None:
-    """Returns the mesh axes of w's major axis that x's rows do not use: those that split the features of x w^T."""
-    rows = mesh_axes(jax.typeof(x).sharding.spec[:-1])
-    return tuple(a for a in mesh_axes(jax.typeof(w).sharding.spec[:1]) if a not in rows) or None
-
-
 def global_array(rows: jt.PyTree, spec: jax.P = jax.P(("data", "fsdp"))) -> Any:
     """Returns the global arrays of this process's rows, split by spec over the mesh of jax.set_mesh."""
     return jax.tree.map(lambda r: jax.make_array_from_process_local_data(spec, r), rows)

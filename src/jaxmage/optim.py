@@ -213,11 +213,7 @@ def grad_norm(grads: jt.PyTree) -> jt.Float[jt.Array, ""]:
 def _clip[T: jt.PyTree](grads: T, total: jt.Float[jt.Array, ""], max_norm: float) -> T:
     """Returns the floating grads scaled by min(1, max_norm / total)."""
     scale = jnp.minimum(1.0, max_norm / jnp.where(total == 0.0, 1.0, total))
-
-    def scaled(g: jt.Array) -> jt.Array:
-        return (g * scale).astype(g.dtype) if jnp.issubdtype(g.dtype, jnp.inexact) else g
-
-    return jax.tree.map(scaled, grads)
+    return jax.tree.map(lambda g: (g * scale).astype(g.dtype) if jnp.issubdtype(g.dtype, jnp.inexact) else g, grads)
 
 
 @jax.named_scope("clip_grad_norm")
@@ -299,9 +295,6 @@ def spectral_scale(fan_in: int, fan_out: int) -> float:
 class ConsistentRMS:
     """A Muon lr_scale giving updates of root mean square rms: rms * sqrt(max(fan_in, fan_out)) (Liu et al., 2025).
 
-    A frozen dataclass, so equal ones are equal, and a train state built in another trace reuses the compiled
-    step, where a lambda would not.
-
     Attributes:
         rms: The updates' root mean square, as 0.2 to match AdamW's.
     """
@@ -328,9 +321,7 @@ class Muon(Rule):
         bias_correction: The mean momentum m = mu m + (1 - mu) g, debiased as in optax's scale_by_muon, rather than
             the sum m = mu m + g.
         dtype: The dtype of Newton-Schulz. bfloat16 is faster and less accurate.
-        chunk: The most matrices per device per matmul of Newton-Schulz, or None for all. A bigger chunk runs
-            fewer, larger matmuls but holds more intermediates: on TPU, 1 keeps them in on-chip memory, and on GPU,
-            None runs fastest.
+        chunk: newton_schulz's chunk: the most matrices per device per matmul, or None for all.
 
     Raises:
         ValueError: wrt picks a vector or a scalar.
