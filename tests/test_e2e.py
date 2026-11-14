@@ -26,7 +26,7 @@ import optax
 import pytest
 
 import jaxmage as jm
-from jaxmage import losses
+from jaxmage import losses, module
 
 VOCAB, DIM, DEPTH, HEADS, SEQ, BATCH, STEPS = 64, 32, 2, 4, 16, 8, 32
 cpu4 = pytest.mark.skipif(jax.device_count() < 4 or jax.default_backend() != "cpu", reason="needs 4 CPU devices")
@@ -83,7 +83,7 @@ class GPT(jm.Module):
             dtype=dtype,
             param_dtype=jnp.float32,
         )
-        self.blocks = jax.tree.map(layered, jax.vmap(make)(jax.random.split(k2, DEPTH)), is_leaf=jm.module.is_variable) if stack is None else stack(make, DEPTH, k2)
+        self.blocks = jax.tree.map(layered, jax.vmap(make)(jax.random.split(k2, DEPTH)), is_leaf=module.is_variable) if stack is None else stack(make, DEPTH, k2)
         self.norm = jm.RMSNorm(dim, dtype=dtype, param_dtype=jnp.float32)
 
     def __call__(self, ids: jax.Array, mask: jax.Array | None = None, segment_ids: jax.Array | None = None, positions: jax.Array | None = None) -> jax.Array:
@@ -662,7 +662,7 @@ def test_state_made_again_runs_on_the_step_compiled_ahead() -> None:
 
 def norms(opt: jm.Optimizer, where: jm.Filter) -> np.ndarray:
     """The norm of each Param that where picks, one per layer of a leading "layers" axis."""
-    leaves = jax.tree.leaves(jm.split(opt.model, where)[0], is_leaf=jm.module.is_variable)
+    leaves = jax.tree.leaves(jm.split(opt.model, where)[0], is_leaf=module.is_variable)
     return np.concatenate([np.ravel(jm.optim._norm(w.value, jm.optim._layers(w))) for w in leaves])
 
 
@@ -2075,7 +2075,7 @@ def nested(make: Callable[[jax.Array], jm.Block], n: int, key: jax.Array) -> jm.
 
 def layer(stack: Any, i: tuple[int, ...]) -> Any:
     """Layer i of a stack's layers, or of their grads, as one made alone: without the "layers" axes."""
-    return jax.tree.map(lambda x: x.replace(value=x.value[i], axes=x.axes[len(i) :]), stack, is_leaf=jm.module.is_variable)
+    return jax.tree.map(lambda x: x.replace(value=x.value[i], axes=x.axes[len(i) :]), stack, is_leaf=module.is_variable)
 
 
 def stacked_and_looped(stack: Any, shape: tuple[int, ...], batch: jax.Array) -> tuple[jm.Block, list[jm.Block]]:
