@@ -423,6 +423,22 @@ def test_checkpoints_saved_with_keep_stay_for_good() -> None:
     assert (first, second, third, epoch) == (["3", "7", "9", "10"], ["3", "7", "11", "12"], ["3", "7", "12", "14"], {"epoch": 3})
 
 
+def test_checkpoints_with_no_interval_save_only_on_force_or_keep() -> None:
+    """With every=None, a save writes only on force or keep: steps 1 to 4 without them, then 5 on force and 6 on keep."""
+    tree = {"w": jnp.arange(4.0)}
+    with tempfile.TemporaryDirectory() as d:
+        ck = jm.Checkpoints(d, every=None, max_to_keep=2)
+        for step in range(1, 5):
+            ck.save(step, tree)
+        ck.orbax.wait()
+        none = os.listdir(d)
+        ck.save(5, tree, force=True)
+        ck.save(6, tree, keep=True)
+        ck.close()
+        saved = sorted(os.listdir(d), key=int)
+    assert (none, saved) == ([], ["5", "6"])
+
+
 @jax.jit(donate_argnums=0)
 def accumulated_step(opt: jm.Optimizer, tokens: jax.Array) -> tuple[jm.Optimizer, jax.Array]:
     def value_and_grad(m: GPT, t: jax.Array) -> tuple[jax.Array, Any]:

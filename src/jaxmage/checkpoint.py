@@ -71,7 +71,9 @@ class Checkpoints:
     Args:
         directory: An absolute path or a gs:// URL.
         every: Save every `every` steps and at a preemption; each process decides alone (see docs/performance.md
-            for why there is no time-based interval).
+            for why there is no time-based interval). None saves only at a preemption and on save's force or keep,
+            as for saves at points that the caller picks, such as fractions of the examples seen. Then give the same
+            force and keep on every process.
         max_to_keep: How many of the latest checkpoints stay, next to those kept for good: by keep_every, or by
             save's keep=True.
         keep_every: Also keep for good the checkpoints of steps that are multiples of this, or None for none.
@@ -90,7 +92,7 @@ class Checkpoints:
     def __init__(
         self,
         directory: str,
-        every: int,
+        every: int | None,
         *,
         max_to_keep: int = 1,
         keep_every: int | None = None,
@@ -99,7 +101,8 @@ class Checkpoints:
         context: ocp.Context | None = None,
     ) -> None:
         decisions, preservation = ocp.training.save_decision_policies, ocp.training.preservation_policies
-        when: Any = decisions.AnySavePolicy([decisions.FixedIntervalPolicy(every), decisions.PreemptionCheckpointingPolicy()])
+        interval = [] if every is None else [decisions.FixedIntervalPolicy(every)]
+        when: Any = decisions.AnySavePolicy([*interval, decisions.PreemptionCheckpointingPolicy()])
         policies: list[Any] = [preservation.LatestN(max_to_keep), Kept()] + ([] if keep_every is None else [preservation.EveryNSteps(keep_every)])
         keep: Any = preservation.AnyPreservationPolicy(policies)
         names = None if step_digits is None else ocp.path.step.standard_name_format(step_format_fixed_length=step_digits)
@@ -118,7 +121,7 @@ class Checkpoints:
         return None if step is None and self.latest is None else self.orbax.metadata(step)
 
     def save(self, step: int, tree: Any, *, data: Json | ocp.StatefulCheckpointable = None, metadata: dict[str, Json] | None = None, force: bool = False, keep: bool = False) -> None:
-        """Saves tree asynchronously every `every` steps and at a preemption, or now on force or keep.
+        """Saves tree asynchronously every `every` steps (if not None) and at a preemption, or now on force or keep.
 
         Args:
             step: The step.

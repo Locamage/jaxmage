@@ -354,10 +354,11 @@ ckpt.close()
 latest checkpoint into an abstract tree, as `jax.eval_shape(init)` makes under your mesh, shaped, typed and
 placed like a fresh state, so the compiled step is reused; `latest` is None before the first checkpoint.
 Saves happen every `every` steps, plus at a preemption (pick `every` from your step time: there is no
-time-based interval, see [docs/performance.md](docs/performance.md)), or now with `force=True`; the
-`max_to_keep` latest stay, and those at multiples of `keep_every` stay for good. `save(..., keep=True)` saves
-now and keeps that checkpoint for good too, as at the end of an epoch or at an evaluation: a job that opens the
-run again does not delete it. A later save of the same step without `keep` replaces it, and its mark with it.
+time-based interval, see [docs/performance.md](docs/performance.md)), or now with `force=True`. With
+`every=None`, only a preemption, `force` and `keep` save, so you pick each save yourself. The `max_to_keep`
+latest stay, and those at multiples of `keep_every` stay for good. `save(..., keep=True)` saves now and keeps
+that checkpoint for good too, as at the end of an epoch or at an evaluation: a job that opens the run again does
+not delete it. A later save of the same step without `keep` replaces it, and its mark with it.
 `ckpt.orbax.should_save(step)` says ahead of time whether a `save` without `force` or `keep` will save, so you
 can validate first, and `ckpt.orbax.wait()` blocks until the saves are committed. `close()` commits the saves in
 flight: call it when training ends. As with Orbax's own `Checkpointer`, a process that exits without it, after
