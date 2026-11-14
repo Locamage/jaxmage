@@ -960,6 +960,53 @@ def test_stacked_matches_manual_scan() -> None:
     assert loops["unrolled"] < loops["rolled"], loops
 
 
+class Residual(jm.Module):
+    """A residual MLP, run as one global program or, with local, in a shard_map over the batch that gathers its weights."""
+
+    up: jm.Linear
+    down: jm.Linear
+    local: bool = jax.tree.static()
+
+    def __init__(self, key: jax.Array, local: bool) -> None:
+        up, down = jax.random.split(key)
+        self.up, self.down = jm.Linear(DIM, 4 * DIM, up, axes=("embed", "mlp")), jm.Linear(4 * DIM, DIM, down, axes=("mlp", "embed"))
+        self.local = local
+
+    def __call__(self, x: jax.Array) -> jax.Array:
+        if not self.local:
+            return x + self.down(jax.nn.gelu(self.up(x)))
+
+        @jax.shard_map(out_specs=jax.P(("data", "fsdp")), check_vma=False)
+        def run(layer: Residual, x: jax.Array) -> jax.Array:
+            layer = jm.gather_weights(layer)
+            with jm.rules(jm.REPLICATED):
+                return x + layer.down(jax.nn.gelu(layer.up(x)))
+
+        return run(self, x)
+
+
+@cpu4
+def test_stacked_layers_that_gather_their_own_weights_reduce_scatter_their_gradients() -> None:
+    """A Stacked of shard_map layers that call gather_weights, with gather=False, has the gradients of the global layers.
+
+    On a (data, fsdp) mesh under FSDP, its backward reduce-scatters each split weight's gradient over fsdp and all-reduces
+    only the shards over data, where the global layers all-reduce the whole gradients.
+    """
+    x = jax.random.normal(jax.random.key(1), (BATCH, SEQ, DIM))
+    grads, texts = {}, {}
+    with jax.set_mesh(mesh()):
+        for local in (False, True):
+            stack = jax.jit(lambda: jm.Stacked(lambda key: Residual(key, local), DEPTH, jax.random.key(0), gather=not local))()
+            grad = jax.jit(jax.grad(lambda m, x: jnp.mean(jnp.square(m(x)))))
+            xs = jax.reshard(x, jax.P(("data", "fsdp")))
+            grads[local], texts[local] = grad(stack, xs), grad.lower(stack, xs).compile().as_text()
+    for a, b in zip(jax.tree.leaves(grads[True]), jax.tree.leaves(grads[False]), strict=True):
+        np.testing.assert_allclose(jax.device_get(a), jax.device_get(b), rtol=0, atol=ATOL)
+    whole = rf"= \(?[^=]*f32\[({4 * DIM},{DIM}|{DIM},{4 * DIM})\][^=]* all-reduce\("
+    reduced = {local: [line for line in text.splitlines() if re.search(whole, line)] for local, text in texts.items()}
+    assert reduced[False] and not reduced[True] and "reduce-scatter(" in texts[True], reduced
+
+
 class Counted(jm.Module):
     """A Linear and an integer leaf, as a step counter, whose grad is a float0."""
 

@@ -482,13 +482,42 @@ class Block(module.Module):
         return x + self.mlp(self.norm2(x))
 
 
+def gather_weights[T](tree: T) -> T:
+    """Returns tree inside a shard_map, with each Variable gathered as Stacked gathers it outside one.
+
+    A layer that runs in a shard_map and is stacked by Stacked(gather=False) calls it on itself first, under the rules
+    that place its weights. Its backward then reduce-scatters each weight's gradient, where a gather before the
+    shard_map all-reduces the whole gradient and slices it.
+
+    Args:
+        tree (T): The layer, whose Variables hold this device's shards where the rules place them.
+
+    Returns:
+        T: tree with each Variable that the rules split over the batch's mesh axes all-gathered over them, named "weights".
+    """
+
+    def leaf(v: Any) -> Any:
+        if not isinstance(v, module.Variable):
+            return v
+        names, value = v.axes[len(v.axes) - v.value.ndim :], v.value
+        for i, (held, want) in enumerate(zip(sharding.logical(names), sharding.logical(("batch", *names))[1:], strict=True)):
+            held, want = sharding.mesh_axes((held,)), sharding.mesh_axes((want,))
+            moved = tuple(a for a in held if a not in want)
+            assert held[len(held) - len(moved) :] == moved, f"the gathered mesh axes {moved} must be the minor axes of {held}"
+            value = jax.lax.all_gather(value, moved, axis=i, tiled=True) if moved else value
+        return v if value is v.value else v.replace(value=ad_checkpoint.checkpoint_name(value, "weights"))
+
+    return jax.tree.map(leaf, tree, is_leaf=module.is_variable)
+
+
 class Stacked[L: Callable[..., jt.Array]](module.Module):
     """n layers from make(key), stacked on a leading axis and run in a lax.scan.
 
     Every Variable's leading axis is named "layers", for rules and for Muon and Hyperball, which step each layer alone.
     Each layer's weights move once in its step to where the rules place their axes beside the batch (FSDP's "fsdp"
-    is gathered, tensor parallelism's "tp" is kept), and those that move are named "weights". A call's key is split
-    into one key per layer, passed to each as key (as for dropout); its other arguments go to every layer.
+    is gathered, tensor parallelism's "tp" is kept), and those that move are named "weights", unless gather is False.
+    A call's key is split into one key per layer, passed to each as key (as for dropout); its other arguments go to
+    every layer.
 
     Attributes:
         remat: The names of the values each layer's backward keeps ("qkv", "context", "out_proj", "mlp_up",
@@ -498,12 +527,15 @@ class Stacked[L: Callable[..., jt.Array]](module.Module):
             gather again.
         unroll: lax.scan's unroll, held as an int (True as n, False as 1) since jit caches compare True == 1.
             Unrolled runs faster on GPU and TPU; rolled compiles faster.
+        gather: False passes each layer its weights as stored, for a layer that runs in a shard_map and gathers them
+            itself with gather_weights, so that its backward reduce-scatters their gradients.
     """
 
     layers: L
     n: int = jax.tree.static()
     remat: tuple[str, ...] | None = jax.tree.static()
     unroll: int = jax.tree.static()
+    gather: bool = jax.tree.static()
 
     def __init__(
         self,
@@ -513,17 +545,18 @@ class Stacked[L: Callable[..., jt.Array]](module.Module):
         *,
         remat: tuple[str, ...] | None = None,
         unroll: int | bool = 1,
+        gather: bool = True,
     ) -> None:
         def stacked(x: Any) -> Any:
             return x.replace(axes=("layers", *(x.axes or (None,) * (x.value.ndim - 1)))) if isinstance(x, module.Variable) else x
 
         self.layers = jax.tree.map(stacked, jax.lax.map(make, jax.random.split(key, n)), is_leaf=module.is_variable)
-        self.n, self.remat = n, remat
+        self.n, self.remat, self.gather = n, remat, gather
         self.unroll = (n if unroll else 1) if isinstance(unroll, bool) else unroll
 
     @jax.named_scope("Stacked")
     def __call__(self, x: jt.Array, *args: Any, key: jt.Key[jt.Array, ""] | None = None, **kwargs: Any) -> jt.Array:
-        def gather(v: Any) -> Any:
+        def move(v: Any) -> Any:
             """Returns the Variable v where the rules place its value's axes beside the batch, named "weights" if it moves."""
             if not isinstance(v, module.Variable):
                 return v
@@ -533,7 +566,7 @@ class Stacked[L: Callable[..., jt.Array]](module.Module):
             return v.replace(value=ad_checkpoint.checkpoint_name(jax.reshard(v.value, want), "weights"))
 
         def step(h: jt.Array, xs: tuple[L, jt.Key[jt.Array, ""] | None]) -> tuple[jt.Array, None]:
-            layer, k = jax.tree.map(gather, xs[0], is_leaf=module.is_variable), xs[1]
+            layer, k = jax.tree.map(move, xs[0], is_leaf=module.is_variable) if self.gather else xs[0], xs[1]
             return (layer(h, *args, **kwargs) if k is None else layer(h, *args, key=k, **kwargs)), None
 
         run = step if self.remat is None else jax.checkpoint(step, policy=jax.checkpoint_policies.save_only_these_names(*self.remat), prevent_cse=self.unroll != 1)
