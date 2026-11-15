@@ -5,6 +5,7 @@ import time
 from typing import Any, Protocol
 
 import jax
+import numpy as np
 
 from jaxmage import optim
 
@@ -51,7 +52,7 @@ class Logger:
             step: The step.
             metrics: Scalars, read lag calls later.
             position: Where to read the host schedules instead of at step, as given to Optimizer.update: a number or a
-                scalar on the accelerator, read lag calls later too.
+                scalar on the accelerator, read lag calls later too. It reads an int as an int and a float as a float.
             **host: More host schedules, for this step only.
         """
         self._queue.append((step, metrics, self._host | host, time.perf_counter(), position))
@@ -69,7 +70,7 @@ class Logger:
         if not self._sinks:
             return
         vals = jax.tree.map(float, metrics)
-        where = step if position is None else float(position)
+        where = step if position is None else np.asarray(position).item()
         vals |= {k: float(v.np(where)) for k, v in host.items()}
         if self._last is not None and step > self._last[0]:
             vals["step_time"] = (at - self._last[1]) / (step - self._last[0])

@@ -1102,16 +1102,20 @@ def test_logger_records_training() -> None:
 def test_logger_reads_its_schedules_at_the_position() -> None:
     """Given a position, as Optimizer.update takes it, the Logger logs each host schedule at it, and else at the step.
 
-    The positions are scalars on the devices, 100 tokens per step, and the last call gives none.
+    The positions are int32 scalars on the devices, 100 tokens per step, Python ints and floats, and the last call
+    gives none. A schedule that indexes a table by its position (listed) reads an int position as an int.
     """
-    record, lr = Record(), jm.linear(start=1.0, end=0.0, steps=1000)
+    record, lr, table = Record(), jm.linear(start=1.0, end=0.0, steps=1000), listed(values=tuple(float(v) for v in range(1000)))
+    positions = [jnp.int32(100), jnp.int32(200), 300, 400, 512.5]
     with jax.set_mesh(mesh()):
         logger = jm.Logger(record, should_log=True, lr=lr)
-        for step in range(1, 6):
-            logger(step, {"loss": jnp.float32(step)}, position=jnp.int32(100 * step))
+        for step, position in enumerate(positions[:4], 1):
+            logger(step, {"loss": jnp.float32(step)}, position=position, row=table)
+        logger(5, {"loss": jnp.float32(5.0)}, position=positions[4])
         logger(6, {"loss": jnp.float32(6.0)})
         logger.close()
-    assert [v["lr"] for v in record.logged] == [float(lr.np(100 * s)) for s in range(1, 6)] + [float(lr.np(6))]
+    assert [v["lr"] for v in record.logged] == [float(lr.np(p)) for p in (100, 200, 300, 400, 512.5, 6)]
+    assert [v["row"] for v in record.logged[:4]] == [100.0, 200.0, 300.0, 400.0] and "row" not in record.logged[4]
 
 
 class Vision(jm.Module):
