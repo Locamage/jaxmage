@@ -159,17 +159,17 @@ Loss = Callable[[Any, jax.Array, jax.Array], jax.Array]
 
 
 class SegmentedKV(jm.Attention):
-    """Attention called with q and a copy of it as k, each side given its segment ids: cross-attention."""
+    """Attention called with q and a copy of it as k, each side given its segment ids and rope tables: cross-attention."""
 
-    def __call__(self, q: jax.Array, k: Any = None, v: Any = None, *, segment_ids: Any = None, **kwargs: Any) -> jax.Array:
-        return super().__call__(q, q + 0, segment_ids=segment_ids, kv_segment_ids=segment_ids, **kwargs)
+    def __call__(self, q: jax.Array, k: Any = None, v: Any = None, *, segment_ids: Any = None, rope: Any = None, **kwargs: Any) -> jax.Array:
+        return super().__call__(q, q + 0, segment_ids=segment_ids, kv_segment_ids=segment_ids, rope=rope, kv_rope=rope, **kwargs)
 
 
 class ReshardedKV(jm.Attention):
     """Attention given k as a copy of q split over the batch the other way round, so each device holds other rows'."""
 
-    def __call__(self, q: jax.Array, k: Any = None, v: Any = None, **kwargs: Any) -> jax.Array:
-        return super().__call__(q, jax.reshard(q, jax.P(("fsdp", "data"))), **kwargs)
+    def __call__(self, q: jax.Array, k: Any = None, v: Any = None, *, rope: Any = None, **kwargs: Any) -> jax.Array:
+        return super().__call__(q, jax.reshard(q, jax.P(("fsdp", "data"))), rope=rope, kv_rope=rope, **kwargs)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -754,7 +754,7 @@ def trained(case: Run) -> tuple[np.ndarray, jm.Optimizer]:
         return train(jax.jit(case.state)(), case.data(), case.loss)
 
 
-GQA = functools.partial(init, attn=functools.partial(jm.Attention, qk_norm=True, bias=True), kv_heads=2)
+GQA = functools.partial(init, attn=functools.partial(jm.Attention, qk_norm=jm.RMSNorm, bias=True), kv_heads=2)
 CASES = [
     pytest.param(Run(loss=fused, shape=(1, 1)), Run(loss=plain, shape=(1, 1)), ATOL, id="fused-loss-as-plain-jax-on-1-device"),
     pytest.param(Run(loss=chunked, shape=(1, 1)), Run(loss=plain, shape=(1, 1)), ATOL, id="chunked-loss-as-plain-jax-on-1-device"),
@@ -1096,6 +1096,22 @@ def test_logger_records_training() -> None:
     np.testing.assert_allclose([v["loss"] for v in record.logged], losses)
     assert_learns(losses)
     np.testing.assert_allclose([v["lr"] for v in record.logged], [float(lr.np(s)) for s in range(1, STEPS + 1)])
+
+
+@cpu4
+def test_logger_reads_its_schedules_at_the_position() -> None:
+    """Given a position, as Optimizer.update takes it, the Logger logs each host schedule at it, and else at the step.
+
+    The positions are scalars on the devices, 100 tokens per step, and the last call gives none.
+    """
+    record, lr = Record(), jm.linear(start=1.0, end=0.0, steps=1000)
+    with jax.set_mesh(mesh()):
+        logger = jm.Logger(record, should_log=True, lr=lr)
+        for step in range(1, 6):
+            logger(step, {"loss": jnp.float32(step)}, position=jnp.int32(100 * step))
+        logger(6, {"loss": jnp.float32(6.0)})
+        logger.close()
+    assert [v["lr"] for v in record.logged] == [float(lr.np(100 * s)) for s in range(1, 6)] + [float(lr.np(6))]
 
 
 class Vision(jm.Module):
@@ -1878,6 +1894,48 @@ def test_fused_sigmoid_takes_a_bias_and_excluded_pairs_and_gives_each_rows_corre
     assert correct[0, 0] and not correct[0, 1] and not correct[0, 5] and not correct[1, 0] and not correct[1, 1] and not correct[1, 2]
 
 
+def excluded_softmax(xw: tuple[jax.Array, jax.Array], t: jax.Array, values: dict[str, Any]) -> tuple[jax.Array, jax.Array]:
+    """The fused softmax loss of 12 classes of 16 rows, in chunks of 5 rows, without excluded's pairs, and correct."""
+    return jm.cross_entropy(xw[0], t, xw[1], chunk=5, classes=12, exclude=(excluded, values["rows"], values["cols"]), return_correct=True)
+
+
+def dense_excluded_softmax(xw: tuple[jax.Array, jax.Array], t: jax.Array, drop: jax.Array) -> jax.Array:
+    """The softmax loss from the logits x w^T, with -inf where drop and 12 classes: excluded_softmax's reference."""
+    z = padded_logits(xw)
+    return jm.cross_entropy(jnp.where(jax.reshard(drop, jax.typeof(z).sharding.spec), -jnp.inf, z), t, classes=12)
+
+
+@cpu4
+@pytest.mark.parametrize("rules", [jm.DP, jm.FSDP, jm.TP, jm.TP_VOCAB], ids=["dp", "fsdp", "tp", "tp-vocab"])
+def test_fused_softmax_takes_excluded_pairs_and_gives_each_rows_correct(rules: jm.Rules) -> None:
+    """The fused softmax loss with excluded pairs matches the loss from the logits with -inf at those pairs.
+
+    4 sequences of 6 rows of 8 features on a (data, fsdp, tp) mesh, and a weight of 12 classes padded to 16 rows. Each
+    row excludes the other columns of its label's group, and column 7, the label of no row, is not valid. One label
+    masks its row. The loss and its gradients to the features and to the weight are within 1e-5 (relative) or 1e-6 of
+    those from the logits, and correct, split as the rows, is the first largest logit that counts against float64.
+    Without weight, exclude raises.
+    """
+    r = np.random.default_rng(0)
+    x, w, t = r.standard_normal((4, 6, 8)).astype(np.float32), r.standard_normal((16, 8)).astype(np.float32), r.integers(0, 12, (4, 6)).astype(np.int32)
+    t[t == 7], t[0, 0] = 8, -100
+    valid, col = np.arange(16) != 7, np.arange(16)
+    drop = ((t[..., None] % 4 == col % 4) & (t[..., None] != col)) | ~valid
+    with jax.set_mesh(mesh((1, 2, 2), ("data", "fsdp", "tp"))), jm.rules(rules):
+        xw, labels = (jm.global_array(x, ROWS), jm.global_array(w, jm.logical(("vocab", "embed")))), jm.global_array(t)
+        values = {"rows": jm.global_array({"label": t, "drop": np.zeros((4, 6), bool)}), "cols": jm.global_array({"id": col, "valid": valid}, jax.P())}
+        (loss, correct), grads = jax.jit(jax.value_and_grad(excluded_softmax, has_aux=True))(xw, labels, values)
+        want, want_grads = jax.jit(jax.value_and_grad(dense_excluded_softmax))(xw, labels, jm.global_array(drop, ROWS))
+        assert jax.typeof(correct).sharding.spec == jax.P(("data", "fsdp"), None)
+        with pytest.raises(ValueError, match="need weight"):
+            jm.cross_entropy(padded_logits(xw), labels, exclude=(excluded, values["rows"], values["cols"]))
+    np.testing.assert_allclose(loss, want, rtol=1e-5)
+    for a, b in zip(jax.tree.leaves(grads), jax.tree.leaves(want_grads), strict=True):
+        np.testing.assert_allclose(a, b, rtol=1e-5, atol=1e-6)
+    z = np.where(drop | (col >= 12), -np.inf, x.astype(np.float64) @ w.T.astype(np.float64))
+    np.testing.assert_array_equal(correct, (np.argmax(z, axis=-1) == t) & (t >= 0))
+
+
 def row_masked_sigmoid(xw: tuple[jax.Array, jax.Array], t: jax.Array) -> jax.Array:
     """The sigmoid loss from the logits x w^T. A label below -1 masks its row, and a label of -1 is no positive."""
     z = jnp.dot(xw[0], xw[1].T, out_sharding=jax.typeof(xw[0]).sharding.spec)
@@ -1924,6 +1982,27 @@ def test_layernorm_matches_float64_at_a_large_mean() -> None:
     for shape in ((1, 1), (2, 2)):
         with jax.set_mesh(mesh(shape)):
             np.testing.assert_allclose(jax.jit(lambda x: jm.LayerNorm(x.shape[-1])(x))(jm.global_array(x)), want, rtol=0, atol=1e-3)
+
+
+@cpu4
+@pytest.mark.parametrize("norm", [jm.RMSNorm, jm.LayerNorm])
+def test_a_norm_without_scale_matches_a_scale_of_ones_and_has_no_param(norm: Callable[..., Any]) -> None:
+    """A norm with use_scale=False gives the bits of one with its scale of ones at init, and has no scale Param.
+
+    So does Attention, whose qk_norm makes the norms of its queries' and keys' heads without a scale: they have no
+    Param, and the output is that of qk_norm=jm.RMSNorm at init.
+    """
+    x = np.random.default_rng(0).standard_normal((BATCH, SEQ, DIM)).astype(np.float32)
+    free_norm = functools.partial(jm.RMSNorm, use_scale=False)
+    with jax.set_mesh(mesh()):
+        h = jm.global_array(x)
+        plain, free = norm(DIM), norm(DIM, use_scale=False)
+        attns = [jm.Attention(DIM, jax.random.key(0), heads=HEADS, kv_heads=HEADS, head_dim=DIM // HEADS, qk_norm=n) for n in (jm.RMSNorm, free_norm)]
+        got = [jax.device_get(jax.jit(f)(h)) for f in (plain, free, *attns)]
+    params = [jax.tree.leaves(jm.split(m, jm.Param)[0], is_leaf=module.is_variable) for m in (plain, free, attns[1].q_norm, attns[1].k_norm)]
+    assert free.scale is None and [len(p) for p in params] == [len(params[0]), len(params[0]) - 1, 0, 0]
+    np.testing.assert_array_equal(got[1], got[0])
+    np.testing.assert_array_equal(got[3], got[2])
 
 
 def batch_norm(x: jax.Array) -> tuple[jax.Array, jax.Array]:
@@ -2090,8 +2169,11 @@ def test_muon_and_hyperball_step_each_layer_of_a_stacked_as_a_loop_does(stack: A
     assert np.abs(stacked.norm1.scale.value - 1).max() > 1e-3
 
 
-def plain_attention(attn: jm.Attention, q: np.ndarray, k: np.ndarray, v: np.ndarray) -> np.ndarray:
-    """Multi-head attention in float64 numpy: q, k and v through their projections, softmax of the scaled scores, then out."""
+def plain_attention(attn: jm.Attention, q: np.ndarray, k: np.ndarray, v: np.ndarray, ropes: Sequence[Any] = ()) -> np.ndarray:
+    """Multi-head attention in float64 numpy: q, k and v through their projections, softmax of the scaled scores, then out.
+
+    Given ropes, the rope tables of q and of k, the heads of q and of k are rotated by them.
+    """
 
     def linear(lin: jm.Linear, x: np.ndarray) -> np.ndarray:
         assert lin.b is not None
@@ -2102,6 +2184,8 @@ def plain_attention(attn: jm.Attention, q: np.ndarray, k: np.ndarray, v: np.ndar
         return np.repeat(y, attn.heads // y.shape[2], axis=2)
 
     q, k, v = heads(attn.q, q), heads(attn.k, k), heads(attn.v, v)
+    if ropes:
+        q, k = rotated(q, ropes[0]), rotated(k, ropes[1])
     scores = np.einsum("bqhd,bkhd->bhqk", q, k) * attn.head_dim**-0.5
     weights = np.exp(scores - scores.max(axis=-1, keepdims=True))
     context = np.einsum("bhqk,bkhd->bqhd", weights / weights.sum(axis=-1, keepdims=True), v)
@@ -2124,6 +2208,54 @@ def test_attention_matches_plain_numpy(inputs: int, kv_heads: int) -> None:
         attn = jax.jit(functools.partial(jm.Attention, DIM, jax.random.key(0), heads=HEADS, kv_heads=kv_heads, head_dim=DIM // HEADS, bias=True))()
         got = jax.device_get(jax.jit(jm.Attention.__call__)(attn, *map(jm.global_array, given)))
     np.testing.assert_allclose(got, plain_attention(jax.device_get(attn), q, given[1 % inputs], given[-1]), rtol=0, atol=1e-5)
+
+
+class Softmax:
+    """Softmax attention in jnp, with no mask, in the layout "bhtk": q, k and v are (batch, heads, seq, head_dim)."""
+
+    layout: ClassVar[str] = "bhtk"
+
+    def __call__(self, q: jax.Array, k: jax.Array, v: jax.Array, mask: Any = None, segment_ids: Any = None, kv_segment_ids: Any = None, *, is_causal: bool, scale: float) -> jax.Array:
+        return jnp.einsum("bhqk,bhkd->bhqd", jax.nn.softmax(jnp.einsum("bhqd,bhkd->bhqk", q * scale, k)), v)
+
+
+def rotated(x: np.ndarray, rope: tuple[np.ndarray, np.ndarray]) -> np.ndarray:
+    """x (batch, seq, heads, head_dim) rotated by rope's tables, (seq, head_dim) or (batch, seq, head_dim), in f64."""
+    cos, sin = (np.asarray(r, np.float64)[..., None, :] for r in rope)
+    return x * cos + np.roll(x, x.shape[-1] // 2, axis=-1) * sin
+
+
+def roped_cross_attention(attn: jm.Attention, q: jax.Array, k: jax.Array, q_positions: jax.Array, k_positions: jax.Array) -> jax.Array:
+    """attn of q over k, with the rope tables of the queries' and of the keys' positions."""
+    return attn(q, k, rope=jm.rope_tables(q_positions, attn.head_dim), kv_rope=jm.rope_tables(k_positions, attn.head_dim))
+
+
+@cpu4
+@pytest.mark.parametrize("impl", [jm.attention.Xla(), Softmax()], ids=["bthk", "bhtk"])
+@pytest.mark.parametrize("per_row", [False, True], ids=["one-table", "a-table-per-row"])
+def test_cross_attention_rotates_the_queries_and_the_keys_by_their_own_positions(impl: jm.attention.Kernel, per_row: bool) -> None:
+    """Cross-attention with rope and kv_rope matches float64 numpy with each side rotated by its own positions.
+
+    4 queries sit after 16 keys, as in a decode step after a cache: the keys at positions 0 to 15 and the queries at
+    16 to 19, the same for every row, or shifted by an offset per row (tables of shape (batch, seq, head_dim)). Both
+    layouts of the heads take both shapes of table. Cross-attention with only rope raises, and so does a table whose
+    positions are not the queries'.
+    """
+    r = np.random.default_rng(0)
+    q, k = r.standard_normal((BATCH, 4, DIM)).astype(np.float32), r.standard_normal((BATCH, SEQ, DIM)).astype(np.float32)
+    shift = r.integers(0, 100, (BATCH, 1)) if per_row else 0
+    q_positions, k_positions = (np.asarray(shift + np.arange(a, b), np.int32) for a, b in ((SEQ, SEQ + 4), (0, SEQ)))
+    with jax.set_mesh(mesh()):
+        attn = jax.jit(functools.partial(jm.Attention, DIM, jax.random.key(0), heads=HEADS, kv_heads=HEADS, head_dim=DIM // HEADS, bias=True, impl=impl))()
+        spec = jax.P(("data", "fsdp")) if per_row else jax.P()
+        positions = jm.global_array(q_positions, spec), jm.global_array(k_positions, spec)
+        got = jax.device_get(jax.jit(roped_cross_attention)(attn, jm.global_array(q), jm.global_array(k), *positions))
+        tables = [jax.device_get(jm.rope_tables(p, attn.head_dim)) for p in positions]
+        with pytest.raises(ValueError, match="rope and kv_rope together"):
+            attn(jm.global_array(q), jm.global_array(k), rope=jm.rope_tables(positions[0], attn.head_dim))
+        with pytest.raises(ValueError, match="16 positions for a seq of 4"):
+            attn(jm.global_array(q), rope=jm.rope_tables(SEQ, attn.head_dim))
+    np.testing.assert_allclose(got, plain_attention(jax.device_get(attn), q, k, k, tables), rtol=0, atol=1e-5)
 
 
 @cpu4

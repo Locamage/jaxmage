@@ -155,41 +155,46 @@ class LayerNorm(module.Module):
     """y = (x - mean) / sqrt(var + eps) * scale + bias, over the last axis, in float32.
 
     var is the mean of (x - mean)^2, which stays accurate when the mean is large, where E[x^2] - mean^2 does not.
+    With use_scale=False there is no scale (and no Param for it), as for an optimizer that keeps norms fixed.
     """
 
-    scale: module.Param
+    scale: module.Param | None
     bias: module.Param | None
     eps: float = jax.tree.static()
     dtype: jax.typing.DTypeLike = jax.tree.static()
 
-    def __init__(self, dim: int, *, eps: float = 1e-5, bias: bool = True, dtype: jax.typing.DTypeLike = jnp.float32, param_dtype: jax.typing.DTypeLike = jnp.float32) -> None:
-        self.scale = module.Param(jnp.ones(dim, param_dtype))
+    def __init__(self, dim: int, *, eps: float = 1e-5, use_scale: bool = True, bias: bool = True, dtype: jax.typing.DTypeLike = jnp.float32, param_dtype: jax.typing.DTypeLike = jnp.float32) -> None:
+        self.scale = module.Param(jnp.ones(dim, param_dtype)) if use_scale else None
         self.bias = module.Param(jnp.zeros(dim, param_dtype)) if bias else None
         self.eps, self.dtype = eps, dtype
 
     @jax.named_scope("LayerNorm")
     def __call__(self, x: jt.Float[jt.Array, "*batch dim"]) -> jt.Float[jt.Array, "*batch dim"]:
         xf = x.astype(jnp.float32)
-        y = jax.nn.standardize(xf, axis=-1, variance=jnp.var(xf, axis=-1, keepdims=True), epsilon=self.eps) * self.scale.value
+        y = jax.nn.standardize(xf, axis=-1, variance=jnp.var(xf, axis=-1, keepdims=True), epsilon=self.eps)
+        y = y if self.scale is None else y * self.scale.value
         y = y if self.bias is None else y + self.bias.value
         return y.astype(self.dtype)
 
 
 class RMSNorm(module.Module):
-    """y = x / sqrt(mean(x * x) + eps) * scale, over the last axis, in float32."""
+    """y = x / sqrt(mean(x * x) + eps) * scale, over the last axis, in float32.
 
-    scale: module.Param
+    With use_scale=False there is no scale (and no Param for it), as for an optimizer that keeps norms fixed.
+    """
+
+    scale: module.Param | None
     eps: float = jax.tree.static()
     dtype: jax.typing.DTypeLike = jax.tree.static()
 
-    def __init__(self, dim: int, *, eps: float = 1e-6, dtype: jax.typing.DTypeLike = jnp.float32, param_dtype: jax.typing.DTypeLike = jnp.float32) -> None:
-        self.scale, self.eps, self.dtype = module.Param(jnp.ones(dim, param_dtype)), eps, dtype
+    def __init__(self, dim: int, *, eps: float = 1e-6, use_scale: bool = True, dtype: jax.typing.DTypeLike = jnp.float32, param_dtype: jax.typing.DTypeLike = jnp.float32) -> None:
+        self.scale, self.eps, self.dtype = module.Param(jnp.ones(dim, param_dtype)) if use_scale else None, eps, dtype
 
     @jax.named_scope("RMSNorm")
     def __call__(self, x: jt.Float[jt.Array, "*batch dim"]) -> jt.Float[jt.Array, "*batch dim"]:
         xf = x.astype(jnp.float32)
         rstd = jax.lax.rsqrt(jnp.mean(jnp.square(xf), axis=-1, keepdims=True) + self.eps)
-        return (xf * (rstd * self.scale.value)).astype(self.dtype)
+        return (xf * (rstd if self.scale is None else rstd * self.scale.value)).astype(self.dtype)
 
 
 class BatchNorm(module.Module):
@@ -292,15 +297,18 @@ def rope_tables(seq: jt.Int[jt.Array, "*batch"] | int, head_dim: int, theta: flo
 
 
 def apply_rope(x: jt.Float[jt.Array, "batch seq heads head_dim"], rope: Rope, layout: str = "bthk") -> jt.Float[jt.Array, "batch seq heads head_dim"]:
-    """Returns x rotated by the first seq positions of rope's tables, computed in float32 and cast back.
+    """Returns x rotated by rope's tables, computed in float32 and cast back.
 
-    x is (batch, seq, heads, head_dim), or (batch, heads, seq, head_dim) with layout "bhtk".
+    x is (batch, seq, heads, head_dim), or (batch, heads, seq, head_dim) with layout "bhtk". The tables are (seq,
+    head_dim), or (batch, seq, head_dim) for positions per row, with the seq of x.
 
     The half turn is a roll, or on TPU a matmul with a 0/1 permutation, the activations at HIGHEST precision, which
     spares the half-width slices TPU lays out in padded lanes.
     """
-    half, xf = x.shape[-1] // 2, x.astype(jnp.float32)
-    cos, sin = (r[..., : x.shape[1], None, :] if layout == "bthk" else r[..., None, : x.shape[2], :] for r in rope)
+    half, xf, seq = x.shape[-1] // 2, x.astype(jnp.float32), x.shape[1 if layout == "bthk" else 2]
+    if rope[0].shape[-2] != seq:
+        raise ValueError(f"rope's tables have {rope[0].shape[-2]} positions for a seq of {seq}: give each of q and k its own tables")
+    cos, sin = (r[..., :, None, :] if layout == "bthk" else r[..., None, :, :] for r in rope)
 
     def permute(v: jt.Array) -> jt.Array:
         perm = np.roll(np.eye(x.shape[-1], dtype=np.float32), half, axis=-1)
@@ -313,21 +321,25 @@ class Attention(module.Module):
     """Multi-head attention with the projections q, k and v, each head-major, and out.
 
     Without k, the call is self-attention; without v, k gives both keys and values. kv_segment_ids are the keys'
-    segment ids, by default the queries' in self-attention. impl is the kernel (see jaxmage.attention), scores are
-    scaled by head_dim**-0.5, and rope's tables cover the longer of q and k. "qkv" (the output of each of q, k and
-    v), "context" and "out_proj" name its values for remat policies.
+    segment ids, and kv_rope the keys' rope tables, by default the queries' in self-attention. In cross-attention,
+    each side has its own positions, as queries after a cache of keys: give rope and kv_rope together. is_causal
+    aligns the first query with the first key, so after a cache give a mask, or is_causal=False for one query. impl
+    is the kernel (see jaxmage.attention), and scores are scaled by head_dim**-0.5. qk_norm(head_dim, dtype=,
+    param_dtype=) makes the norms of the queries' and the keys' heads, as jm.RMSNorm or
+    functools.partial(jm.RMSNorm, use_scale=False), or None for none. "qkv" (the output of each of q, k and v),
+    "context" and "out_proj" name its values for remat policies.
 
     Raises:
         NotImplementedError: The rules split the sequence axis.
-        ValueError: Cross-attention gets only one of segment_ids and kv_segment_ids.
+        ValueError: Cross-attention gets only one of segment_ids and kv_segment_ids, or of rope and kv_rope.
     """
 
     q: Linear
     k: Linear
     v: Linear
     out: Linear
-    q_norm: RMSNorm | None
-    k_norm: RMSNorm | None
+    q_norm: Callable[[jt.Array], jt.Array] | None
+    k_norm: Callable[[jt.Array], jt.Array] | None
     heads: int = jax.tree.static()
     kv_heads: int = jax.tree.static()
     head_dim: int = jax.tree.static()
@@ -341,7 +353,7 @@ class Attention(module.Module):
         heads: int,
         kv_heads: int,
         head_dim: int,
-        qk_norm: bool = False,
+        qk_norm: Callable[..., Callable[[jt.Array], jt.Array]] | None = None,
         bias: bool = False,
         impl: attention.Kernel = attention.Xla(),
         dtype: jax.typing.DTypeLike = jnp.float32,
@@ -352,8 +364,8 @@ class Attention(module.Module):
         self.k = Linear(dim, kv_heads * head_dim, kk, bias=bias, axes=("embed", "heads"), dtype=dtype, param_dtype=param_dtype)
         self.v = Linear(dim, kv_heads * head_dim, kv, bias=bias, axes=("embed", "heads"), dtype=dtype, param_dtype=param_dtype)
         self.out = Linear(heads * head_dim, dim, ko, bias=bias, axes=("heads", "embed"), dtype=dtype, param_dtype=param_dtype)
-        self.q_norm = RMSNorm(head_dim, dtype=dtype, param_dtype=param_dtype) if qk_norm else None
-        self.k_norm = RMSNorm(head_dim, dtype=dtype, param_dtype=param_dtype) if qk_norm else None
+        self.q_norm = None if qk_norm is None else qk_norm(head_dim, dtype=dtype, param_dtype=param_dtype)
+        self.k_norm = None if qk_norm is None else qk_norm(head_dim, dtype=dtype, param_dtype=param_dtype)
         self.heads, self.kv_heads, self.head_dim, self.impl = heads, kv_heads, head_dim, impl
 
     @jax.named_scope("Attention")
@@ -368,15 +380,20 @@ class Attention(module.Module):
         kv_segment_ids: jt.Int[jt.Array, "batch kv_seq"] | None = None,
         is_causal: bool = False,
         rope: Rope | None = None,
+        kv_rope: Rope | None = None,
     ) -> jt.Float[jt.Array, "batch q_seq dim"]:
         rows = sharding.logical(("batch", "length"))
         if rows[1]:
             raise NotImplementedError("attention needs whole sequences on each device")
         if k is None and kv_segment_ids is None:
             kv_segment_ids = segment_ids
+        if k is None and kv_rope is None:
+            kv_rope = rope
         if (segment_ids is None) != (kv_segment_ids is None):
             raise ValueError("cross-attention takes segment_ids and kv_segment_ids together")
-        q, k, v = self._heads(q, k, v, rope)
+        if (rope is None) != (kv_rope is None):
+            raise ValueError("cross-attention takes rope and kv_rope together")
+        q, k, v = self._heads(q, k, v, rope, kv_rope)
         q_spec = sharding.logical(("batch", "length", "act_heads", None) if self.impl.layout == "bthk" else ("batch", "act_heads", "length", None))
         segment_ids, kv_segment_ids = jax.tree.map(lambda t: jax.reshard(t, rows), (segment_ids, kv_segment_ids))
         if mask is not None:
@@ -389,15 +406,15 @@ class Attention(module.Module):
 
         return self._merge(attend(q, k, v, mask, segment_ids, kv_segment_ids))
 
-    def _heads(self, q: jt.Array, k: jt.Array | None, v: jt.Array | None, rope: Rope | None) -> tuple[jt.Array, jt.Array, jt.Array]:
-        """Returns the heads of the queries, the keys and the values, after the norms and rope."""
+    def _heads(self, q: jt.Array, k: jt.Array | None, v: jt.Array | None, rope: Rope | None, kv_rope: Rope | None) -> tuple[jt.Array, jt.Array, jt.Array]:
+        """Returns the heads of the queries, the keys and the values, after the norms and rope (kv_rope for keys)."""
         k = q if k is None else k
         v = k if v is None else v
         q, k, v = self._project(self.q, q), self._project(self.k, k), self._project(self.v, v)
         if self.q_norm is not None and self.k_norm is not None:
             q, k = self.q_norm(q), self.k_norm(k)
-        if rope is not None:
-            q, k = apply_rope(q, rope, self.impl.layout), apply_rope(k, rope, self.impl.layout)
+        if rope is not None and kv_rope is not None:
+            q, k = apply_rope(q, rope, self.impl.layout), apply_rope(k, kv_rope, self.impl.layout)
         return q, k, v
 
     def _merge(self, context: jt.Array) -> jt.Array:

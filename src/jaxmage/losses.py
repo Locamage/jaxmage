@@ -224,6 +224,36 @@ def fused_cross_entropy(
     return _fused(x, w, labels, mask, row_loss, chunk=chunk, classes=classes, bias=bias, exclude=exclude, correct=False)[0]
 
 
+@overload
+def cross_entropy(
+    logits: jt.Float[jt.Array, "*batch vocab"],
+    labels: jt.Float[jt.Array, "*batch vocab"] | jt.Int[jt.Array, "*batch"],
+    weight: jt.Float[jt.Array, "vocab dim"] | None = None,
+    *,
+    mask: jt.Bool[jt.Array, "*batch"] | bool = True,
+    z_loss: float = 0.0,
+    chunk: int = 2048,
+    classes: int | None = None,
+    exclude: Exclude | None = None,
+    return_correct: Literal[False] = False,
+) -> jt.Float[jt.Array, ""]: ...
+
+
+@overload
+def cross_entropy(
+    logits: jt.Float[jt.Array, "*batch vocab"],
+    labels: jt.Float[jt.Array, "*batch vocab"] | jt.Int[jt.Array, "*batch"],
+    weight: jt.Float[jt.Array, "vocab dim"] | None = None,
+    *,
+    mask: jt.Bool[jt.Array, "*batch"] | bool = True,
+    z_loss: float = 0.0,
+    chunk: int = 2048,
+    classes: int | None = None,
+    exclude: Exclude | None = None,
+    return_correct: Literal[True],
+) -> tuple[jt.Float[jt.Array, ""], jt.Bool[jt.Array, "*batch"]]: ...
+
+
 @jax.named_scope("cross_entropy")
 def cross_entropy(
     logits: jt.Float[jt.Array, "*batch vocab"],
@@ -234,7 +264,9 @@ def cross_entropy(
     z_loss: float = 0.0,
     chunk: int = 2048,
     classes: int | None = None,
-) -> jt.Float[jt.Array, ""]:
+    exclude: Exclude | None = None,
+    return_correct: bool = False,
+) -> jt.Float[jt.Array, ""] | tuple[jt.Float[jt.Array, ""], jt.Bool[jt.Array, "*batch"]]:
     """Returns the mean of lse - logits[label] + z_loss * lse^2 over the positions where mask, in float32.
 
     Given weight, the loss never makes all the logits (see fused_cross_entropy). This is the LLM loss with weight the
@@ -249,6 +281,11 @@ def cross_entropy(
     their logits are taken as -inf. Use it to make the rows of weight on each device a multiple of 128 (see
     fused_cross_entropy).
 
+    Given weight, exclude takes pairs out of the softmax, as false negatives: their logits are taken as -inf, in the
+    same pass over the chunks (see fused_cross_entropy). Keep each row's label: a row whose label is excluded has no
+    target, and its loss means nothing. return_correct also gives, for each position, whether the first class of its
+    largest logit, of the logits that count (not padding, not excluded), is its label, as sigmoid_cross_entropy does.
+
     Args:
         logits: The logits or, given weight, the features x, whose logits are x weight^T.
         labels: Class ids, resharded as the logits' rows are split; a class below 0 is masked (as -100 in PyTorch), and
@@ -259,14 +296,23 @@ def cross_entropy(
         z_loss: The weight of lse^2.
         chunk: Given weight, the rows per device per step of fused_cross_entropy.
         classes: The number of leading entries of the vocab that are classes, or None if all are.
+        exclude: Given weight, (fn, row_values, col_values): fn gives the pairs that add no term (see
+            fused_cross_entropy). Without weight, make their logits -inf.
+        return_correct: Given weight, also return whether each position is correct, split as the positions.
+
+    Returns:
+        The loss or, with return_correct, the loss and the Bool of each position (*batch).
 
     Raises:
-        ValueError: Given weight, labels that are probabilities. Or classes more than vocab.
+        ValueError: Given weight, labels that are probabilities. Without weight, exclude or return_correct. Or
+            classes more than vocab.
     """
     spec, soft = jax.typeof(logits).sharding.spec, jnp.issubdtype(labels.dtype, jnp.floating)
     rows = jax.P(*spec[:-1])
     if soft and weight is not None:
         raise ValueError("given weight, labels are class ids, not probabilities")
+    if weight is None and (exclude is not None or return_correct):
+        raise ValueError("exclude and return_correct need weight: without it, make the excluded logits -inf")
     vocab = logits.shape[-1] if weight is None else weight.shape[0]
     if classes is not None and classes > vocab:
         raise ValueError(f"classes is {classes}, more than the vocab of {vocab}")
@@ -278,7 +324,9 @@ def cross_entropy(
         valid = jnp.where(jnp.any(m & (labels >= (vocab if classes is None else classes))), jnp.nan, 1.0)
     count = jnp.maximum(jnp.sum(m, dtype=jnp.float32), 1.0)
     if weight is not None:
-        return fused_cross_entropy(logits, weight, labels, m, functools.partial(softmax_loss, z_loss=z_loss), chunk=chunk, classes=classes) / count * valid
+        row_loss = functools.partial(softmax_loss, z_loss=z_loss)
+        loss, correct = _fused(logits, weight, labels, m, row_loss, chunk=chunk, classes=classes, bias=None, exclude=exclude, correct=return_correct)
+        return (loss / count * valid, correct) if correct is not None else loss / count * valid
     lf = jnp.where(m[..., None], logits.astype(jnp.float32), 0.0)
     if classes is not None:
         lf = jnp.where(jnp.arange(vocab, out_sharding=jax.P(spec[-1])) < classes, lf, -jnp.inf)

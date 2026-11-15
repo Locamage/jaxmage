@@ -31,20 +31,30 @@ class Logger:
         *sinks: Where the values go.
         should_log: Whether this process logs, as jax.process_index() == 0 for one copy.
         lag: How many calls a step's metrics wait before they are read.
-        **host: Schedules logged with every step at the step, by their numpy versions, so nothing comes off the
-            accelerator (a constant as jm.constant(x)).
+        **host: Schedules logged with every step, by their numpy versions, so nothing comes off the accelerator (a
+            constant as jm.constant(x)). They are read at the step, or at the position that the call gives, as
+            Optimizer.update reads them. A call's host schedule cannot be named position.
     """
 
     def __init__(self, *sinks: Sink, should_log: bool, lag: int = 3, **host: optim.Schedule) -> None:
         self._sinks = sinks if should_log else ()
         self._lag, self._host = lag, host
-        self._queue: collections.deque[tuple[int, Metrics, dict[str, optim.Schedule], float]] = collections.deque()
+        self._queue: collections.deque[tuple[int, Metrics, dict[str, optim.Schedule], float, optim.Count | optim.Scalar | None]] = collections.deque()
         self._last: tuple[int, float] | None = None
         for sink in self._sinks:
             sink.open()
 
-    def __call__(self, step: int, metrics: Metrics, **host: optim.Schedule) -> None:
-        self._queue.append((step, metrics, self._host | host, time.perf_counter()))
+    def __call__(self, step: int, metrics: Metrics, *, position: optim.Count | optim.Scalar | None = None, **host: optim.Schedule) -> None:
+        """Queues step's metrics, and logs those of lag calls before.
+
+        Args:
+            step: The step.
+            metrics: Scalars, read lag calls later.
+            position: Where to read the host schedules instead of at step, as given to Optimizer.update: a number or a
+                scalar on the accelerator, read lag calls later too.
+            **host: More host schedules, for this step only.
+        """
+        self._queue.append((step, metrics, self._host | host, time.perf_counter(), position))
         if len(self._queue) > self._lag:
             self._flush(*self._queue.popleft())
 
@@ -55,11 +65,12 @@ class Logger:
             sink.close(preempted)
         self._sinks = ()
 
-    def _flush(self, step: int, metrics: Metrics, host: dict[str, optim.Schedule], at: float) -> None:
+    def _flush(self, step: int, metrics: Metrics, host: dict[str, optim.Schedule], at: float, position: optim.Count | optim.Scalar | None) -> None:
         if not self._sinks:
             return
         vals = jax.tree.map(float, metrics)
-        vals |= {k: float(v.np(step)) for k, v in host.items()}
+        where = step if position is None else float(position)
+        vals |= {k: float(v.np(where)) for k, v in host.items()}
         if self._last is not None and step > self._last[0]:
             vals["step_time"] = (at - self._last[1]) / (step - self._last[0])
         if self._last is None or step > self._last[0]:

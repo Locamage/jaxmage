@@ -138,10 +138,14 @@ h = attn(jm.global_array(rng.standard_normal((8, 64, 256), np.float32)))
 
 Use `jm.attention.Xla("cudnn")` on GPU and `jm.attention.Splash()` on TPU; both avoid building the
 (seq × seq) scores. `Splash(blocks=...)` takes a `splash_attention.BlockSizes` as is, and
-`Splash(interpret=True)` runs in Pallas's interpreter, to test off TPU. Packed sequences
-pass `segment_ids`; in cross-attention, `kv_segment_ids` gives the keys' segments too. `heads`,
-`kv_heads` and `head_dim` are always given, as in a model's config (`kv_heads=heads` for multi-head
-attention), and scores are scaled by `head_dim**-0.5`; a kernel takes another scale by scaling q.
+`Splash(interpret=True)` runs in Pallas's interpreter, to test off TPU. Packed sequences pass `segment_ids`; in
+cross-attention, `kv_segment_ids` gives the keys' segments too, and `kv_rope` the keys' rope tables, so queries
+after a cache of keys take their own positions (`is_causal` aligns the first query with the first key, so give
+those a mask). `heads`, `kv_heads` and `head_dim` are always given, as in a model's config (`kv_heads=heads` for
+multi-head attention), and scores are scaled by `head_dim**-0.5`; a kernel takes another scale by scaling q.
+`qk_norm=jm.RMSNorm` normalizes the heads of the queries and the keys, and `RMSNorm` and `LayerNorm` take
+`use_scale=False` for a norm with no scale, as an optimizer that keeps norms fixed needs:
+`qk_norm=partial(jm.RMSNorm, use_scale=False)`.
 
 **Layers in a scan.** `jm.Stacked(make, n, key)` builds `n` layers with `jax.lax.map` over `n` keys,
 so each Variable gets a leading axis named `"layers"`, and runs them in one `jax.lax.scan`. Each layer casts its own
@@ -213,6 +217,9 @@ loss, correct = jm.sigmoid_cross_entropy(img, pairs, txt, bias=bias, exclude=exc
 - `return_correct=True` also returns, for each row, whether its largest logit that counts is its label. This is
   the retrieval accuracy. A tie goes to the first column, as in `jnp.argmax`.
 
+The fused `cross_entropy` takes `exclude` and `return_correct` too. Keep each row's label out of `exclude`: a
+softmax row without its label has no target.
+
 **Muon and Hyperball.** Muon orthogonalizes each matrix's momentum update with Newton–Schulz
 (`bias_correction=True` gives optax's debiased mean momentum, to rounding). Newton–Schulz runs in the rule's
 `dtype`. The default is float32. `dtype=jnp.bfloat16` is faster and less accurate. jaxmage sends whole matrices
@@ -246,8 +253,8 @@ such as a zero-initialized output projection, before the Hyperball.
 seen instead, give `update` a position: `opt.update(grads, position=tokens_seen)`. Write the parameters of the
 schedule in the unit of the position. The position is a traced int or float32 scalar, so a new value does not
 compile again. The step count is 0 at the first update, so count the position the same way: the tokens seen
-before the batch. The bias correction of AdamW and Muon keeps the step count. To log the rate, put
-`lr.np(tokens_seen)` in the metrics: a schedule that you give to the `Logger` is read at the `Logger`'s step.
+before the batch. The bias correction of AdamW and Muon keeps the step count. To log the rate, give the
+`Logger` the same position: `logger(step, metrics, position=tokens_seen)` reads its schedules there.
 
 **Randomness.** Keys are explicit, as in Equinox: layers take a `key` to initialize, and `Dropout` takes
 one per call while training (`model.train(False)` needs none). `Stacked` splits a call's key into one per
