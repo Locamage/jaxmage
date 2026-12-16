@@ -21,6 +21,24 @@ import tensorflow_datasets as tfds
 import jaxmage as jm
 
 
+class Block(jm.Module):
+    norm1: jm.RMSNorm
+    attn: jm.Attention
+    norm2: jm.RMSNorm
+    mlp: jm.MLP
+
+    def __init__(self, dim: int, heads: int, key: jt.Key[jt.Array, ""], *, impl: jm.attention.Kernel) -> None:
+        k1, k2 = jax.random.split(key)
+        self.norm1 = jm.RMSNorm(dim, dtype=jnp.bfloat16, param_dtype=jnp.float32)
+        self.attn = jm.Attention(dim, k1, heads=heads, kv_heads=heads, head_dim=dim // heads, impl=impl, dtype=jnp.bfloat16, param_dtype=jnp.float32)
+        self.norm2 = jm.RMSNorm(dim, dtype=jnp.bfloat16, param_dtype=jnp.float32)
+        self.mlp = jm.MLP(dim, 4 * dim, k2, act=jax.nn.silu, gated=True, dtype=jnp.bfloat16, param_dtype=jnp.float32)
+
+    def __call__(self, x: jt.Float[jt.Array, "batch seq dim"], rope: tuple[jt.Array, jt.Array]) -> jt.Float[jt.Array, "batch seq dim"]:
+        x = x + self.attn(self.norm1(x), rope=rope, is_causal=True)
+        return x + self.mlp(self.norm2(x))
+
+
 class GPT(jm.Module):
     embed: jm.Embed
     blocks: jm.Stacked
@@ -39,17 +57,7 @@ class GPT(jm.Module):
     ) -> None:
         k1, k2 = jax.random.split(key)
         self.embed = jm.Embed(vocab, dim, k1, dtype=jnp.bfloat16, param_dtype=jnp.float32)
-        make = functools.partial(
-            jm.Block,
-            dim,
-            4 * dim,
-            norm=jm.RMSNorm,
-            attn=functools.partial(jm.Attention, heads=heads, kv_heads=heads, head_dim=dim // heads, impl=impl),
-            ffn=functools.partial(jm.MLP, act=jax.nn.silu, gated=True),
-            dtype=jnp.bfloat16,
-            param_dtype=jnp.float32,
-        )
-        self.blocks = jm.Stacked(make, depth, k2, unroll=unroll)
+        self.blocks = jm.Stacked(functools.partial(Block, dim, heads, impl=impl), depth, k2, unroll=unroll)
         self.norm = jm.RMSNorm(dim, dtype=jnp.bfloat16, param_dtype=jnp.float32)
 
     def __call__(self, ids: jt.Int[jt.Array, "batch seq"], labels: jt.Int[jt.Array, "batch seq"]) -> jt.Array:

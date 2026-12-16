@@ -21,6 +21,24 @@ import tensorflow_datasets as tfds
 import jaxmage as jm
 
 
+class Block(jm.Module):
+    norm1: jm.RMSNorm
+    attn: jm.Attention
+    norm2: jm.RMSNorm
+    mlp: jm.MLP
+
+    def __init__(self, dim: int, heads: int, key: jt.Key[jt.Array, ""]) -> None:
+        k1, k2 = jax.random.split(key)
+        self.norm1 = jm.RMSNorm(dim, dtype=jnp.bfloat16, param_dtype=jnp.float32)
+        self.attn = jm.Attention(dim, k1, heads=heads, kv_heads=heads, head_dim=dim // heads, dtype=jnp.bfloat16, param_dtype=jnp.float32)
+        self.norm2 = jm.RMSNorm(dim, dtype=jnp.bfloat16, param_dtype=jnp.float32)
+        self.mlp = jm.MLP(dim, 4 * dim, k2, dtype=jnp.bfloat16, param_dtype=jnp.float32)
+
+    def __call__(self, x: jt.Float[jt.Array, "batch seq dim"]) -> jt.Float[jt.Array, "batch seq dim"]:
+        x = x + self.attn(self.norm1(x), is_causal=False)
+        return x + self.mlp(self.norm2(x))
+
+
 class ViT(jm.Module):
     patch: jm.Conv
     pos: jm.Param
@@ -32,24 +50,14 @@ class ViT(jm.Module):
         k1, k2, k3, k4 = jax.random.split(key, 4)
         self.patch = jm.Conv(1, dim, (7, 7), k1, stride=4, dtype=jnp.bfloat16, param_dtype=jnp.float32)
         self.pos = jm.Param(jax.random.normal(k2, (1, 49, dim)) * 0.02)
-        make = functools.partial(
-            jm.Block,
-            dim,
-            4 * dim,
-            norm=jm.RMSNorm,
-            attn=functools.partial(jm.Attention, heads=heads, kv_heads=heads, head_dim=dim // heads),
-            ffn=jm.MLP,
-            dtype=jnp.bfloat16,
-            param_dtype=jnp.float32,
-        )
-        self.blocks = jm.Stacked(make, depth, k3)
+        self.blocks = jm.Stacked(functools.partial(Block, dim, heads), depth, k3)
         self.norm = jm.RMSNorm(dim, dtype=jnp.float32, param_dtype=jnp.float32)
         self.head = jm.Linear(dim, 10, k4, dtype=jnp.float32, param_dtype=jnp.float32)
 
     def __call__(self, x: jt.Float[jt.Array, "batch 28 28 1"]) -> jt.Float[jt.Array, "batch 10"]:
         x = self.patch(x).reshape(x.shape[0], 49, -1)
         x = (x + self.pos.value).astype(jnp.bfloat16)
-        x = self.blocks(x, is_causal=False)
+        x = self.blocks(x)
         return self.head(self.norm(jnp.mean(x, axis=1)))
 
 
