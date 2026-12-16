@@ -5,7 +5,7 @@ import math
 from typing import Any, ClassVar, Literal, Protocol
 
 import jax
-from jax.experimental.pallas.ops.tpu import splash_attention
+from jax.experimental.pallas.ops.tpu import splash_attention as sa
 import jaxtyping as jt
 
 type Mask = jt.Bool[jt.Array, "#batch #heads q_seq kv_seq"]
@@ -21,7 +21,7 @@ class Kernel(Protocol):
     so that equal options make equal kernels.
     """
 
-    layout: ClassVar[str]
+    layout: ClassVar[Literal["bthk", "bhtk"]]
 
     def __call__(
         self, q: jt.Array, k: jt.Array, v: jt.Array, mask: Mask | None = None, segment_ids: jt.Array | None = None, kv_segment_ids: jt.Array | None = None, *, is_causal: bool, scale: float
@@ -38,11 +38,13 @@ class Xla:
     """
 
     implementation: Literal["xla", "cudnn"] = "xla"
-    layout: ClassVar[str] = "bthk"
+    layout: ClassVar[Literal["bthk", "bhtk"]] = "bthk"
 
     def __call__(
         self, q: jt.Array, k: jt.Array, v: jt.Array, mask: Mask | None = None, segment_ids: jt.Array | None = None, kv_segment_ids: jt.Array | None = None, *, is_causal: bool, scale: float
     ) -> jt.Array:
+        if (segment_ids is None) != (kv_segment_ids is None):
+            raise ValueError("segment_ids and kv_segment_ids must be passed together")
         if segment_ids is not None and kv_segment_ids is not None:
             same = (segment_ids[:, :, None] == kv_segment_ids[:, None, :])[:, None]
             mask = same if mask is None else same & mask
@@ -62,22 +64,24 @@ class Splash:
         interpret: True runs the kernel in Pallas's interpreter, on any backend. It is slow: use it to test off TPU.
     """
 
-    blocks: splash_attention.BlockSizes | None = None
+    blocks: sa.BlockSizes | None = None
     interpret: bool = False
-    layout: ClassVar[str] = "bhtk"
+    layout: ClassVar[Literal["bthk", "bhtk"]] = "bhtk"
 
     def __call__(
         self, q: jt.Array, k: jt.Array, v: jt.Array, mask: Mask | None = None, segment_ids: jt.Array | None = None, kv_segment_ids: jt.Array | None = None, *, is_causal: bool, scale: float
     ) -> jt.Array:
         if mask is not None:
             raise NotImplementedError("splash attention takes is_causal and segment_ids, not mask")
+        if (segment_ids is None) != (kv_segment_ids is None):
+            raise ValueError("segment_ids and kv_segment_ids must be passed together")
         n, m = q.shape[2], k.shape[2]
         bq, bkv = math.gcd(n, 1024), math.gcd(m, 1024)
-        layout = splash_attention.QKVLayout.HEAD_DIM_MINOR if q.shape[3] % 128 == 0 else splash_attention.QKVLayout.SEQ_MINOR
-        blocks = self.blocks or splash_attention.BlockSizes(
+        layout = sa.QKVLayout.HEAD_DIM_MINOR if q.shape[3] % 128 == 0 else sa.QKVLayout.SEQ_MINOR
+        blocks = self.blocks or sa.BlockSizes(
             block_q=bq, block_kv=bkv, block_q_dkv=bq, block_kv_dkv=bkv, block_kv_dkv_compute=math.gcd(m, 512), use_fused_bwd_kernel=True, q_layout=layout, k_layout=layout, v_layout=layout
         )
-        head = splash_attention.CausalMask((n, m)) if is_causal else splash_attention.FullMask((n, m))
-        kernel: Any = splash_attention.make_splash_mha(splash_attention.MultiHeadMask([head] * q.shape[1]), block_sizes=blocks, head_shards=1, q_seq_shards=1, interpret=self.interpret)
-        segments = None if segment_ids is None or kv_segment_ids is None else splash_attention.SegmentIds(segment_ids, kv_segment_ids)
+        head = sa.CausalMask((n, m)) if is_causal else sa.FullMask((n, m))
+        kernel: Any = sa.make_splash_mha(sa.MultiHeadMask([head] * q.shape[1]), block_sizes=blocks, head_shards=1, q_seq_shards=1, interpret=self.interpret)
+        segments = None if segment_ids is None or kv_segment_ids is None else sa.SegmentIds(segment_ids, kv_segment_ids)
         return jax.vmap(kernel)(q * scale, k, v, segment_ids=segments)
