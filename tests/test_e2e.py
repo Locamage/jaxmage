@@ -2148,7 +2148,7 @@ def test_numerics_and_sharding_edge_cases() -> None:
         assert np.all(np.isfinite(np.asarray(jax.grad(jm.cross_entropy)(z_2, p_nan, mask=m_2))))
         assert np.all(np.isfinite(np.asarray(jax.grad(jm.sigmoid_cross_entropy)(z_2, p_nan, mask=m_2[:, None]))))
 
-        # Tied-max soft CE avoids cancellation and keeps exact zero-sum gradient; Hyperball handles zero grad in 1 all-reduce
+        # Tied-max soft CE avoids cancellation and keeps exact zero-sum gradient; Hyperball handles zero grad in 2 coalesced all-reduces
         z_tie = jnp.array([[20.0, 20.0, 0.0, -1.0]], jnp.float32, out_sharding=jax.P())
         p_tie = jnp.array([[0.5, 0.5, 0.0, 0.0]], jnp.float32, out_sharding=jax.P())
         g_tie = np.asarray(jax.grad(jm.cross_entropy)(z_tie, p_tie))[0]
@@ -2157,7 +2157,7 @@ def test_numerics_and_sharding_edge_cases() -> None:
         hb_opt = jm.Optimizer(hb_lin, jm.Hyperball(jm.SGD(jm.constant(0.1), wrt=jm.Param)))
         hb_zero_g = jax.tree.map(jnp.zeros_like, hb_lin)
         hb_step = jax.jit(lambda o, g: o.update(g))
-        assert str(hb_step.lower(hb_opt, hb_zero_g).compile().as_text()).count("all-reduce(") == 1
+        assert str(hb_step.lower(hb_opt, hb_zero_g).compile().as_text()).count("all-reduce(") == 2
         hb_out = hb_step(hb_opt, hb_zero_g)
         np.testing.assert_allclose(np.asarray(jax.device_get(hb_out.model.w.value)), np.asarray(jax.device_get(hb_lin.w.value)), rtol=1e-6, atol=1e-6)
 
@@ -5352,3 +5352,23 @@ def test_attention_head_dim_sharding_and_hyperball_cancellation() -> None:
             out_m = jax.device_get(jax.jit(lambda o, g: o.update(g))(opt_m, g_sh).model)
             for got_arr, want_arr in zip(jax.tree.leaves(out_m), want_leaves, strict=True):
                 np.testing.assert_allclose(np.asarray(got_arr), want_arr, atol=1e-5, rtol=1e-5)
+
+    # 5. Hyperball propagates NaN updates and NaN lr loudly, and rejects mismatched replacement model PyTree structure.
+    class Pair(jm.Module):
+        a: jm.Linear
+        b: jm.Linear
+
+    with jax.set_mesh(m1), jm.rules(jm.REPLICATED):
+        p_nan = jm.Param(jnp.array([1.0, 2.0], jnp.float32))
+        opt_nan = jm.Optimizer(p_nan, jm.Hyperball(jm.SGD(jm.constant(0.1), momentum=0.0, wrt=jm.Param)))
+        out_nan_g = np.asarray(opt_nan.update(jm.Param(jnp.array([np.nan, 1.0], jnp.float32))).model.value)
+        assert np.all(np.isnan(out_nan_g))
+        opt_nan_lr = jm.Optimizer(p_nan, jm.Hyperball(jm.SGD(jm.constant(float("nan")), momentum=0.0, wrt=jm.Param)))
+        out_nan_lr = np.asarray(opt_nan_lr.update(jm.Param(jnp.array([1.0, 0.0], jnp.float32))).model.value)
+        assert np.all(np.isnan(out_nan_lr))
+
+        pair_a = Pair(jm.Linear(4, 4, jax.random.key(20), bias=True), jm.Linear(4, 4, jax.random.key(21), bias=False))
+        pair_b = Pair(jm.Linear(4, 4, jax.random.key(20), bias=False), jm.Linear(4, 4, jax.random.key(21), bias=True))
+        opt_pair = jm.Optimizer(pair_a, jm.Hyperball(jm.SGD(jm.constant(0.1), momentum=0.0, wrt=jm.Param)))
+        with pytest.raises(AssertionError, match="PyTree structure"):
+            opt_pair.update(pair_b, model=pair_b)

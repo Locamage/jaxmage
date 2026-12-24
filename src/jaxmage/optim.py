@@ -401,8 +401,9 @@ class Hyperball(module.Module):
             lr = self.rule.lr(position)
             updates, inner = self.rule.direction(grads, state[0], step)
             param_vars, treedef = jax.tree.flatten(params, is_leaf=lambda x: isinstance(x, module.Variable))
-            update_vars = jax.tree.leaves(updates, is_leaf=lambda x: isinstance(x, module.Variable))
-            radius_vars = jax.tree.leaves(state[1], is_leaf=lambda x: isinstance(x, module.Variable))
+            update_vars, u_def = jax.tree.flatten(updates, is_leaf=lambda x: isinstance(x, module.Variable))
+            radius_vars, r_def = jax.tree.flatten(state[1], is_leaf=lambda x: isinstance(x, module.Variable))
+            assert u_def == treedef and r_def == treedef, "Hyperball params, updates, and radii must share PyTree structure"
 
             def norm_sq_all(arrays: list[jt.Array], leads: list[int]) -> list[jt.Array]:
                 grouped: dict[tuple[tuple[Any, ...], tuple[int, ...], frozenset[str]], list[tuple[int, jt.Array, tuple[int, ...]]]] = {}
@@ -435,17 +436,17 @@ class Hyperball(module.Module):
             u_vals = [var.value.astype(jnp.float32) for var in update_vars]
             for param_var, update_var in zip(param_vars, update_vars, strict=True):
                 assert param_var.value.shape == update_var.value.shape, f"param shape {param_var.value.shape} != update shape {update_var.value.shape}"
-            has_us, q_vals = [], []
+            zero_us, q_vals = [], []
             for p, u, r_var, uu in zip(p_vals, u_vals, radius_vars, norm_sq_all(u_vals, leads), strict=True):
-                has_u = uu > 0.0
-                alpha = jnp.where(has_u, lr * r_var.value, 0.0) / jnp.sqrt(jnp.where(has_u, uu, 1.0))
-                has_us.append(has_u)
-                q_vals.append(jnp.where(has_u, p - alpha * u, p))
+                zero_u = uu == 0.0
+                alpha = jnp.where(zero_u, 0.0, lr * r_var.value) / jnp.sqrt(jnp.where(zero_u, 1.0, uu))
+                zero_us.append(zero_u)
+                q_vals.append(jnp.where(zero_u, p, p - alpha * u))
             next_vars = []
-            for param_var, r_var, p, has_u, q, qq in zip(param_vars, radius_vars, p_vals, has_us, q_vals, norm_sq_all(q_vals, leads), strict=True):
-                has_q = qq > 0.0
-                scaled = jnp.where(has_q, (r_var.value / jnp.sqrt(jnp.where(has_q, qq, 1.0))) * q, 0.0)
-                next_vars.append(param_var.replace(value=jnp.where(has_u, scaled, p).astype(param_var.value.dtype)))
+            for param_var, r_var, p, zero_u, q, qq in zip(param_vars, radius_vars, p_vals, zero_us, q_vals, norm_sq_all(q_vals, leads), strict=True):
+                zero_q = qq == 0.0
+                scaled = jnp.where(zero_q, 0.0, (r_var.value / jnp.sqrt(jnp.where(zero_q, 1.0, qq))) * q)
+                next_vars.append(param_var.replace(value=jnp.where(zero_u, p, scaled).astype(param_var.value.dtype)))
             return treedef.unflatten(next_vars), (inner, state[1])
 
 
