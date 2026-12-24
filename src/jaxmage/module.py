@@ -1,8 +1,7 @@
-"""Modules (dataclass pytrees), Variables, and tree split/merge utilities."""
+"""Define dataclass pytrees, variables, and tree split or merge utilities."""
 
 from collections.abc import Callable
 import dataclasses
-import inspect
 import re
 from typing import Any, ClassVar, Self, dataclass_transform
 
@@ -12,83 +11,80 @@ import jaxtyping as jt
 
 @dataclass_transform()
 class Module:
-    """Dataclass pytree with `jax.tree.static()` config fields and identity equality.
-
-    Do not define `__post_init__` or an `__init__` that takes every field. JAX rebuilds modules by keyword and skips `__init__`.
-    """
+    """Define a dataclass pytree with `jax.tree.static()` config fields and identity equality."""
 
     __dataclass_fields__: ClassVar[dict[str, dataclasses.Field[Any]]]
 
     def __init_subclass__(cls: Any) -> None:
         super().__init_subclass__()
-        if hasattr(cls, "__post_init__"):
-            raise TypeError(f"{cls.__name__} has a __post_init__. Unflatten can run it with any values. Put the check in __init__ or in the method that uses the field.")
-        own, custom = cls.__dict__.get("__init__"), hasattr(cls, "_fields")
-        dataclasses.dataclass(cls, init=not own and not custom, repr=cls.__repr__ is object.__repr__, eq=False)
-        jax.tree_util.register_dataclass(cls)
-        if not own and not custom:
-            return
-        defaults = {f.name: f.default for f in dataclasses.fields(cls)}
-        if own and defaults.keys() <= inspect.signature(own).parameters.keys():
-            raise TypeError(f"{cls.__name__}.__init__ has a parameter for every field, so rebuilding would skip it")
-        if not own and any(defaults[name] is dataclasses.MISSING for name in defaults.keys() - cls._fields):
-            raise TypeError(f"{cls.__name__} adds fields without defaults, so it needs an __init__")
-        if own:
+        cls._custom_init = "__init__" in cls.__dict__ or getattr(cls, "_custom_init", False)
+        dataclasses.dataclass(cls, init=not cls._custom_init, repr=cls.__repr__ is object.__repr__, eq=False)
+        fields = dataclasses.fields(cls)
+        data, meta = tuple(field.name for field in fields if not field.metadata.get("static")), tuple(field.name for field in fields if field.metadata.get("static"))
+        keys, names = tuple(jax.tree_util.GetAttrKey(name) for name in data), meta + data
 
-            def __init__(self: Any, *args: Any, **kwargs: Any) -> None:
-                if args or kwargs.keys() != type(self)._fields:
-                    return own(self, *args, **kwargs)
-                self.__dict__ = kwargs
+        def flatten_with_keys(obj: Any) -> tuple[list[tuple[Any, Any]], tuple[Any, ...]]:
+            return [(attr_key, getattr(obj, name)) for attr_key, name in zip(keys, data)], tuple(getattr(obj, name) for name in meta)
 
-            cls.__init__ = __init__
-        cls._fields = set(defaults)
+        def unflatten(meta_vals: tuple[Any, ...], data_vals: Any) -> Any:
+            obj = object.__new__(cls)
+            obj.__dict__ = dict(zip(names, (*meta_vals, *data_vals)))
+            return obj
+
+        jax.tree_util.register_pytree_with_keys(cls, flatten_with_keys, unflatten)
 
     def replace(self, **changes: Any) -> Self:
-        """Returns a copy with the given fields changed."""
-        return dataclasses.replace(self, **changes)
+        """Return a copy with the given fields changed."""
+        extra = changes.keys() - self.__dataclass_fields__
+        if extra:
+            raise TypeError(f"{type(self).__name__}.replace() got unexpected keyword arguments: {sorted(extra)}")
+        obj = object.__new__(type(self))
+        obj.__dict__ = self.__dict__ | changes
+        return obj
 
     def train(self, mode: bool) -> Self:
-        """Returns a copy with `training` set to `mode` in this module and all submodules."""
-        out = jax.tree.map(lambda x: x.train(mode) if isinstance(x, Module) else x, self, is_leaf=lambda x: isinstance(x, Module) and x is not self)
+        """Return a copy with `training` set to `mode` in this module and all submodules."""
+        out = jax.tree.map(lambda node: node.train(mode) if isinstance(node, Module) else node, self, is_leaf=lambda node: isinstance(node, Module) and node is not self)
         return out.replace(training=mode) if "training" in out.__dataclass_fields__ else out
 
 
 class Variable(Module):
-    """Array tracked by a Module, with optional logical axis names in `axes`."""
+    """Store an array tracked by a Module, with optional logical axis names in `axes`."""
 
-    value: jt.Array
+    value: jt.Shaped[jt.Array, "..."]
     axes: tuple[str | None, ...] = jax.tree.static(default=(), kw_only=True)
 
     def __repr__(self) -> str:
-        value = jax.typeof(self.value) if isinstance(self.value, jax.Array) else repr(self.value)
-        return f"{type(self).__name__}({value})"
+        return f"{type(self).__name__}({jax.typeof(self.value) if isinstance(self.value, jax.Array) else repr(self.value)})"
 
 
 class Param(Variable):
-    """Trainable Variable."""
+    """Store a trainable Variable."""
 
 
 type Filter = type[Variable] | str | Callable[[jax.tree_util.KeyPath, Variable], bool]
 
 
 def split[T](tree: T, *filters: Filter) -> tuple[T, ...]:
-    """Splits `tree`'s Variables across `filters` (type, Param path regex, or predicate). Returns one tree per filter, then one for unmatched Variables."""
+    """Split `tree` Variables across `filters` (type, Param path regex, or predicate). Return one tree per filter, then one for unmatched Variables."""
+    assert all(issubclass(filt, Variable) if isinstance(filt, type) else (isinstance(filt, str) or callable(filt)) for filt in filters)
 
-    def match(f: Filter, path: jax.tree_util.KeyPath, x: Any) -> bool:
-        if isinstance(f, str):
-            return isinstance(x, Param) and re.fullmatch(f, jax.tree_util.keystr(path, simple=True, separator="/")) is not None
-        return isinstance(x, f) if isinstance(f, type) else isinstance(x, Variable) and f(path, x)
+    def match(path: jax.tree_util.KeyPath, var: Variable, filt: Filter) -> bool:
+        if isinstance(filt, str):
+            return isinstance(var, Param) and bool(re.fullmatch(filt, jax.tree_util.keystr(path, simple=True, separator="/")))
+        return isinstance(var, filt) if isinstance(filt, type) else filt(path, var)
 
-    leaves, treedef = jax.tree.flatten_with_path(tree, is_leaf=lambda x: isinstance(x, Variable))
-    groups = [next((i for i, f in enumerate(filters) if match(f, p, x)), len(filters)) for p, x in leaves]
-    return tuple(treedef.unflatten(x if g == i else None for (_, x), g in zip(leaves, groups)) for i in range(len(filters) + 1))
+    leaves, treedef = jax.tree.flatten_with_path(tree, is_leaf=lambda leaf: isinstance(leaf, Variable))
+    groups = [next((idx for idx, filt in enumerate(filters) if match(path, leaf, filt)), len(filters)) if isinstance(leaf, Variable) else len(filters) for path, leaf in leaves]
+    return tuple(treedef.unflatten(leaf if group == idx else None for (_, leaf), group in zip(leaves, groups)) for idx in range(len(filters) + 1))
 
 
 def merge[T](*trees: T) -> T:
-    """Recombines split trees. Picks the first non-None leaf at each position."""
-    return jax.tree.map(lambda *xs: next((x for x in xs if x is not None), None), *trees, is_leaf=lambda x: x is None or isinstance(x, Variable))
+    """Recombine split trees. Pick the first non-None leaf at each position."""
+    assert trees
+    return jax.tree.map(lambda *items: next((item for item in items if item is not None), None), *trees, is_leaf=lambda leaf: leaf is None or isinstance(leaf, Variable))
 
 
 def count(tree: Any, where: Filter = Param) -> int:
-    """Returns the total element count of Variables in `tree` that match `where`."""
-    return sum(x.value.size for x in jax.tree.leaves(split(tree, where)[0], is_leaf=lambda x: isinstance(x, Variable)))
+    """Return the total element count of Variables in `tree` that match `where`."""
+    return sum(var.value.size for var in jax.tree.leaves(split(tree, where)[0], is_leaf=lambda leaf: isinstance(leaf, Variable)))

@@ -1,135 +1,174 @@
-"""Neural network layers. Layers with parameters take `dtype` (compute) and `param_dtype` (storage)."""
+"""Define neural network layers. Layers with parameters take `dtype` (compute) and `param_dtype` (storage)."""
 
 from collections.abc import Callable, Sequence
-from typing import Any, Literal, Self
+from functools import partial
+import math
+from typing import Any, Literal, Self, TypedDict, Unpack
 
 import jax
-from jax import ad_checkpoint
-from jax.nn import initializers
-import jax.numpy as jnp
+from jax import ad_checkpoint, lax, nn
+from jax import numpy as jnp
 import jaxtyping as jt
-import numpy as np
 
 from jaxmage import attention, module, sharding
+from jaxmage.attention import Kernel, Mask, SegmentIds
 
-type Init = initializers.Initializer
-type Dtype = jax.typing.DTypeLike
+type Init = nn.initializers.Initializer
+type Dtype = jt.DTypeLike
 type Key = jt.Key[jt.Array, ""]
-type Rope = tuple[jt.Float[jt.Array, "*batch seq head_dim"], jt.Float[jt.Array, "*batch seq head_dim"]]
+type Act = Callable[[jt.Array], jt.Array]
+type Norm = Callable[..., Act]
+type Pad = str | Sequence[tuple[int, int]]
+type Rope = tuple[jt.Float32[jt.Array, "*batch seq half_head_dim"], jt.Float32[jt.Array, "*batch seq half_head_dim"]]
+type Ropes = Rope | tuple[Rope, Rope]
+type Segs = jt.Int[jt.Array, "batch q_seq"] | SegmentIds
+type Q = jt.Float[jt.Array, "batch q_seq dim"]
+type KV = jt.Float[jt.Array, "batch kv_seq dim"]
+
+_NORM_EXCLUDE: sharding.Axes = ("activation_batch", "activation_length", "activation_heads", "activation_kv_heads")
+_XLA = attention.Xla()
+_Opts = TypedDict("_Opts", {"bias": bool, "w_init": Init, "b_init": Init, "dtype": Dtype, "param_dtype": Dtype, "preferred_element_type": Dtype | None, "precision": lax.PrecisionLike}, total=False)
 
 
 class BatchStat(module.Variable):
-    """Running statistic of BatchNorm. Optimizers do not train it."""
+    """Hold a running statistic for BatchNorm. Optimizers skip this variable."""
 
 
 class Linear(module.Module):
-    """Computes `x w^T + b` with `w` stored as `(dout, din)`. `axes` names `(din, dout)` for sharding (`out_axis = f'act_{axes[1]}'`)."""
+    """Compute `x w^T + b` with `w` of shape `(dout, din)`. Use `axes` for `(din, dout)` sharding. Defaults: `bias=True`, `w_init=lecun_normal()`, `b_init=zeros`, `dtype=param_dtype=float32`."""
 
     w: module.Param
     b: module.Param | None
     out_axis: str | None = jax.tree.static()
     dtype: Dtype = jax.tree.static()
+    preferred_element_type: Dtype | None = jax.tree.static(default=None)
+    precision: lax.PrecisionLike = jax.tree.static(default=None)
 
-    def __init__(
-        self,
-        din: int,
-        dout: int,
-        key: Key,
-        *,
-        bias: bool = True,
-        w_init: Init = initializers.lecun_normal(),
-        b_init: Init = initializers.zeros,
-        axes: tuple[str | None, str | None] = (None, None),
-        dtype: Dtype = jnp.float32,
-        param_dtype: Dtype = jnp.float32,
-    ) -> None:
-        kw, kb = jax.random.split(key)
-        out, inp = sharding.logical(axes[::-1])
-        self.w = module.Param(w_init(kw, (din, dout), param_dtype, out_sharding=jax.P(inp, out)).T, axes=axes[::-1])
-        self.b = module.Param(b_init(kb, (dout,), param_dtype)) if bias else None
-        self.out_axis, self.dtype = None if axes[1] is None else f"act_{axes[1]}", dtype
+    def __init__(self, din: int, dout: int, key: Key, *, axes: tuple[str | None, str | None] = (None, None), **opts: Unpack[_Opts]) -> None:
+        w_key, b_key = jax.random.split(key)
+        param_dtype = opts.get("param_dtype", jnp.float32)
+        out_spec, in_spec = sharding.spec(axes[::-1], shape=(dout, din))
+        w = opts.get("w_init", nn.initializers.lecun_normal())(w_key, (din, dout), param_dtype, out_sharding=jax.P(in_spec, out_spec))
+        self.w = module.Param(w.T, axes=axes[::-1])
+        b_axes = () if axes[1] is None else (axes[1],)
+        b_spec = sharding.spec(b_axes, shape=(dout,))
+        self.b = module.Param(opts.get("b_init", nn.initializers.zeros)(b_key, (dout,), param_dtype, out_sharding=b_spec), axes=b_axes) if opts.get("bias", True) else None
+        self.out_axis = None if axes[1] is None or dout == 1 else f"activation_{axes[1]}"
+        self.dtype, self.preferred_element_type, self.precision = opts.get("dtype", jnp.float32), opts.get("preferred_element_type"), opts.get("precision")
 
     @jax.named_scope("Linear")
-    def __call__(self, x: jt.Float[jt.Array, "*batch din"], out_sharding: jax.P | None = None) -> jt.Float[jt.Array, "*batch dout"]:
+    def __call__(self, x: jt.Float[jt.Array, "*batch din"]) -> jt.Float[jt.Array, "*batch dout"]:
+        assert x.ndim >= 1 and x.shape[-1] == self.w.value.shape[1], f"expected last dim {self.w.value.shape[1]}, got {x.shape}"
         x = jnp.asarray(x, self.dtype)
-        out = sharding.logical((*sharding.row_names(x.ndim - 1), self.out_axis)) if out_sharding is None else out_sharding
-        y = jnp.dot(x, self.w.value.astype(x.dtype).T, out_sharding=out)
-        return y if self.b is None else y + self.b.value.astype(x.dtype)
+        batch_red = ("activation_batch",) if x.ndim > 1 and x.shape[0] != 1 else ()
+        w_spec = sharding.spec(self.w.axes, reduced=batch_red, exclude=("activation_batch",), shape=self.w.value.shape)
+        w = self.w.value.astype(x.dtype) if x.dtype.itemsize < self.w.value.dtype.itemsize else self.w.value
+        w = ad_checkpoint.checkpoint_name(jax.reshard(w, w_spec), "weights").astype(x.dtype)
+        out_spec = sharding.activation_spec(x.ndim, self.out_axis, shape=(*x.shape[:-1], w.shape[0]))
+        y = lax.dot_general(x, w, (((x.ndim - 1,), (1,)), ((), ())), precision=self.precision, preferred_element_type=self.preferred_element_type, out_sharding=out_spec)
+        if self.b is None:
+            return y
+        b = self.b.value.astype(y.dtype) if y.dtype.itemsize < self.b.value.dtype.itemsize else self.b.value
+        return y + ad_checkpoint.checkpoint_name(jax.reshard(b, jax.P(out_spec[-1])), "weights").astype(y.dtype)
 
 
 class Embed(module.Module):
-    """Embedding table `(num, dim)` named `('vocab', 'embed')`. Out-of-range ids return NaN. `attend` computes tied float32 logits."""
+    """Look up rows from a `(num, dim)` table named `('vocab', 'embed')`. Return NaN for out-of-range ids."""
 
     w: module.Param
     dtype: Dtype = jax.tree.static()
 
-    def __init__(self, num: int, dim: int, key: Key, *, w_init: Init = initializers.normal(0.02), dtype: Dtype = jnp.float32, param_dtype: Dtype = jnp.float32) -> None:
-        axes = ("vocab", "embed")
-        self.w = module.Param(w_init(key, (num, dim), param_dtype, out_sharding=sharding.logical(axes)), axes=axes)
+    def __init__(self, num: int, dim: int, key: Key, *, w_init: Init = nn.initializers.normal(0.02), dtype: Dtype = jnp.float32, param_dtype: Dtype = jnp.float32) -> None:
+        self.w = module.Param(w_init(key, (num, dim), param_dtype, out_sharding=sharding.spec(("vocab", "embed"), shape=(num, dim))), axes=("vocab", "embed"))
         self.dtype = dtype
 
     @jax.named_scope("Embed")
     def __call__(self, ids: jt.Int[jt.Array, "*batch"]) -> jt.Float[jt.Array, "*batch dim"]:
-        names = sharding.row_names(ids.ndim)
-        table_first, batch_first = sharding.logical((*self.w.axes, *names)), sharding.logical((*names, *self.w.axes))
-        dim, rows = sharding.mesh_axes(table_first[:2]), table_first[2:]
-        table, ids = jax.reshard(self.w.value, jax.P(None, dim)), jax.reshard(ids, jax.P(*rows))
-        y = table.at[ids].get(mode="fill", fill_value=jnp.nan, wrap_negative_indices=False, out_sharding=jax.P(*rows, dim)).astype(self.dtype)
-        y = jax.reshard(y, jax.P(*batch_first[: ids.ndim], sharding.mesh_axes(batch_first[ids.ndim :])))
-        return jax.reshard(y, sharding.logical((*names, "act_embed")))
+        assert jnp.issubdtype(ids.dtype, jnp.integer), f"embed ids must be integer, got {ids.dtype}"
+        w_shape, w_dtype = self.w.value.shape, self.w.value.dtype
+        out_shape = (*ids.shape, w_shape[1])
+        w_spec, tab_spec = sharding.spec(self.w.axes, shape=w_shape), sharding.spec((None, self.w.axes), shape=w_shape)
+        idx_spec = jax.P(*sharding.activation_spec(ids.ndim + 1, exclude=self.w.axes, shape=out_shape).partitions[:-1])
+
+        @jax.custom_vjp
+        def lookup(w: jt.Float[jt.Array, "vocab dim"], idx: jt.Int[jt.Array, "*batch"]) -> jt.Float[jt.Array, "*batch dim"]:
+            table = w.astype(self.dtype) if jnp.dtype(self.dtype).itemsize < w.dtype.itemsize else w
+            return jax.reshard(table, tab_spec).astype(self.dtype).at[idx].get(mode="fill", fill_value=jnp.nan, wrap_negative_indices=False, out_sharding=idx_spec + jax.P(tab_spec[1]))
+
+        def lookup_bwd(idx: jt.Int[jt.Array, "*batch"], grad_y: jt.Float[jt.Array, "*batch dim"]) -> tuple[jt.Float[jt.Array, "vocab dim"], None]:
+            return jax.reshard(jnp.zeros(w_shape, w_dtype, out_sharding=tab_spec).at[idx].add(grad_y.astype(w_dtype), mode="drop", wrap_negative_indices=False, out_sharding=tab_spec), w_spec), None
+
+        lookup.defvjp(lambda w, idx: (lookup(w, idx), idx), lookup_bwd)
+        y = jax.reshard(lookup(self.w.value, jnp.asarray(ids, out_sharding=idx_spec)), sharding.activation_spec(ids.ndim + 1, self.w.axes, shape=out_shape))
+        return jax.reshard(y, sharding.activation_spec(ids.ndim + 1, "activation_embed", shape=out_shape))
 
     @jax.named_scope("Embed.attend")
-    def attend(self, x: jt.Float[jt.Array, "*batch dim"]) -> jt.Float[jt.Array, "*batch num"]:
-        """Returns float32 logits `x w^T`."""
+    def attend(self, x: jt.Float[jt.Array, "*batch dim"]) -> jt.Float32[jt.Array, "*batch num"]:
+        """Return float32 logits `x w^T`."""
+        assert x.ndim >= 1 and x.shape[-1] == self.w.value.shape[1], f"expected last dim {self.w.value.shape[1]}, got {x.shape}"
         x = jnp.asarray(x, self.dtype)
-        return jnp.dot(x, self.w.value.astype(x.dtype).T, preferred_element_type=jnp.float32, out_sharding=sharding.logical((*sharding.row_names(x.ndim - 1), "act_vocab")))
+        out_spec = sharding.activation_spec(x.ndim, "activation_vocab", shape=(*x.shape[:-1], self.w.value.shape[0]))
+        return lax.dot_general(x, self.w.value.astype(x.dtype), (((x.ndim - 1,), (1,)), ((), ())), preferred_element_type=jnp.float32, out_sharding=out_spec)
 
 
 class Conv(module.Module):
-    """Channels-last convolution with `w` shaped `(*kernel, cin // groups, cout)` named `(*None, 'conv_in', 'conv_out')`."""
+    """Run channels-last convolution with `w` of shape `(*kernel, cin // groups, cout)`. Defaults: `bias=True`, `w_init=lecun_normal()`, `b_init=zeros`, `dtype=param_dtype=float32`."""
 
     w: module.Param
     b: module.Param | None
     stride: int | tuple[int, ...] = jax.tree.static()
-    padding: str | Sequence[tuple[int, int]] = jax.tree.static()
+    padding: Pad = jax.tree.static()
     groups: int = jax.tree.static()
     dtype: Dtype = jax.tree.static()
+    preferred_element_type: Dtype | None = jax.tree.static(default=None)
+    precision: lax.PrecisionLike = jax.tree.static(default=None)
 
-    def __init__(
-        self,
-        cin: int,
-        cout: int,
-        kernel: tuple[int, ...],
-        key: Key,
-        *,
-        stride: int | tuple[int, ...] = 1,
-        padding: str | Sequence[tuple[int, int]] = "SAME",
-        groups: int = 1,
-        bias: bool = True,
-        w_init: Init = initializers.lecun_normal(),
-        b_init: Init = initializers.zeros,
-        dtype: Dtype = jnp.float32,
-        param_dtype: Dtype = jnp.float32,
-    ) -> None:
-        if cin % groups or cout % groups:
-            raise ValueError(f"cin ({cin}) and cout ({cout}) must be divisible by groups ({groups})")
-        kw, kb = jax.random.split(key)
-        axes = (None,) * len(kernel) + ("conv_in", "conv_out")
-        self.w = module.Param(w_init(kw, (*kernel, cin // groups, cout), param_dtype, out_sharding=sharding.logical(axes)), axes=axes)
-        self.b = module.Param(b_init(kb, (cout,), param_dtype)) if bias else None
-        self.stride, self.padding, self.groups, self.dtype = stride, padding, groups, dtype
+    def __init__(self, cin: int, cout: int, kernel: tuple[int, ...], key: Key, *, stride: int | tuple[int, ...] = 1, padding: Pad = "SAME", groups: int = 1, **opts: Unpack[_Opts]) -> None:
+        strides = (stride,) * len(kernel) if isinstance(stride, int) else stride
+        if not kernel or any(k < 1 for k in kernel) or cin < 1 or cout < 1 or groups < 1 or cin % groups or cout % groups or len(strides) != len(kernel) or any(s < 1 for s in strides):
+            raise ValueError(f"need positive kernel ({kernel}), stride ({stride}), groups ({groups}), and positive cin ({cin})/cout ({cout}) divisible by groups")
+        w_key, b_key = jax.random.split(key)
+        param_dtype = opts.get("param_dtype", jnp.float32)
+        axes, w_shape = (None,) * len(kernel) + ("conv_in", "conv_out"), (*kernel, cin // groups, cout)
+        w = opts.get("w_init", nn.initializers.lecun_normal())(w_key, w_shape, param_dtype, out_sharding=sharding.spec(axes, shape=w_shape))
+        self.w = module.Param(w, axes=axes)
+        b_spec = sharding.spec(("conv_out",), shape=(cout,))
+        self.b = module.Param(opts.get("b_init", nn.initializers.zeros)(b_key, (cout,), param_dtype, out_sharding=b_spec), axes=("conv_out",)) if opts.get("bias", True) else None
+        self.stride, self.padding, self.groups = stride, padding, groups
+        self.dtype, self.preferred_element_type, self.precision = opts.get("dtype", jnp.float32), opts.get("preferred_element_type"), opts.get("precision")
 
     @jax.named_scope("Conv")
     def __call__(self, x: jt.Float[jt.Array, "batch *spatial cin"]) -> jt.Float[jt.Array, "batch *out cout"]:
+        rank = self.w.value.ndim - 2
+        assert x.ndim == rank + 2 and x.shape[-1] == self.w.value.shape[-2] * self.groups, f"expected rank {rank + 2} with {self.w.value.shape[-2] * self.groups} channels, got {x.shape}"
         x = jnp.asarray(x, self.dtype)
-        spatial, w = "DHW"[5 - x.ndim :], jax.reshard(self.w.value.astype(x.dtype), jax.P())
-        strides = (self.stride,) * len(spatial) if isinstance(self.stride, int) else self.stride
-        y = jax.lax.conv_general_dilated(x, w, strides, self.padding, feature_group_count=self.groups, dimension_numbers=(f"N{spatial}C", f"{spatial}IO", f"N{spatial}C"))
-        return y if self.b is None else y + self.b.value.astype(x.dtype)
+        strides = (self.stride,) * rank if isinstance(self.stride, int) else self.stride
+        io_axes = (0, rank + 1, *range(1, rank + 1))
+        dim_nums = lax.ConvDimensionNumbers(io_axes, (rank + 1, rank, *range(rank)), io_axes)
+        out_spec = sharding.spec(("activation_batch", *(None,) * rank, "activation_conv_out"), shape=(x.shape[0], *(0,) * rank, self.w.value.shape[-1]))
+        w_spec = sharding.spec(self.w.axes, exclude=("activation_batch",), shape=self.w.value.shape) if self.groups == 1 else jax.P(*(None,) * (rank + 1), out_spec[-1])
+        w = self.w.value.astype(x.dtype) if x.dtype.itemsize < self.w.value.dtype.itemsize else self.w.value
+        w = ad_checkpoint.checkpoint_name(jax.reshard(w, w_spec), "weights").astype(x.dtype)
+        conv = partial(lax.conv_general_dilated, window_strides=strides, padding=self.padding, dimension_numbers=dim_nums, precision=self.precision, preferred_element_type=self.preferred_element_type)
+        if self.groups == 1:
+            y = conv(x, w, out_sharding=out_spec)
+        else:
+            out_shards = math.prod(jax.sharding.get_abstract_mesh().shape[ax] for ax in jax.tree.leaves(out_spec[-1]))
+            x_in = x
+            if self.groups % out_shards:
+                if out_shards % self.groups:
+                    raise ValueError(f"groups ({self.groups}) and conv_out mesh shards ({out_shards}) must divide each other")
+                x_in = jnp.repeat(jax.reshard(x, jax.P(*out_spec[:-1], None)).reshape(*x.shape[:-1], self.groups, -1), out_shards // self.groups, axis=-2).reshape(*x.shape[:-1], -1)
+            run = jax.shard_map(lambda x_local, w_sh: conv(x_local, w_sh, feature_group_count=x_local.shape[-1] // w_sh.shape[-2]), out_specs=out_spec)
+            y = run(jax.reshard(x_in, out_spec), w)
+        if self.b is None:
+            return y
+        b = self.b.value.astype(y.dtype) if y.dtype.itemsize < self.b.value.dtype.itemsize else self.b.value
+        return y + ad_checkpoint.checkpoint_name(jax.reshard(b, jax.P(out_spec[-1])), "weights").astype(y.dtype)
 
 
 class LayerNorm(module.Module):
-    """Normalizes the last axis in float32 using two-pass variance: `(x - mean) / sqrt(var + eps) * scale + bias`."""
+    """Normalize the last axis in float32 with two-pass variance: `(x - mean) / sqrt(var + eps) * scale + bias`."""
 
     scale: module.Param | None
     bias: module.Param | None
@@ -137,39 +176,44 @@ class LayerNorm(module.Module):
     dtype: Dtype = jax.tree.static()
 
     def __init__(self, dim: int, *, eps: float = 1e-5, use_scale: bool = True, bias: bool = True, dtype: Dtype = jnp.float32, param_dtype: Dtype = jnp.float32) -> None:
-        self.scale = module.Param(jnp.ones(dim, param_dtype)) if use_scale else None
-        self.bias = module.Param(jnp.zeros(dim, param_dtype)) if bias else None
+        norm_spec = sharding.spec(("norm",), shape=(dim,))
+        self.scale = module.Param(jnp.ones(dim, param_dtype, out_sharding=norm_spec), axes=("norm",)) if use_scale else None
+        self.bias = module.Param(jnp.zeros(dim, param_dtype, out_sharding=norm_spec), axes=("norm",)) if bias else None
         self.eps, self.dtype = eps, dtype
 
     @jax.named_scope("LayerNorm")
     def __call__(self, x: jt.Float[jt.Array, "*batch dim"]) -> jt.Float[jt.Array, "*batch dim"]:
-        xf = x.astype(jnp.float32)
-        dx = xf - jnp.mean(xf, axis=-1, keepdims=True)
-        y = dx * jax.lax.rsqrt(jnp.mean(jnp.square(dx), axis=-1, keepdims=True) + self.eps)
-        y = y if self.scale is None else y * self.scale.value
-        return (y if self.bias is None else y + self.bias.value).astype(self.dtype)
+        assert x.ndim >= 1 and (self.scale is None or x.shape[-1] == self.scale.value.shape[0]) and (self.bias is None or x.shape[-1] == self.bias.value.shape[0])
+        x = x.astype(jnp.float32)
+        norm_spec = sharding.spec(("norm",), exclude=_NORM_EXCLUDE, shape=(x.shape[-1],))
+        centered = x - jnp.mean(x, axis=-1, keepdims=True)
+        y = centered * lax.rsqrt(jnp.mean(jnp.square(centered), axis=-1, keepdims=True) + self.eps)
+        y = y if self.scale is None else y * jax.reshard(self.scale.value, norm_spec).astype(jnp.float32)
+        return (y if self.bias is None else y + jax.reshard(self.bias.value, norm_spec).astype(jnp.float32)).astype(self.dtype)
 
 
 class RMSNorm(module.Module):
-    """Normalizes the last axis in float32 by root mean square: `x / sqrt(mean(x^2) + eps) * scale`."""
+    """Normalize the last axis in float32 by root mean square: `x / sqrt(mean(x^2) + eps) * scale`."""
 
     scale: module.Param | None
     eps: float = jax.tree.static()
     dtype: Dtype = jax.tree.static()
 
     def __init__(self, dim: int, *, eps: float = 1e-6, use_scale: bool = True, dtype: Dtype = jnp.float32, param_dtype: Dtype = jnp.float32) -> None:
-        self.scale = module.Param(jnp.ones(dim, param_dtype)) if use_scale else None
+        self.scale = module.Param(jnp.ones(dim, param_dtype, out_sharding=sharding.spec(("norm",), shape=(dim,))), axes=("norm",)) if use_scale else None
         self.eps, self.dtype = eps, dtype
 
     @jax.named_scope("RMSNorm")
     def __call__(self, x: jt.Float[jt.Array, "*batch dim"]) -> jt.Float[jt.Array, "*batch dim"]:
-        xf = x.astype(jnp.float32)
-        rstd = jax.lax.rsqrt(jnp.mean(jnp.square(xf), axis=-1, keepdims=True) + self.eps)
-        return (xf * (rstd if self.scale is None else rstd * self.scale.value)).astype(self.dtype)
+        assert x.ndim >= 1 and (self.scale is None or x.shape[-1] == self.scale.value.shape[0])
+        x = x.astype(jnp.float32)
+        rstd = lax.rsqrt(jnp.mean(jnp.square(x), axis=-1, keepdims=True) + self.eps)
+        rstd = rstd if self.scale is None else rstd * jax.reshard(self.scale.value, sharding.spec(("norm",), exclude=_NORM_EXCLUDE, shape=(x.shape[-1],))).astype(jnp.float32)
+        return (x * rstd).astype(self.dtype)
 
 
 class BatchNorm(module.Module):
-    """Normalizes all axes except the last in float32 with two-pass running statistics. Returns `(y, updated_self)`."""
+    """Normalize all axes except the last in float32 with two-pass running statistics. Return `(y, updated_self)`."""
 
     scale: module.Param
     bias: module.Param
@@ -177,112 +221,108 @@ class BatchNorm(module.Module):
     var: BatchStat
     momentum: float = jax.tree.static()
     eps: float = jax.tree.static()
-    axis_name: str | tuple[str, ...] = jax.tree.static()
     training: bool = jax.tree.static(default=True)
     dtype: Dtype = jax.tree.static()
 
-    def __init__(
-        self, dim: int, *, momentum: float = 0.9, eps: float = 1e-5, axis_name: str | tuple[str, ...] = (), training: bool = True, dtype: Dtype = jnp.float32, param_dtype: Dtype = jnp.float32
-    ) -> None:
-        self.scale, self.bias = module.Param(jnp.ones(dim, param_dtype)), module.Param(jnp.zeros(dim, param_dtype))
-        self.mean, self.var = BatchStat(jnp.zeros(dim)), BatchStat(jnp.ones(dim))
-        self.momentum, self.eps, self.axis_name, self.training, self.dtype = momentum, eps, axis_name, training, dtype
+    def __init__(self, dim: int, *, momentum: float = 0.9, eps: float = 1e-5, training: bool = True, dtype: Dtype = jnp.float32, param_dtype: Dtype = jnp.float32) -> None:
+        norm_spec = sharding.spec(("norm",), shape=(dim,))
+        self.scale, self.bias = module.Param(jnp.ones(dim, param_dtype, out_sharding=norm_spec), axes=("norm",)), module.Param(jnp.zeros(dim, param_dtype, out_sharding=norm_spec), axes=("norm",))
+        self.mean, self.var = BatchStat(jnp.zeros(dim, out_sharding=norm_spec), axes=("norm",)), BatchStat(jnp.ones(dim, out_sharding=norm_spec), axes=("norm",))
+        self.momentum, self.eps, self.training, self.dtype = momentum, eps, training, dtype
 
     @jax.named_scope("BatchNorm")
     def __call__(self, x: jt.Float[jt.Array, "*batch dim"]) -> tuple[jt.Float[jt.Array, "*batch dim"], Self]:
-        xf = x.astype(jnp.float32)
+        assert x.ndim >= 1 and x.shape[-1] == self.scale.value.shape[0]
+        x = x.astype(jnp.float32)
+        norm_spec = sharding.spec(("norm",), exclude=_NORM_EXCLUDE, shape=(x.shape[-1],))
         if self.training:
-            axes, m = tuple(range(x.ndim - 1)), self.momentum
-            mean = jax.reshard(jax.lax.pmean(jnp.mean(xf, axis=axes), self.axis_name), jax.P())
-            var = jax.reshard(jax.lax.pmean(jnp.mean(jnp.square(xf - mean), axis=axes), self.axis_name), jax.P())
-            state = self.replace(mean=BatchStat(m * self.mean.value + (1 - m) * mean), var=BatchStat(m * self.var.value + (1 - m) * var))
+            count, momentum = x.size // x.shape[-1], self.momentum
+            mean = jnp.einsum("...c->c", x, out_sharding=norm_spec) / count
+            var = jnp.einsum("...c->c", jnp.square(x - lax.stop_gradient(mean)), out_sharding=norm_spec) / count
+            state = self.replace(mean=self.mean.replace(value=momentum * self.mean.value + (1 - momentum) * mean), var=self.var.replace(value=momentum * self.var.value + (1 - momentum) * var))
         else:
-            mean, var, state = self.mean.value, self.var.value, self
-        y = (xf - mean) * jax.lax.rsqrt(var + self.eps) * self.scale.value + self.bias.value
-        return y.astype(self.dtype), state
+            mean, var = jax.reshard(self.mean.value, norm_spec).astype(jnp.float32), jax.reshard(self.var.value, norm_spec).astype(jnp.float32)
+            state = self
+        scale, bias = jax.reshard(self.scale.value, norm_spec).astype(jnp.float32), jax.reshard(self.bias.value, norm_spec).astype(jnp.float32)
+        return ((x - mean) * lax.rsqrt(var + self.eps) * scale + bias).astype(self.dtype), state
 
 
 class MLP(module.Module):
-    """Computes `down(act(up(x)))`, or `down(act(gate(x)) * up(x))` when `gated=True`. Checkpoint names: `mlp_up`, `mlp_gate`, `mlp_down`."""
+    """Compute `down(act(up(x)))`, or `down(act(gate(x)) * up(x))` when `gated=True`. Checkpoint names: `mlp_up`, `mlp_gate`, `mlp_down`."""
 
     up: Linear
     down: Linear
     gate: Linear | None
-    act: Callable[[jt.Array], jt.Array] = jax.tree.static()
+    act: Act = jax.tree.static()
 
-    def __init__(
-        self,
-        dim: int,
-        hidden: int,
-        key: Key,
-        *,
-        act: Callable[[jt.Array], jt.Array] = jax.nn.gelu,
-        gated: bool = False,
-        bias: bool = False,
-        dtype: Dtype = jnp.float32,
-        param_dtype: Dtype = jnp.float32,
-    ) -> None:
-        k1, k2, k3 = jax.random.split(key, 3)
-        self.up = Linear(dim, hidden, k1, bias=bias, axes=("embed", "mlp"), dtype=dtype, param_dtype=param_dtype)
-        self.down = Linear(hidden, dim, k2, bias=bias, axes=("mlp", "embed"), dtype=dtype, param_dtype=param_dtype)
-        self.gate = Linear(dim, hidden, k3, bias=bias, axes=("embed", "mlp"), dtype=dtype, param_dtype=param_dtype) if gated else None
+    def __init__(self, dim: int, hidden: int, key: Key, *, act: Act = nn.gelu, gated: bool = False, down_init: Init | None = None, **opts: Unpack[_Opts]) -> None:
+        up_key, down_key, gate_key = jax.random.split(key, 3)
+        lin = partial(Linear, **_Opts({"bias": False, **opts}))
+        self.up, self.gate = lin(dim, hidden, up_key, axes=("embed", "mlp")), (lin(dim, hidden, gate_key, axes=("embed", "mlp")) if gated else None)
+        self.down = lin(hidden, dim, down_key, axes=("mlp", "embed")) if down_init is None else lin(hidden, dim, down_key, w_init=down_init, axes=("mlp", "embed"))
         self.act = act
 
     @jax.named_scope("MLP")
     def __call__(self, x: jt.Float[jt.Array, "*batch dim"]) -> jt.Float[jt.Array, "*batch dim"]:
-        u = ad_checkpoint.checkpoint_name(self.up(x), "mlp_up")
-        h = self.act(u) if self.gate is None else self.act(ad_checkpoint.checkpoint_name(self.gate(x), "mlp_gate")) * u
-        return ad_checkpoint.checkpoint_name(self.down(h), "mlp_down")
+        x = jnp.asarray(x, self.up.dtype)
+        if self.gate is not None:
+            in_spec = sharding.activation_spec(x.ndim, "activation_embed", reduced=(self.up.out_axis,), shape=x.shape)
+            x = jax.reshard(x, in_spec) if in_spec.reduced else x
+        up_out = ad_checkpoint.checkpoint_name(self.up(x), "mlp_up")
+        hidden = self.act(up_out) if self.gate is None else self.act(ad_checkpoint.checkpoint_name(self.gate(x), "mlp_gate")) * up_out
+        return ad_checkpoint.checkpoint_name(self.down(hidden), "mlp_down")
 
 
-def rope_tables(seq: jt.Int[jt.Array, "*batch"] | int, head_dim: int, theta: float = 10_000.0) -> Rope:
-    """Returns RoPE `(cos, sin)` tables with `sin`'s first half negated. `seq` may be a length or a position array."""
-    if head_dim % 2:
-        raise ValueError(f"head_dim must be even, got {head_dim}")
-    pos = jnp.arange(seq, dtype=jnp.float32) if jnp.ndim(seq) == 0 else jnp.asarray(seq, jnp.float32)
-    angles = pos[..., None] * (theta ** (-jnp.arange(0, head_dim, 2, dtype=jnp.float32) / head_dim))
-    c, s = jnp.cos(angles), jnp.sin(angles)
-    return jnp.concatenate((c, c), axis=-1), jnp.concatenate((-s, s), axis=-1)
+def rope_tables(seq: jt.Int[jt.ArrayLike, "*batch seq"] | int | tuple[jt.Int[jt.ArrayLike, "*batch seq"], ...], head_dim: int, theta: float | tuple[float, ...] = 10_000.0) -> Rope:
+    """Return float32 RoPE `(cos, sin)` tables of width `head_dim // 2`. Pass a length, a position array, or a tuple of position arrays for multi-axis RoPE."""
+    positions = seq if isinstance(seq, tuple) else (seq,)
+    if not positions or head_dim <= 0 or head_dim % (2 * len(positions)):
+        raise ValueError(f"head_dim ({head_dim}) must be positive and even, and divisible by {2 * len(positions)}")
+    if any(isinstance(pos, int) and pos < 0 for pos in positions):
+        raise ValueError(f"seq lengths must be non-negative, got {seq}")
+    thetas = theta if isinstance(theta, tuple) else (theta,) * len(positions)
+    if len(thetas) != len(positions) or any(not base > 0 for base in thetas):
+        raise ValueError(f"theta tuple length ({len(thetas)}) must match seq tuple length ({len(positions)}) with positive values")
+    axis_dim = head_dim // len(positions)
+    exponents = -jnp.arange(0, axis_dim, 2, dtype=jnp.float32) / axis_dim
+    parts = [(jnp.arange(pos, dtype=jnp.float32) if jnp.ndim(pos) == 0 else jnp.asarray(pos, jnp.float32))[..., None] * (base**exponents) for pos, base in zip(positions, thetas)]
+    angles = jnp.concatenate(parts, axis=-1)
+    return jnp.cos(angles), jnp.sin(angles)
 
 
-def apply_rope(x: jt.Float[jt.Array, "batch seq heads head_dim"], rope: Rope, layout: Literal["bthk", "bhtk"] = "bthk") -> jt.Float[jt.Array, "batch seq heads head_dim"]:
-    """Rotates `x` in float32 by `rope`'s tables, then casts back. TPU uses a 0/1 permutation matmul."""
-    if layout not in ("bthk", "bhtk"):
-        raise ValueError(f"layout must be 'bthk' or 'bhtk', got {layout!r}")
-    seq = x.shape[1] if layout == "bthk" else x.shape[2]
-    if rope[0].shape != rope[1].shape:
-        raise ValueError(f"rope cos {rope[0].shape} and sin {rope[1].shape} shapes must match")
+def apply_rope(x: jt.Float[jt.Array, "batch d1 d2 head_dim"], rope: Rope, layout: Literal["bthk", "bhtk"] = "bthk") -> jt.Float[jt.Array, "batch d1 d2 head_dim"]:
+    """Rotate `x` (or its leading `2 * rope[0].shape[-1]` dims for partial RoPE) in float32 using split-half RoPE and cast back."""
+    assert layout in ("bthk", "bhtk") and x.ndim == 4, f"expected 4D input and bthk/bhtk layout, got {x.shape}, {layout!r}"
+    assert rope[0].ndim >= 2 and rope[0].shape == rope[1].shape, f"rope tables must match with ndim >= 2, got {rope[0].shape}, {rope[1].shape}"
+    seq = x.shape[1 if layout == "bthk" else 2]
     if rope[0].shape[-2] != seq:
         raise ValueError(f"rope's tables have {rope[0].shape[-2]} positions for a seq of {seq}: give each of q and k its own tables")
-    if rope[0].shape[-1] != x.shape[-1]:
-        raise ValueError(f"rope head_dim {rope[0].shape[-1]} does not match x head_dim {x.shape[-1]}")
-    half, xf = x.shape[-1] // 2, x.astype(jnp.float32)
-    cos, sin = (t[..., :, None, :] if layout == "bthk" else t[..., None, :, :] for t in rope)
-
-    def permute(v: jt.Array) -> jt.Array:
-        perm = np.roll(np.eye(x.shape[-1], dtype=np.float32), half, axis=-1)
-        return jax.lax.dot_general(v, perm, (((v.ndim - 1,), (0,)), ((), ())), precision=(jax.lax.Precision.HIGHEST, jax.lax.Precision.DEFAULT))
-
-    rotated = jax.lax.platform_dependent(xf, tpu=permute, default=lambda v: jnp.roll(v, half, axis=-1))
-    return (xf * cos + rotated * sin).astype(x.dtype)
+    half = rope[0].shape[-1]
+    rot_dim = 2 * half
+    if rot_dim > x.shape[-1]:
+        raise ValueError(f"rope rotary dim ({rot_dim}) exceeds head_dim ({x.shape[-1]})")
+    cos, sin = (jnp.expand_dims(table, -2 if layout == "bthk" else -3) for table in rope)
+    dtype = x.dtype
+    rot = (x if rot_dim == x.shape[-1] else x[..., :rot_dim]).astype(jnp.float32)
+    first, second = rot[..., :half], rot[..., half:]
+    out = jnp.concatenate((first * cos - second * sin, second * cos + first * sin), axis=-1).astype(dtype)
+    return out if rot_dim == x.shape[-1] else jnp.concatenate((out, x[..., rot_dim:]), axis=-1)
 
 
 class Attention(module.Module):
-    """Multi-head / grouped-query attention with `q`, `k`, `v`, `out`, optional `qk_norm` (bool or norm factory), and RoPE.
-
-    Checkpoint names: `qkv`, `context`, `out_proj`. Requires whole sequences per device (`length` unsharded).
-    """
+    """Run multi-head or grouped-query self- or cross-attention with optional `qk_norm` and RoPE. Defaults: `kv_heads=heads`, `head_dim=dim // heads`, `scale=head_dim**-0.5`, `bias=False`, `dtype=param_dtype=float32`."""
 
     q: Linear
     k: Linear
     v: Linear
     out: Linear
-    q_norm: Callable[[jt.Array], jt.Array] | None
-    k_norm: Callable[[jt.Array], jt.Array] | None
+    q_norm: Act | None
+    k_norm: Act | None
     heads: int = jax.tree.static()
     kv_heads: int = jax.tree.static()
     head_dim: int = jax.tree.static()
-    impl: attention.Kernel = jax.tree.static()
+    scale: float = jax.tree.static()
+    impl: Kernel = jax.tree.static()
 
     def __init__(
         self,
@@ -290,169 +330,164 @@ class Attention(module.Module):
         key: Key,
         *,
         heads: int,
-        kv_heads: int,
-        head_dim: int,
-        qk_norm: bool | Callable[..., Callable[[jt.Array], jt.Array]] | None = None,
-        bias: bool = False,
-        impl: attention.Kernel = attention.Xla(),
-        dtype: Dtype = jnp.float32,
-        param_dtype: Dtype = jnp.float32,
+        kv_heads: int | None = None,
+        head_dim: int | None = None,
+        scale: float | None = None,
+        qk_norm: bool | Norm = False,
+        out_init: Init | None = None,
+        impl: Kernel = _XLA,
+        **opts: Unpack[_Opts],
     ) -> None:
-        if heads % kv_heads:
-            raise ValueError(f"heads ({heads}) must be divisible by kv_heads ({kv_heads})")
-        if impl.layout not in ("bthk", "bhtk"):
-            raise ValueError(f"impl.layout must be 'bthk' or 'bhtk', got {impl.layout!r}")
-        kq, kk, kv, ko = jax.random.split(key, 4)
-        self.q = Linear(dim, heads * head_dim, kq, bias=bias, axes=("embed", "heads"), dtype=dtype, param_dtype=param_dtype)
-        self.k = Linear(dim, kv_heads * head_dim, kk, bias=bias, axes=("embed", "heads"), dtype=dtype, param_dtype=param_dtype)
-        self.v = Linear(dim, kv_heads * head_dim, kv, bias=bias, axes=("embed", "heads"), dtype=dtype, param_dtype=param_dtype)
-        self.out = Linear(heads * head_dim, dim, ko, bias=bias, axes=("heads", "embed"), dtype=dtype, param_dtype=param_dtype)
-        norm = RMSNorm if qk_norm is True else (None if not qk_norm else qk_norm)
-        self.q_norm = None if norm is None else norm(head_dim, dtype=dtype, param_dtype=param_dtype)
-        self.k_norm = None if norm is None else norm(head_dim, dtype=dtype, param_dtype=param_dtype)
-        self.heads, self.kv_heads, self.head_dim, self.impl = heads, kv_heads, head_dim, impl
+        kv_heads = heads if kv_heads is None else kv_heads
+        head_dim = dim // heads if head_dim is None and heads > 0 and dim % heads == 0 else head_dim
+        if heads < 1 or kv_heads < 1 or heads % kv_heads or head_dim is None or head_dim < 1:
+            raise ValueError(f"dim ({dim}) must be divisible by positive heads ({heads}), heads divisible by kv_heads ({kv_heads}), and head_dim ({head_dim}) positive")
+        assert isinstance(qk_norm, bool) or callable(qk_norm), f"qk_norm must be bool or callable, got {qk_norm!r}"
+        q_key, k_key, v_key, out_key = jax.random.split(key, 4)
+        kv_shards = math.prod(jax.sharding.get_abstract_mesh().shape[ax] for ax in jax.tree.leaves(sharding.spec(("activation_kv_heads",)).partitions))
+        q_axis, kv_axis = (None if heads == 1 else "heads"), (None if kv_heads == 1 or kv_heads % kv_shards else "kv_heads")
+        q_dim, kv_dim = heads * head_dim, kv_heads * head_dim
+        lin = partial(Linear, **_Opts({"bias": False, **opts}))
+        self.q = lin(dim, q_dim, q_key, axes=("embed", q_axis))
+        self.k, self.v = lin(dim, kv_dim, k_key, axes=("embed", kv_axis)), lin(dim, kv_dim, v_key, axes=("embed", kv_axis))
+        self.out = lin(q_dim, dim, out_key, axes=(q_axis, "embed")) if out_init is None else lin(q_dim, dim, out_key, w_init=out_init, axes=(q_axis, "embed"))
+        norm: Norm | bool = RMSNorm if qk_norm is True else qk_norm
+        q_dtype, param_dtype = opts.get("preferred_element_type") or opts.get("dtype", jnp.float32), opts.get("param_dtype", jnp.float32)
+        self.q_norm, self.k_norm = (norm(head_dim, dtype=q_dtype, param_dtype=param_dtype), norm(head_dim, dtype=q_dtype, param_dtype=param_dtype)) if callable(norm) else (None, None)
+        self.heads, self.kv_heads, self.head_dim, self.scale, self.impl = heads, kv_heads, head_dim, (head_dim**-0.5 if scale is None else scale), impl
 
     @jax.named_scope("Attention")
-    def __call__(
-        self,
-        q: jt.Float[jt.Array, "batch q_seq dim"],
-        k: jt.Float[jt.Array, "batch kv_seq dim"] | None = None,
-        v: jt.Float[jt.Array, "batch kv_seq dim"] | None = None,
-        *,
-        mask: attention.Mask | None = None,
-        segment_ids: jt.Int[jt.Array, "batch q_seq"] | None = None,
-        kv_segment_ids: jt.Int[jt.Array, "batch kv_seq"] | None = None,
-        is_causal: bool,
-        rope: Rope | None = None,
-        kv_rope: Rope | None = None,
-    ) -> jt.Float[jt.Array, "batch q_seq dim"]:
-        rows, head_major = sharding.logical(("batch", "length")), self.impl.layout == "bhtk"
-        if rows[1]:
-            raise NotImplementedError("attention needs whole sequences on each device")
+    def __call__(self, x: Q, k: KV | None = None, v: KV | None = None, *, mask: Mask | None = None, segment_ids: Segs | None = None, is_causal: bool, rope: Ropes | None = None) -> Q:
+        """Run self-attention on `x`, or cross-attention of `x` over `k` and `v` (default `k`). Accept single values or `(q, kv)` pairs for `segment_ids` and `rope`. Checkpoint names: `qkv`, `context`, `out_proj`."""
         if k is None and v is not None:
             raise ValueError("pass k when passing v")
-        if k is None and kv_segment_ids is None:
-            kv_segment_ids = segment_ids
-        if k is None and kv_rope is None:
-            kv_rope = rope
-        if (segment_ids is None) != (kv_segment_ids is None):
-            raise ValueError("cross-attention takes segment_ids and kv_segment_ids together")
-        if (rope is None) != (kv_rope is None):
-            raise ValueError("cross-attention takes rope and kv_rope together")
-        q_spec = sharding.logical(("batch", "act_heads", "length", None) if head_major else ("batch", "length", "act_heads", None))
+        assert x.ndim == 3 and (k is None or (k.ndim == 3 and k.shape[0] == x.shape[0])) and (v is None or (v.ndim == 3 and k is not None and k.shape[:2] == v.shape[:2])), f"bad inputs: {x.shape}"
+        assert self.impl.layout in ("bthk", "bhtk"), f"unsupported attention layout: {self.impl.layout!r}"
+        row_axes = ("activation_batch", "activation_length")
+        if sharding.spec(row_axes)[1]:
+            raise NotImplementedError("attention needs whole sequences on each device")
+        if k is not None and segment_ids is not None and not isinstance(segment_ids, tuple) and x.shape[1] != k.shape[1]:
+            raise ValueError("cross-attention with different sequence lengths needs a (q, kv) segment_ids tuple")
+        head_major, q_axis, mesh = self.impl.layout == "bhtk", self.q.out_axis, jax.sharding.get_abstract_mesh().shape
+        q_shards, kv_shards = (math.prod(mesh[ax] for ax in jax.tree.leaves(sharding.spec((axis,)).partitions)) for axis in (q_axis, self.k.out_axis))
+        k_lin, v_lin = self.k, self.v
+        if self.kv_heads % kv_shards:
+            k_lin, v_lin = (lin.replace(w=lin.w.replace(axes=(None, lin.w.axes[-1])), b=None if lin.b is None else lin.b.replace(axes=()), out_axis=None) for lin in (self.k, self.v))
+        q_spec = sharding.activation_spec(3, "activation_embed", reduced=(q_axis,), shape=x.shape)
+        kv_spec = sharding.activation_spec(3, "activation_embed", reduced=(k_lin.out_axis,), shape=x.shape if k is None else k.shape)
+        in_spec = jax.P(*q_spec.partitions)
+        q_in = jnp.asarray(x, self.q.dtype, out_sharding=in_spec)
+        k_in = q_in if k is None else jnp.asarray(k, k_lin.dtype, out_sharding=in_spec)
+        k_in = jax.reshard(k_in, kv_spec) if v is None and kv_spec.reduced else k_in
+        q_in = k_in if k is None and q_spec.reduced == kv_spec.reduced else q_in
+        v_in = k_in if v is None else jnp.asarray(v, v_lin.dtype, out_sharding=in_spec)
+        segs = segment_ids if segment_ids is None or isinstance(segment_ids, tuple) else (segment_ids, segment_ids)
+        q_rope: Rope | None = None
+        kv_rope: Rope | None = None
+        if rope is not None:
+            r0, r1 = rope
+            if isinstance(r0, tuple):
+                assert isinstance(r1, tuple), "rope pair must contain two (cos, sin) tuples"
+                q_rope, kv_rope = r0, r1
+            else:
+                assert not isinstance(r1, tuple), "rope must be (cos, sin) or ((q_cos, q_sin), (kv_cos, kv_sin))"
+                q_rope = kv_rope = (r0, r1)
 
-        def project(lin: Linear, x: jt.Array) -> jt.Array:
-            if not head_major:
-                return ad_checkpoint.checkpoint_name(lin(x), "qkv").reshape(*x.shape[:-1], -1, self.head_dim)
-            x = jnp.asarray(x, lin.dtype)
-            w = jnp.reshape(lin.w.value.astype(x.dtype), (-1, self.head_dim, x.shape[-1]), out_sharding=jax.P(q_spec[1], None, None))
-            y = jnp.einsum("btd,hkd->bhtk", x, w, out_sharding=q_spec)
-            return ad_checkpoint.checkpoint_name(y if lin.b is None else y + lin.b.value.astype(y.dtype).reshape(-1, 1, self.head_dim), "qkv")
+        def project(lin: Linear, inp: jt.Float[jt.Array, "batch seq dim"], num_heads: int) -> jt.Float[jt.Array, "batch d1 d2 head_dim"]:
+            out_shape = (inp.shape[0], inp.shape[1], num_heads, self.head_dim)
+            y = jnp.reshape(lin(inp), out_shape, out_sharding=sharding.spec((*row_axes, lin.out_axis, "activation_head_dim"), shape=out_shape))
+            return ad_checkpoint.checkpoint_name(jnp.swapaxes(y, 1, 2) if head_major else y, "qkv")
 
-        k = q if k is None else k
-        q, k, v = project(self.q, q), project(self.k, k), project(self.v, k if v is None else v)
-        if self.q_norm is not None and self.k_norm is not None:
-            q, k = self.q_norm(q), self.k_norm(k)
-        if rope is not None and kv_rope is not None:
-            q, k = apply_rope(q, rope, self.impl.layout), apply_rope(k, kv_rope, self.impl.layout)
-        segment_ids, kv_segment_ids = jax.tree.map(lambda t: jax.reshard(t, rows), (segment_ids, kv_segment_ids))
-        if mask is not None:
-            bhqk = sharding.logical(("batch", "act_heads", None, None))
-            mask = jax.reshard(mask, jax.P(*(a if n > 1 else None for a, n in zip(bhqk[4 - mask.ndim :], mask.shape))))
-
-        @jax.shard_map(out_specs=q_spec, check_vma=False)
-        def attend(q: jt.Array, k: jt.Array, v: jt.Array, mask: attention.Mask | None, segment_ids: jt.Array | None, kv_segment_ids: jt.Array | None) -> jt.Array:
-            return self.impl(q, k, v, mask, segment_ids, kv_segment_ids, is_causal=is_causal, scale=self.head_dim**-0.5)
-
-        context = attend(q, k, v, mask, segment_ids, kv_segment_ids)
-        if not head_major:
-            context = ad_checkpoint.checkpoint_name(context.reshape(*context.shape[:2], self.heads * self.head_dim), "context")
-            return ad_checkpoint.checkpoint_name(self.out(context), "out_proj")
-        context = ad_checkpoint.checkpoint_name(jnp.asarray(context, self.out.dtype), "context")
-        reduced = set(sharding.mesh_axes(rows))
-        w = jax.reshard(self.out.w.value.astype(context.dtype), jax.P(None, q_spec[1], reduced=reduced))
-        w = jnp.reshape(w, (-1, self.heads, self.head_dim), out_sharding=jax.P(None, q_spec[1], None, reduced=reduced))
-        y = jnp.einsum("bhtk,dhk->btd", context, w, out_sharding=sharding.logical(("batch", "length", "act_embed")))
-        return ad_checkpoint.checkpoint_name(y if self.out.b is None else y + self.out.b.value.astype(y.dtype), "out_proj")
-
-
-def gather_weights[T](tree: T) -> T:
-    """All-gathers each Variable in `tree` inside a `shard_map` (naming moved tensors `'weights'`) so backward reduce-scatters."""
-
-    def leaf(v: Any) -> Any:
-        if not isinstance(v, module.Variable) or not v.axes:
-            return v
-        names, value = v.axes[len(v.axes) - v.value.ndim :], v.value
-        for i, (held, want) in enumerate(zip(sharding.logical(names), sharding.logical(("batch", *names))[1:], strict=True)):
-            held_axes, want_axes = sharding.mesh_axes((held,)), sharding.mesh_axes((want,))
-            moved = tuple(a for a in held_axes if a not in want_axes)
-            assert held_axes[len(held_axes) - len(moved) :] == moved, f"the gathered mesh axes {moved} must be the minor axes of {held_axes}"
-            if moved:
-                value = jax.lax.all_gather(value, moved, axis=i, tiled=True)
-        return v if value is v.value else v.replace(value=ad_checkpoint.checkpoint_name(value, "weights"))
-
-    return jax.tree.map(leaf, tree, is_leaf=lambda x: isinstance(x, module.Variable))
+        q_heads, k_heads, v_heads = project(self.q, q_in, self.heads), project(k_lin, k_in, self.kv_heads), project(v_lin, v_in, self.kv_heads)
+        q_heads, k_heads = (q_heads if self.q_norm is None else self.q_norm(q_heads)), (k_heads if self.k_norm is None else self.k_norm(k_heads))
+        q_heads, k_heads = (q_heads if q_rope is None else apply_rope(q_heads, q_rope, self.impl.layout)), (k_heads if kv_rope is None else apply_rope(k_heads, kv_rope, self.impl.layout))
+        q_axes = ("activation_batch", q_axis, "activation_length", "activation_head_dim") if head_major else (*row_axes, q_axis, "activation_head_dim")
+        if self.kv_heads > 1 and q_shards > 1:
+            if self.kv_heads % q_shards == 0:
+                if sharding.spec((k_lin.out_axis,)) != sharding.spec((q_axis,)):
+                    k_heads, v_heads = sharding.reshard((k_heads, v_heads), q_axes)
+            elif q_shards % self.kv_heads == 0:
+                head_axis, rep = (1 if head_major else 2), q_shards // self.kv_heads
+                k_heads, v_heads = sharding.reshard((jnp.repeat(k_heads, rep, axis=head_axis), jnp.repeat(v_heads, rep, axis=head_axis)), q_axes)
+            else:
+                raise ValueError(f"kv_heads ({self.kv_heads}) and head mesh shards ({q_shards}) must divide each other")
+        attn_spec = sharding.spec(q_axes, shape=q_heads.shape)
+        mask = sharding.reshard(mask, ("activation_batch", q_axis, "activation_length", "activation_kv_length"))
+        run = jax.shard_map(lambda q_, k_, v_, m_, s_: self.impl(q_, k_, v_, m_, s_, is_causal=is_causal, scale=self.scale), out_specs=attn_spec, check_vma=isinstance(self.impl, attention.Xla))
+        ctx = ad_checkpoint.checkpoint_name(jnp.asarray(run(q_heads, k_heads, v_heads, mask, sharding.reshard(segs, row_axes)), self.out.dtype), "context")
+        ctx_spec = sharding.activation_spec(3, q_axis, shape=(q_in.shape[0], q_in.shape[1], self.heads * self.head_dim))
+        return ad_checkpoint.checkpoint_name(self.out(jnp.reshape(jnp.swapaxes(ctx, 1, 2) if head_major else ctx, (q_in.shape[0], q_in.shape[1], -1), out_sharding=ctx_spec)), "out_proj")
 
 
-class Stacked[L: Callable[..., jt.Array]](module.Module):
-    """Stacks `n` layers from `make(key)` along a leading `'layers'` axis and runs them in `lax.scan`.
-
-    `remat` names saved intermediates per layer (`()` saves none; `None` disables remat). `gather=True` gathers FSDP
-    weights per layer (named `'weights'`); `gather=False` lets layers call `gather_weights` inside a `shard_map`.
-    """
+class Stacked[L](module.Module):
+    """Stack `n` layers from `make(key)` along a leading `'layers'` axis and run them with `lax.scan`. Set `remat` to checkpoint names or a `jax.checkpoint_policies` policy."""
 
     layers: L
     n: int = jax.tree.static()
-    remat: tuple[str, ...] | None = jax.tree.static()
+    remat: tuple[str, ...] | Callable[..., Any] | None = jax.tree.static()
     unroll: int = jax.tree.static()
-    gather: bool = jax.tree.static()
 
-    def __init__(self, make: Callable[[Key], L], n: int, key: Key, *, remat: tuple[str, ...] | None = None, unroll: int | bool = 1, gather: bool = True) -> None:
-        if n < 1:
-            raise ValueError(f"n must be at least 1, got {n}")
-        unroll_n = (n if unroll else 1) if isinstance(unroll, bool) else unroll
-        if unroll_n < 1:
-            raise ValueError(f"unroll must be at least 1, got {unroll}")
+    def __init__(self, make: Callable[[Key], L], n: int, key: Key, *, remat: tuple[str, ...] | Callable[..., Any] | None = None, unroll: int | bool = 1) -> None:
+        if n < 1 or (not isinstance(unroll, bool) and unroll < 1):
+            raise ValueError(f"need n >= 1 and positive unroll, got n={n}, unroll={unroll}")
+        self.__dict__ = self.from_layers(lax.map(make, jax.random.split(key, n)), n, remat=remat, unroll=unroll).__dict__
 
-        def stacked(x: Any) -> Any:
-            return x.replace(axes=("layers", *(x.axes or (None,) * (x.value.ndim - 1)))) if isinstance(x, module.Variable) else x
+    @classmethod
+    def from_layers(cls, layers: L, n: int, *, remat: tuple[str, ...] | Callable[..., Any] | None = None, unroll: int | bool = 1) -> Self:
+        """Wrap pre-stacked `layers` of length `n` along a leading `'layers'` axis."""
+        if n < 1 or (not isinstance(unroll, bool) and unroll < 1):
+            raise ValueError(f"need n >= 1 and positive unroll, got n={n}, unroll={unroll}")
+        shard_layers = bool(sharding.spec(("layers",), shape=(n,))[0])
 
-        self.layers = jax.tree.map(stacked, jax.lax.map(make, jax.random.split(key, n)), is_leaf=lambda x: isinstance(x, module.Variable))
-        self.n, self.remat, self.unroll, self.gather = n, remat, unroll_n, gather
+        def tag(var: Any) -> Any:
+            if not isinstance(var, module.Variable):
+                return var
+            assert var.value.ndim >= 1 and var.value.shape[0] == n, f"stacked leaf must have leading axis {n}, got {var.value.shape}"
+            assert len(var.axes) <= var.value.ndim - 1, f"variable axes {var.axes} exceed unstacked rank {var.value.ndim - 1}"
+            axes = ("layers", *var.axes, *(None,) * (var.value.ndim - 1 - len(var.axes)))
+            return var.replace(value=jax.reshard(var.value, sharding.spec(axes, shape=var.value.shape)) if shard_layers else var.value, axes=axes)
+
+        if isinstance(unroll, bool):
+            unroll = n if unroll else 1
+        obj = object.__new__(cls)
+        obj.__dict__ = {"layers": jax.tree.map(tag, layers, is_leaf=lambda node: isinstance(node, module.Variable)), "n": n, "remat": remat, "unroll": unroll}
+        return obj
 
     @jax.named_scope("Stacked")
-    def __call__(self, x: jt.Array, *args: Any, key: Key | None = None, **kwargs: Any) -> jt.Array:
-        def move(v: Any) -> Any:
-            if not isinstance(v, module.Variable) or not v.axes:
-                return v
-            want = jax.P(*sharding.logical(("batch", *v.axes[len(v.axes) - v.value.ndim :]))[1:])
-            if jax.typeof(v.value).sharding.spec == want:
-                return v
-            return v.replace(value=ad_checkpoint.checkpoint_name(jax.reshard(v.value, want), "weights"))
+    def __call__(self, x: jt.Shaped[jt.Array, "..."], *args: Any, key: Key | None = None, **kwargs: Any) -> jt.Shaped[jt.Array, "..."]:
+        def unshard(var: Any) -> Any:
+            if not isinstance(var, module.Variable) or not var.axes:
+                return var
+            axes = (None, *var.axes[max(1, len(var.axes) - var.value.ndim + 1) :])
+            return var.replace(value=jax.reshard(var.value, sharding.spec(axes, shape=var.value.shape)) if self.n > 1 else var.value, axes=axes)
 
-        def step(h: jt.Array, xs: tuple[L, Key | None]) -> tuple[jt.Array, None]:
-            layer, k = xs
-            if self.gather:
-                layer = jax.tree.map(move, layer, is_leaf=lambda x: isinstance(x, module.Variable))
-            return (layer(h, *args, **kwargs) if k is None else layer(h, *args, key=k, **kwargs)), None
+        def step(hidden: jt.Shaped[jt.Array, "..."], xs: tuple[Any, Key | None]) -> tuple[jt.Shaped[jt.Array, "..."], None]:
+            layer, subkey = xs
+            return (layer(hidden, *args, **kwargs) if subkey is None else layer(hidden, *args, key=subkey, **kwargs)), None
 
-        run = step if self.remat is None else jax.checkpoint(step, policy=jax.checkpoint_policies.save_only_these_names(*self.remat), prevent_cse=self.unroll != 1)
-        return jax.lax.scan(run, x, (self.layers, None if key is None else jax.random.split(key, self.n)), length=self.n, unroll=self.unroll)[0]
+        layers = jax.tree.map(unshard, self.layers, is_leaf=lambda node: isinstance(node, module.Variable)) if sharding.spec(("layers",))[0] else self.layers
+        policy = jax.checkpoint_policies.save_only_these_names(*self.remat) if isinstance(self.remat, tuple) else self.remat
+        run = step if policy is None else jax.checkpoint(step, policy=policy, prevent_cse=self.unroll != 1 or self.n == 1)
+        return lax.scan(run, x, (layers, None if key is None else jax.random.split(key, self.n)), length=self.n, unroll=self.unroll)[0]
 
 
 class Dropout(module.Module):
-    """Inverted dropout, active when `training=True`. Switch off with `model.train(False)`."""
+    """Apply inverted dropout when `training=True`. Call `model.train(False)` to disable."""
 
     rate: float = jax.tree.static()
     training: bool = jax.tree.static(default=True)
+    axes: tuple[sharding.Axis, ...] | None = jax.tree.static(default=None)
+
+    def __post_init__(self) -> None:
+        if not 0.0 <= self.rate <= 1.0:
+            raise ValueError(f"rate must be in [0, 1], got {self.rate}")
 
     @jax.named_scope("Dropout")
     def __call__(self, x: jt.Float[jt.Array, "*shape"], key: Key) -> jt.Float[jt.Array, "*shape"]:
-        if not 0.0 <= self.rate <= 1.0:
-            raise ValueError(f"rate must be in [0, 1], got {self.rate}")
         if not self.training or self.rate == 0.0:
             return x
         if self.rate == 1.0:
             return jnp.zeros_like(x)
-        keep = 1.0 - self.rate
-        return jnp.where(jax.random.bernoulli(key, keep, x.shape, out_sharding=jax.typeof(x).sharding), x * (1.0 / keep), 0)
+        embed_axis = "activation_embed" if x.ndim <= 3 else None
+        out_spec = sharding.activation_spec(x.ndim, embed_axis, shape=x.shape) if self.axes is None else sharding.spec(self.axes, shape=x.shape)
+        return jnp.where(jax.random.bernoulli(key, 1.0 - self.rate, x.shape, out_sharding=out_spec), x * (1.0 / (1.0 - self.rate)), 0)

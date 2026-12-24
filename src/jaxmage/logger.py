@@ -1,83 +1,78 @@
-"""Non-blocking metric logging to sinks such as Print and WandB."""
+"""Log metrics without blocking to sinks such as Print and WandB."""
 
 import collections
+import contextlib
 import time
-from typing import Any, Protocol, Self
+from typing import Any
 
 import jax
-import numpy as np
 
 from jaxmage import optim
 
 type Metrics = dict[str, optim.Scalar]
 type Values = dict[str, float]
-type _Entry = tuple[int, Metrics, dict[str, optim.Schedule], optim.Count | optim.Scalar, float]
 
 
-class Sink(Protocol):
-    """Metric destination. `open` and `close` are optional."""
+class Sink:
+    """Receive logged metrics. Override `open` and `close` when needed."""
 
-    def open(self) -> None:
-        return None
-
+    def open(self) -> None: ...
     def log(self, step: int, values: Values) -> None: ...
-
-    def close(self, preempted: bool) -> None:
-        return None
+    def close(self, preempted: bool) -> None: ...
 
 
-class Logger:
-    """Logs metrics `lag` calls late so device reads do not stall training. Evaluates `host` Schedules on host with numpy."""
+class Logger(contextlib.AbstractContextManager):
+    """Log metrics `lag` calls late so device reads do not stall training. Evaluate `host` Schedules on host with numpy."""
 
     def __init__(self, *sinks: Sink, should_log: bool, lag: int = 3, **host: optim.Schedule) -> None:
-        self._sinks = sinks if should_log else ()
-        self._lag, self._host = lag, host
-        self._queue: collections.deque[_Entry] = collections.deque()
+        if lag < 0:
+            raise ValueError(f"lag must be >= 0, got {lag}")
+        assert all(isinstance(sink, Sink) for sink in sinks)
+        self._sinks, self._lag, self._host = sinks if should_log else (), lag, host
+        self._queue: collections.deque[tuple[int, Metrics, dict[str, optim.Schedule], Any, float]] = collections.deque()
         self._last: tuple[int, float] | None = None
         for sink in self._sinks:
             sink.open()
 
     def __call__(self, step: int, metrics: Metrics, *, position: optim.Count | optim.Scalar | None = None, **host: optim.Schedule) -> None:
-        if not self._sinks:
-            return
-        at_pos = step if position is None else position
-        self._queue.append((step, metrics, self._host | host, at_pos, time.perf_counter()))
-        if len(self._queue) > self._lag:
-            self._flush(*self._queue.popleft())
+        assert step >= 0
+        if self._sinks:
+            self._queue.append((step, dict(metrics), self._host | host, step if position is None else position, time.perf_counter()))
+            self._drain(self._lag)
 
     def close(self, preempted: bool = False) -> None:
-        while self._queue:
-            self._flush(*self._queue.popleft())
+        """Flush queued metrics and close all sinks."""
+        self._drain(0)
         for sink in self._sinks:
             sink.close(preempted)
         self._sinks = ()
 
-    def __enter__(self) -> Self:
-        return self
-
     def __exit__(self, *exc: object) -> None:
         self.close()
 
-    def _flush(self, step: int, metrics: Metrics, host: dict[str, optim.Schedule], position: optim.Count | optim.Scalar, at: float) -> None:
-        pos = np.asarray(position).item()
-        vals = jax.tree.map(float, metrics) | {k: float(v.np(pos)) for k, v in host.items()}
-        if self._last is None or step > self._last[0]:
-            if self._last is not None:
-                vals["step_time"] = (at - self._last[1]) / (step - self._last[0])
-            self._last = step, at
-        for sink in self._sinks:
-            sink.log(step, vals)
+    def _drain(self, keep: int) -> None:
+        while len(self._queue) > keep:
+            step, metrics, host, position, timestamp = self._queue.popleft()
+            host_metrics, host_pos = jax.device_get((metrics, position))
+            pos = host_pos.item() if hasattr(host_pos, "item") else host_pos
+            values = jax.tree.map(float, host_metrics) | {name: float(sched.np(pos)) for name, sched in host.items()}
+            if self._last is None or step > self._last[0]:
+                if self._last is not None:
+                    values["step_time"] = (timestamp - self._last[1]) / (step - self._last[0])
+                self._last = (step, timestamp)
+            for sink in self._sinks:
+                sink.log(step, values)
 
 
 class Print(Sink):
-    """Prints each step and its metrics on one line."""
+    """Print each step and its metrics on one line."""
 
     def log(self, step: int, values: Values) -> None:
-        print(f"{step}: " + ", ".join(f"{k} {v:.4g}" for k, v in values.items()), flush=True)
+        print(f"{step}: " + ", ".join(f"{name} {value:.4g}" for name, value in values.items()), flush=True)
 
 
 class WandB(Sink):
-    """Weights & Biases sink. Pass `run_id` to resume a run; extra keyword arguments go to `wandb.init`."""
+    """Send metrics to Weights & Biases. Pass `run_id` to resume a run; extra keyword arguments go to `wandb.init`."""
 
     def __init__(self, project: str, run_id: str | None = None, **init: Any) -> None:
         self._init: dict[str, Any] = {"project": project, "id": run_id, "resume": "allow"} | init

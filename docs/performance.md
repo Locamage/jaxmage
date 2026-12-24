@@ -40,7 +40,8 @@ Do not use these settings:
 
 - **Attention.** Use a kernel: `Attention(impl=jm.attention.Xla("cudnn"))` on GPU, and `jm.attention.Splash()` on
   TPU. The default `Xla()` keeps the full attention scores in memory. On GPT base, cuDNN decreases the step from
-  73.3 ms to 52.8 ms and the memory from 14.8 GB to 5.1 GB.
+  73.3 ms to 52.8 ms and the memory from 14.8 GB to 5.1 GB. On TPU, `Splash(blocks=...)` tunes tile sizes,
+  `window_size` skips masked blocks statically, and `segment_ids` skips packed-document tiles dynamically.
 - **Scan.** Use `Stacked(..., unroll=True)` for the fastest step. A rolled scan compiles faster and uses less
   memory. With the `minimal` remat, a rolled scan is as fast as an unrolled scan. Do not unroll part of the scan:
   `unroll=2` to 8 is slower than both.
@@ -55,12 +56,13 @@ Do not use these settings:
   For example, 48 layers on a TPU v6e compile in 6.6 s rolled and 64.7 s unrolled.
 - **Remat.** The `minimal` names are `("qkv", "out_proj", "mlp_up", "mlp_gate", "mlp_down")`: the matmul outputs.
   The default `remat=None` keeps all values, including `"weights"`, the gathered weights of each layer. For large
-  models, give names without `"weights"`. The backward pass then gathers the weights again.
-- **Loss.** Give the head weight to the loss: `jm.cross_entropy(x, labels, weight)`. Do not make the logits
+  models, give names without `"weights"`. The backward pass then gathers the weights again. You can also pass any
+  `jax.checkpoint_policies` callable (such as `dots_with_no_batch_dims_saveable` or `save_and_offload_only_these_names`).
+- **Loss.** Use the fused loss: `jm.fused_cross_entropy(x, labels, weight)`. Do not make the logits
   yourself. For vocab 50304 and 16k rows, the time decreases from 20.8 ms to 16.1 ms and the memory from 6.6 GB to
   0.7 GB. Use the default `chunk`. Larger chunks give less than 1% in a full step and use more memory. To divide
   the memory of the gathered head weight, split the vocab over a tensor-parallel axis: set
-  `jm.rules(jm.TP_VOCAB)`. It lists that axis first, as `("vocab", ("tp", "fsdp"))`. The other order adds a
+  `jm.rules(jm.TP_VOCAB)`. It lists that axis first, as `{"vocab": ("tp", "fsdp")}`. The other order adds a
   permute of the weight.
 - **Precision.** Set `dtype=jnp.bfloat16` and keep `param_dtype` as float32. The norms, softmaxes and losses
   calculate in float32.
