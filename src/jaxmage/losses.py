@@ -9,10 +9,11 @@ import jax.numpy as jnp
 import jaxtyping as jt
 
 type Scalar = jt.Float32[jt.Array, ""]
-type Bias = jt.Float[jt.ArrayLike, ""]
+type Bias = jt.Float[jt.ArrayLike, ""] | None
 type Features = jt.Float[jt.Array, "*rows dim"]
+type Weight = jt.Float[jt.Array, "cols dim"]
 type Labels = jt.Int[jt.ArrayLike, "*rows"]
-type RowMask = jt.Bool[jt.ArrayLike, "#*rows"]
+type Mask = jt.Bool[jt.ArrayLike, "#*rows"]
 type EntryMask = jt.Bool[jt.ArrayLike, "#*rows #cols"] | jt.Bool[jt.ArrayLike, ""]
 type VocabTargets = jt.Float[jt.ArrayLike, "*rows vocab"] | jt.Bool[jt.ArrayLike, "*rows vocab"]
 type ColTargets = jt.Float[jt.ArrayLike, "*rows cols"] | jt.Bool[jt.ArrayLike, "*rows cols"]
@@ -35,8 +36,7 @@ def softmax_loss(
     z: jt.Float[jt.Array, "*rows vocab"], targets: jt.Float[jt.Array, "*rows vocab"] | jt.Bool[jt.Array, "*rows vocab"], z_loss: float = 0.0
 ) -> tuple[jt.Float32[jt.Array, "*rows"], jt.Float32[jt.Array, "*rows vocab"]]:
     """Return per-row softmax cross-entropy with optional `z_loss` and `d/dz` (arXiv:2610.31642)."""
-    assert z.shape == targets.shape and z.ndim >= 1, f"z{z.shape} and targets{targets.shape} must match with ndim >= 1"
-    assert z_loss >= 0.0, f"z_loss must be >= 0, got {z_loss}"
+    assert z.shape == targets.shape and z.ndim >= 1 and z_loss >= 0.0, f"invalid z{z.shape}, targets{targets.shape}, z_loss={z_loss}"
     z = z.astype(jnp.float32)
     top = jnp.max(z, axis=-1)
     top_safe = jnp.where(jnp.isneginf(top), 0.0, top)
@@ -77,11 +77,10 @@ def sigmoid_loss(
     return jnp.sum(_mask(jnp.log1p(exp_neg) + term, mask), axis=axis), _mask(grad, mask)
 
 
-def _dense(logits: jt.Float[jt.Array, "*rows cols"], labels: Labels | VocabTargets | ColTargets, mask: RowMask | EntryMask, classes: int | None, z_loss: float | None) -> Scalar:
+def _dense(logits: jt.Float[jt.Array, "*rows cols"], labels: Labels | VocabTargets | ColTargets, mask: Mask | EntryMask, classes: int | None, z_loss: float | None) -> Scalar:
     """Compute float32 softmax (`z_loss` is float) or sigmoid (`z_loss` is None) cross-entropy with analytic backward."""
-    assert logits.ndim >= 1, f"logits must have at least 1 dim, got {logits.shape}"
     spec, cols = jax.typeof(logits).sharding.spec, logits.shape[-1]
-    assert not spec.unreduced, f"logits must not be unreduced, got {spec}"
+    assert logits.ndim >= 1 and not spec.unreduced, f"invalid logits{logits.shape} with spec {spec}"
     spec = jax.P(*spec.partitions)
     logits = jax.reshard(logits, spec)
     labels_arr, is_sigmoid = jnp.asarray(labels), z_loss is None
@@ -121,27 +120,17 @@ def _dense(logits: jt.Float[jt.Array, "*rows cols"], labels: Labels | VocabTarge
 
 @jax.named_scope("fused_loss")
 def fused_loss(
-    x: Features,
-    labels: Labels,
-    weight: jt.Float[jt.Array, "cols dim"],
-    row_loss: RowLoss = softmax_loss,
-    *,
-    mask: RowMask = True,
-    chunk: int = 2048,
-    classes: int | None = None,
-    bias: Bias | None = None,
-    exclude: Exclude = None,
+    x: Features, labels: Labels, weight: Weight, row_loss: RowLoss = softmax_loss, *, mask: Mask = True, chunk: int = 2048, classes: int | None = None, bias: Bias = None, exclude: Exclude = None
 ) -> tuple[Scalar, jt.Bool[jt.Array, "*rows"]]:
     """Return `(loss, correct)` from chunked `x weight^T` (+ `bias`) with `row_loss` without materializing logits."""
-    assert x.ndim >= 2 and weight.ndim == 2 and x.shape[-1] == weight.shape[1], f"incompatible x{x.shape} and weight{weight.shape}"
+    x_spec, w_spec = jax.typeof(x).sharding.spec, jax.typeof(weight).sharding.spec
+    assert x.ndim >= 2 and weight.ndim == 2 and x.shape[-1] == weight.shape[1] and not x_spec.unreduced and not w_spec.unreduced, f"invalid x{x.shape} ({x_spec}) or weight{weight.shape} ({w_spec})"
     row_shape, y = x.shape[:-1], jnp.asarray(labels)
     if chunk < 1 or (classes is not None and not 1 <= classes <= weight.shape[0]) or not jnp.issubdtype(y.dtype, jnp.integer) or y.shape != row_shape:
         raise ValueError(f"need chunk >= 1, classes in [1, {weight.shape[0]}], integer labels of shape {row_shape}; got chunk={chunk}, classes={classes}, labels={y.dtype}{y.shape}")
     bias_in, mask_in = None if bias is None else jnp.asarray(bias), None if mask is True else jnp.broadcast_to(jnp.asarray(mask, bool), row_shape)
     assert bias_in is None or bias_in.ndim == 0, f"bias must be scalar, got {bias_in.shape}"
     exclude_fn, row_vals_in, col_vals_in = (None, None, None) if exclude is None else exclude
-    x_spec, w_spec = jax.typeof(x).sharding.spec, jax.typeof(weight).sharding.spec
-    assert not x_spec.unreduced and not w_spec.unreduced, f"x and weight must not be unreduced, got {x_spec}, {w_spec}"
     x_spec, w_spec = jax.P(*x_spec.partitions), jax.P(*w_spec.partitions)
     x, weight = jax.reshard(x, x_spec), jax.reshard(weight, w_spec)
 
@@ -230,22 +219,20 @@ def fused_loss(
 
 @jax.named_scope("fused_cross_entropy")
 def fused_cross_entropy(
-    x: Features, labels: Labels, weight: jt.Float[jt.Array, "vocab dim"], *, mask: RowMask = True, z_loss: float = 0.0, chunk: int = 2048, classes: int | None = None, exclude: Exclude = None
+    x: Features, labels: Labels, weight: jt.Float[jt.Array, "vocab dim"], *, mask: Mask = True, z_loss: float = 0.0, chunk: int = 2048, classes: int | None = None, exclude: Exclude = None
 ) -> Scalar:
     """Return mean float32 softmax cross-entropy (+ `z_loss * lse^2`) of `x weight^T` without materializing logits."""
     return fused_loss(x, labels, weight, softmax_loss if not z_loss else lambda logits, one_hot: softmax_loss(logits, one_hot, z_loss), mask=mask, chunk=chunk, classes=classes, exclude=exclude)[0]
 
 
 @jax.named_scope("fused_sigmoid_cross_entropy")
-def fused_sigmoid_cross_entropy(
-    x: Features, labels: Labels, weight: jt.Float[jt.Array, "cols dim"], *, mask: RowMask = True, chunk: int = 2048, classes: int | None = None, bias: Bias | None = None, exclude: Exclude = None
-) -> Scalar:
+def fused_sigmoid_cross_entropy(x: Features, labels: Labels, weight: Weight, *, mask: Mask = True, chunk: int = 2048, classes: int | None = None, bias: Bias = None, exclude: Exclude = None) -> Scalar:
     """Return per-row summed float32 sigmoid cross-entropy of `x weight^T + bias` averaged over active rows."""
     return fused_loss(x, labels, weight, sigmoid_loss, mask=mask, chunk=chunk, classes=classes, bias=bias, exclude=exclude)[0]
 
 
 @jax.named_scope("cross_entropy")
-def cross_entropy(logits: jt.Float[jt.Array, "*rows vocab"], labels: Labels | VocabTargets, *, mask: RowMask = True, z_loss: float = 0.0, classes: int | None = None) -> Scalar:
+def cross_entropy(logits: jt.Float[jt.Array, "*rows vocab"], labels: Labels | VocabTargets, *, mask: Mask = True, z_loss: float = 0.0, classes: int | None = None) -> Scalar:
     """Return mean float32 softmax cross-entropy (+ `z_loss * lse^2`) over masked positions for class ids or soft targets."""
     return _dense(logits, labels, mask, classes, z_loss)
 

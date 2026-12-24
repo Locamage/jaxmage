@@ -56,10 +56,9 @@ class Logger(contextlib.AbstractContextManager):
             host_metrics, host_pos = jax.device_get((metrics, position))
             pos = host_pos.item() if hasattr(host_pos, "item") else host_pos
             values = jax.tree.map(float, host_metrics) | {name: float(sched.np(pos)) for name, sched in host.items()}
-            if self._last is None or step > self._last[0]:
-                if self._last is not None:
-                    values["step_time"] = (timestamp - self._last[1]) / (step - self._last[0])
-                self._last = (step, timestamp)
+            if self._last is not None and step > self._last[0]:
+                values["step_time"] = (timestamp - self._last[1]) / (step - self._last[0])
+            self._last = (step, timestamp) if self._last is None or step > self._last[0] else self._last
             for sink in self._sinks:
                 sink.log(step, values)
 
