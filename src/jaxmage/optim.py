@@ -383,15 +383,16 @@ class Hyperball(module.Module):
             assert u_def == treedef and r_def == treedef, "Hyperball params, updates, and radii must share PyTree structure"
             assert all(p.value.shape == u.value.shape for p, u in zip(param_vars, update_vars, strict=True)), "Hyperball param and update shapes must match"
             p_vals, u_vals, radii = [v.value.astype(jnp.float32) for v in param_vars], [v.value.astype(jnp.float32) for v in update_vars], [v.value for v in radius_vars]
-            specs = [(_layers(v), jax.typeof(v.value).sharding.spec.partitions, v.value.shape) for v in param_vars]
+            leads = [_layers(v) for v in param_vars]
 
             def norm_sq_all(arrays: list[jt.Array]) -> list[jt.Array]:
                 grouped: dict[tuple[tuple[Any, ...], tuple[int, ...], frozenset[str]], list[tuple[int, jt.Array, tuple[int, ...]]]] = {}
                 out: list[Any] = [None] * len(arrays)
-                for idx, (arr, (lead, parts, shape)) in enumerate(zip(arrays, specs, strict=True)):
+                for idx, (arr, lead) in enumerate(zip(arrays, leads, strict=True)):
+                    parts = jax.typeof(arr).sharding.spec.partitions
                     keep, red = parts[:lead], frozenset(jax.tree.leaves(parts[lead:]))
                     local = jax.lax.reduce_sum(arr * arr, tuple(range(lead, arr.ndim)), out_sharding=jax.P(*keep, unreduced=set(red)))
-                    bcast = (*shape[:lead], *(1,) * (arr.ndim - lead))
+                    bcast = (*arr.shape[:lead], *(1,) * (arr.ndim - lead))
                     if red:
                         sharded = keep if any(keep) else ()
                         grouped.setdefault((sharded, local.shape[: len(sharded)], red), []).append((idx, local, bcast))

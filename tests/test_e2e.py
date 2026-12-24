@@ -3202,6 +3202,10 @@ def test_grouped_conv_sharded_norms_and_size_one() -> None:
     with jax.set_mesh(m_tp4), jm.rules(rules_tp):
         with pytest.raises(ValueError, match="must divide each other"):
             jm.Conv(6, 12, (3, 3), jax.random.key(6), groups=3)(jax.reshard(jnp.ones((2, 4, 4, 6)), jm.spec(("activation_batch", None, None, None))))
+    with jax.set_mesh(m1), jm.rules(jm.REPLICATED):
+        c_rep = jm.Conv(4, 4, (3, 3), jax.random.key(7), stride=1)
+        x_c = jnp.ones((2, 6, 6, 4))
+        np.testing.assert_allclose(np.asarray(c_rep.replace(stride=2)(x_c)), np.asarray(c_rep.replace(stride=(2, 2))(x_c)), rtol=0, atol=0)
 
     # 2. Sharded norms (SP LayerNorm/RMSNorm, FSDP BatchNorm train+eval) vs 1-device ref.
     x_n, img_n = rng.standard_normal((BATCH, SEQ, DIM)).astype(np.float32), rng.standard_normal((BATCH, 4, 4, DIM)).astype(np.float32)
@@ -3425,6 +3429,12 @@ def test_optim_sharded_layers_muon_and_hyperball() -> None:
             _assert_tree_close(
                 jax.device_get(jax.jit(lambda o, g: o.update(g))(jm.Optimizer(m_sh, jm.Hyperball(jm.SGD(jm.constant(0.1), momentum=0.0, wrt=jm.Param))), g_sh).model), want_mix, rtol=1e-5, atol=1e-5
             )
+    with jax.set_mesh(m_fsdp), jm.rules(jm.FSDP):
+        p_rep_np, g_rep_np = rng.standard_normal((8,)).astype(np.float32), rng.standard_normal((8,)).astype(np.float32)
+        p_sh_v = jm.Param(jax.reshard(jnp.asarray(p_rep_np), jax.P("fsdp")), axes=("embed",))
+        g_rep_v = jm.Param(jax.reshard(jnp.asarray(g_rep_np), jax.P()), axes=("embed",))
+        got_rep = np.asarray(jax.device_get(jax.jit(lambda o, g: o.update(g))(jm.Optimizer(p_sh_v, jm.Hyperball(jm.SGD(jm.constant(0.1), momentum=0.0, wrt=jm.Param))), g_rep_v).model.value))
+        np.testing.assert_allclose(got_rep, hb_ref64(p_rep_np.astype(np.float64), g_rep_np.astype(np.float64), 0), rtol=1e-5, atol=1e-5)
 
     # 3. Grouped scalar grad_norm (1 f32[] AR), SGD(m=0) zero-state, AdamW(step=10M, b1=0), accumulate 0-collectives + zero-weight + float0.
     with jax.set_mesh(m_tp2), jm.rules(jm.TP_VOCAB):

@@ -110,7 +110,7 @@ class Conv(module.Module):
 
     w: module.Param
     b: module.Param | None
-    stride: tuple[int, ...] = jax.tree.static()
+    stride: int | tuple[int, ...] = jax.tree.static()
     padding: Pad = jax.tree.static()
     groups: int = jax.tree.static()
     dtype: Dtype = jax.tree.static()
@@ -140,7 +140,8 @@ class Conv(module.Module):
         out_spec = sharding.spec(("activation_batch", *(None,) * rank, "activation_conv_out"), shape=(x.shape[0], *(0,) * rank, self.w.value.shape[-1]))
         w_spec = sharding.spec(self.w.axes, exclude=("activation_batch",), shape=self.w.value.shape) if self.groups == 1 else jax.P(*(None,) * (rank + 1), out_spec[-1])
         w = ad_checkpoint.checkpoint_name(jax.reshard(self.w.value.astype(x.dtype) if x.dtype.itemsize < self.w.value.dtype.itemsize else self.w.value, w_spec), "weights").astype(x.dtype)
-        conv = partial(lax.conv_general_dilated, window_strides=self.stride, padding=self.padding, dimension_numbers=dims, precision=self.precision, preferred_element_type=self.preferred_element_type)
+        strides = (self.stride,) * rank if isinstance(self.stride, int) else self.stride
+        conv = partial(lax.conv_general_dilated, window_strides=strides, padding=self.padding, dimension_numbers=dims, precision=self.precision, preferred_element_type=self.preferred_element_type)
         if self.groups == 1:
             y = conv(x, w, out_sharding=out_spec)
         else:
