@@ -54,14 +54,18 @@ def main(process: int, port: str, directory: str, mode: str) -> None:
     ckpt = jm.Checkpoints(directory, every=4 if mode == "preempt" else STEPS // 2)
     if mode == "recount":
         try:
-            ckpt.data(into=jm.PerProcess())
+            ckpt.load_data(jm.PerProcess())
         except FileNotFoundError as e:
             print(json.dumps(str(e)))
         return
     jax.set_mesh(jax.make_mesh((2, 2), ("data", "fsdp")))
     jm.rules(jm.FSDP)
     opt = ckpt.load(jax.eval_shape(init)) if mode == "resume" else jax.jit(init)()
-    position = ckpt.data(into=jm.PerProcess()).value if mode == "resume" else 0
+    position = 0
+    if mode == "resume":
+        loaded = ckpt.load_data(jm.PerProcess())
+        assert loaded is not None and isinstance(loaded.value, int)
+        position = loaded.value
     losses = []
     for step in range(int(opt.step) + 1, STEPS // 2 + 1 if mode == "first" else STEPS + 1):
         position += jax.process_index() + 1

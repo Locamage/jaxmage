@@ -1,4 +1,4 @@
-"""Attention kernels for jaxmage.Attention: Xla, the default, and Splash, for TPU."""
+"""Provide attention kernels for jaxmage.Attention: Xla (default) and Splash (TPU)."""
 
 import dataclasses
 import math
@@ -9,79 +9,98 @@ from jax.experimental.pallas.ops.tpu import splash_attention as sa
 import jaxtyping as jt
 
 type Mask = jt.Bool[jt.Array, "#batch #heads q_seq kv_seq"]
+type SegmentIds = tuple[jt.Int[jt.Array, "batch q_seq"], jt.Int[jt.Array, "batch kv_seq"]]
+type WindowSize = tuple[int | None, int | None]
+type KernelQ = jt.Float[jt.Array, "batch q1 q2 head_dim"]
+type KernelKV = jt.Float[jt.Array, "batch kv1 kv2 head_dim"]
+type SeqQ = jt.Float[jt.Array, "batch q_seq heads head_dim"]
+type SeqKV = jt.Float[jt.Array, "batch kv_seq kv_heads head_dim"]
+type HeadQ = jt.Float[jt.Array, "batch heads q_seq head_dim"]
+type HeadKV = jt.Float[jt.Array, "batch kv_heads kv_seq head_dim"]
 
 
 class Kernel(Protocol):
-    """A kernel: local code for one device's shards, which Attention runs inside jax.shard_map.
+    """Run local attention on one device's shards inside `jax.shard_map`.
 
-    For layout "bthk", q is (batch, q_seq, heads, head_dim), and k and v are (batch, kv_seq, kv_heads, head_dim). For
-    "bhtk", each has its heads before its sequence, and Attention projects straight into that layout. The segment ids
-    of the queries, (batch, q_seq), and of the keys, (batch, kv_seq), come both or neither: with them, a query sees
-    only its own segment's keys. The call returns an array shaped like q. A kernel with options is a frozen dataclass,
-    so that equal options make equal kernels.
+    For layout `"bthk"`, `q` has shape `(batch, q_seq, heads, head_dim)` and `k`, `v` have shape
+    `(batch, kv_seq, kv_heads, head_dim)`. For `"bhtk"`, heads come before sequence. `segment_ids` is a `(q, kv)` pair
+    where each query sees only keys in its own segment. Return an array with the shape of `q`.
     """
 
     layout: ClassVar[Literal["bthk", "bhtk"]]
 
-    def __call__(
-        self, q: jt.Array, k: jt.Array, v: jt.Array, mask: Mask | None = None, segment_ids: jt.Array | None = None, kv_segment_ids: jt.Array | None = None, *, is_causal: bool, scale: float
-    ) -> jt.Array: ...
+    def __call__(self, q: KernelQ, k: KernelKV, v: KernelKV, mask: Mask | None = None, segment_ids: SegmentIds | None = None, *, is_causal: bool, scale: float) -> KernelQ: ...
 
 
 @dataclasses.dataclass(frozen=True)
 class Xla:
-    """jax.nn.dot_product_attention, as a kernel.
+    """Wrap `jax.nn.dot_product_attention` as an attention kernel.
 
-    Attributes:
-        implementation: "xla", which builds the (q_seq, kv_seq) scores, or "cudnn", cuDNN's fused attention on
-            GPU, which never builds them. Segment ids become a mask either way.
+    Set `implementation` to `"xla"` to build `(q_seq, kv_seq)` scores, or `"cudnn"` for fused GPU attention. Set
+    `window_size` to `(left, right)` (None means unbounded) for local sliding-window attention. The `"cudnn"`
+    implementation supports causal local windows only.
     """
 
     implementation: Literal["xla", "cudnn"] = "xla"
+    window_size: WindowSize | None = None
     layout: ClassVar[Literal["bthk", "bhtk"]] = "bthk"
 
-    def __call__(
-        self, q: jt.Array, k: jt.Array, v: jt.Array, mask: Mask | None = None, segment_ids: jt.Array | None = None, kv_segment_ids: jt.Array | None = None, *, is_causal: bool, scale: float
-    ) -> jt.Array:
-        if (segment_ids is None) != (kv_segment_ids is None):
-            raise ValueError("segment_ids and kv_segment_ids must be passed together")
-        if segment_ids is not None and kv_segment_ids is not None:
-            same = (segment_ids[:, :, None] == kv_segment_ids[:, None, :])[:, None]
-            mask = same if mask is None else same & mask
-        return jax.nn.dot_product_attention(q, k, v, mask=mask, scale=scale, is_causal=is_causal, implementation=self.implementation)
+    def __post_init__(self) -> None:
+        assert self.implementation in ("xla", "cudnn"), f"unsupported implementation {self.implementation!r}"
+        if self.window_size is not None and (len(self.window_size) != 2 or any(bound is not None and bound < 0 for bound in self.window_size)):
+            raise ValueError(f"window_size must be a (left, right) pair with bounds >= 0, got {self.window_size}")
+
+    def __call__(self, q: SeqQ, k: SeqKV, v: SeqKV, mask: Mask | None = None, segment_ids: SegmentIds | None = None, *, is_causal: bool, scale: float) -> SeqQ:
+        assert q.ndim == 4 and k.ndim == 4 and v.ndim == 4 and k.shape == v.shape and q.shape[0] == k.shape[0] and q.shape[-1] == k.shape[-1] and q.shape[2] % k.shape[2] == 0
+        assert mask is None or mask.dtype == bool
+        if segment_ids is not None:
+            assert segment_ids[0].shape == q.shape[:2] and segment_ids[1].shape == k.shape[:2]
+            seg_mask = (segment_ids[0][:, :, None] == segment_ids[1][:, None, :])[:, None]
+            mask = seg_mask if mask is None else seg_mask & mask
+        left, right = self.window_size or (None, None)
+        right = 0 if is_causal else right
+        local: tuple[int, int] | None = None
+        if left is not None or right not in (None, 0):
+            local = (q.shape[1] if left is None else left, k.shape[1] if right is None else right)
+        return jax.nn.dot_product_attention(q, k, v, mask=mask, scale=scale, is_causal=right == 0, local_window_size=local, implementation=self.implementation)
 
 
 @dataclasses.dataclass(frozen=True)
 class Splash:
-    """Splash attention for TPU, which never builds the scores. It takes is_causal and segment ids, not a mask.
+    """Run fused TPU Splash attention with `is_causal`, `window_size`, and optional `segment_ids` (no `mask`).
 
-    Attributes:
-        blocks: The forward and backward tiles, or None for the largest power of two up to 1024 that divides each
-            sequence length, with the fused backward's kv compute tile up to 512, and q, k and v laid out
-            head_dim-minor if head_dim is a multiple of 128, and sequence-minor if not, which makes the fewest of
-            XLA's layout copies on TPU. These tiles take a q length that is a multiple of 128, or a power of two up
-            to 1024.
-        interpret: True runs the kernel in Pallas's interpreter, on any backend. It is slow: use it to test off TPU.
+    Set `blocks` to custom tile sizes or None for automatic power-of-two tiles up to 1024. Set `window_size` to
+    `(left, right)` (None means unbounded) for static block-skipping local attention. Set `interpret=True` to test in
+    the Pallas interpreter on any backend.
     """
 
     blocks: sa.BlockSizes | None = None
+    window_size: WindowSize | None = None
     interpret: bool = False
     layout: ClassVar[Literal["bthk", "bhtk"]] = "bhtk"
 
-    def __call__(
-        self, q: jt.Array, k: jt.Array, v: jt.Array, mask: Mask | None = None, segment_ids: jt.Array | None = None, kv_segment_ids: jt.Array | None = None, *, is_causal: bool, scale: float
-    ) -> jt.Array:
+    def __post_init__(self) -> None:
+        if self.window_size is not None and (len(self.window_size) != 2 or any(bound is not None and bound < 0 for bound in self.window_size)):
+            raise ValueError(f"window_size must be a (left, right) pair with bounds >= 0, got {self.window_size}")
+
+    def __call__(self, q: HeadQ, k: HeadKV, v: HeadKV, mask: Mask | None = None, segment_ids: SegmentIds | None = None, *, is_causal: bool, scale: float) -> HeadQ:
         if mask is not None:
-            raise NotImplementedError("splash attention takes is_causal and segment_ids, not mask")
-        if (segment_ids is None) != (kv_segment_ids is None):
-            raise ValueError("segment_ids and kv_segment_ids must be passed together")
-        n, m = q.shape[2], k.shape[2]
-        bq, bkv = math.gcd(n, 1024), math.gcd(m, 1024)
-        layout = sa.QKVLayout.HEAD_DIM_MINOR if q.shape[3] % 128 == 0 else sa.QKVLayout.SEQ_MINOR
-        blocks = self.blocks or sa.BlockSizes(
-            block_q=bq, block_kv=bkv, block_q_dkv=bq, block_kv_dkv=bkv, block_kv_dkv_compute=math.gcd(m, 512), use_fused_bwd_kernel=True, q_layout=layout, k_layout=layout, v_layout=layout
-        )
-        head = sa.CausalMask((n, m)) if is_causal else sa.FullMask((n, m))
-        kernel: Any = sa.make_splash_mha(sa.MultiHeadMask([head] * q.shape[1]), block_sizes=blocks, head_shards=1, q_seq_shards=1, interpret=self.interpret)
-        segments = None if segment_ids is None or kv_segment_ids is None else sa.SegmentIds(segment_ids, kv_segment_ids)
-        return jax.vmap(kernel)(q * scale, k, v, segment_ids=segments)
+            raise NotImplementedError("splash attention takes is_causal, window_size, and segment_ids, not mask")
+        assert q.ndim == 4 and k.ndim == 4 and v.ndim == 4 and k.shape == v.shape and q.shape[0] == k.shape[0] and q.shape[-1] == k.shape[-1] and q.shape[1] % k.shape[1] == 0
+        if segment_ids is not None:
+            assert segment_ids[0].shape == (q.shape[0], q.shape[2]) and segment_ids[1].shape == (k.shape[0], k.shape[2])
+        _, heads, q_len, head_dim = q.shape
+        kv_len = k.shape[2]
+        blocks = self.blocks
+        if blocks is None:
+            block_q, block_kv = math.gcd(q_len, 1024), math.gcd(kv_len, 1024)
+            layout = sa.QKVLayout.HEAD_DIM_MINOR if head_dim % 128 == 0 else sa.QKVLayout.SEQ_MINOR
+            blocks = sa.BlockSizes(block_q, block_kv, None, block_q, block_kv, math.gcd(kv_len, 512), use_fused_bwd_kernel=True, q_layout=layout, k_layout=layout, v_layout=layout)
+        left, right = self.window_size or (None, None)
+        right = 0 if is_causal else right
+        if left is None and right in (None, 0):
+            head_mask: sa.Mask = sa.CausalMask((q_len, kv_len)) if right == 0 else sa.FullMask((q_len, kv_len))
+        else:
+            head_mask = sa.LocalMask((q_len, kv_len), (left, right), offset=0)
+        kernel: Any = sa.make_splash_mha(sa.MultiHeadMask([head_mask] * heads), block_sizes=blocks, head_shards=1, q_seq_shards=1, interpret=self.interpret)
+        return jax.vmap(kernel)(q * scale, k, v, segment_ids=None if segment_ids is None else sa.SegmentIds(*segment_ids))

@@ -56,23 +56,23 @@ for _ in range(10):
 
 ## Advantages
 
-- **Small codebase.** 1,306 lines of code (excluding docstrings, comments, and blank lines), compared to 6,747 for
+- **Small codebase.** 1,355 lines of code (excluding docstrings, comments, and blank lines), compared to 6,747 for
   Flax Linen, 18,287 for Flax NNX, 9,049 for Equinox, 10,316 for Haliax, and 70,941 for Levanter.
 - **Everything is a pytree.** Modules, `Param`, `BatchStat`, `Optimizer`, optimizer rules, and `EMA` are plain
   dataclass pytrees. `jax.jit`, `jax.grad`, `jax.vmap`, `jax.lax.scan`, `jax.shard_map`, and `jax.tree` work on all
   of them directly, with no hidden state or custom transforms.
 - **Mesh and logical rules.** Set `jax.set_mesh(...)` and `jm.rules(jm.FSDP)` (or `jm.DP`, `jm.TP`, `jm.TP_VOCAB`)
-  once. Layers read the active rules when they initialize and run, and raise on missing rules or invalid layouts
-  instead of falling back silently.
-- **Explicit inputs.** RNG keys are always passed explicitly (including to `Dropout`). `Attention` requires `heads`,
-  `kv_heads`, `head_dim`, and `is_causal`. Every optimizer rule requires `wrt`, so stacked `layers × out × in`
+  once. Rules are plain dicts mapping logical axis names to mesh axes (for example, `jm.FSDP | {"vocab": ("tp", "fsdp")}`),
+  and any mesh axis missing from the active mesh falls back cleanly.
+- **Explicit inputs.** RNG keys are always passed explicitly (including to `Dropout`). `Attention` requires `heads`
+  and `is_causal`. Every optimizer rule requires `wrt`, so stacked `layers × out × in`
   weights never go to the wrong optimizer. Every learning rate and EMA decay is a `Schedule`, so changing the step
   or token position does not recompile.
-- **Fused chunked losses.** `cross_entropy` and `sigmoid_cross_entropy` take the projection weight and never build
+- **Fused chunked losses.** `fused_cross_entropy` and `fused_sigmoid_cross_entropy` take the projection weight and never build
   the full logits. On one H100 (128k vocab, dim 4096, 16k tokens), the fused LLM loss takes 135 ms and 2.9 GB versus
-  226 ms and 16.8 GB for materialized logits. On 256 TPU v6e chips with 2M tokens, it uses 0.16 GB per chip. Both
-  losses support padded vocabularies (`classes`), excluded pairs (`exclude`), and retrieval accuracy
-  (`return_correct`), with float32 softmax numerics from arXiv:2610.31642.
+  226 ms and 16.8 GB for materialized logits. On 256 TPU v6e chips with 2M tokens, it uses 0.16 GB per chip. `fused_loss`
+  also returns per-row retrieval accuracy (`correct`) in the same pass, with padded vocabularies (`classes`), excluded
+  pairs (`exclude`), and float32 softmax numerics from arXiv:2610.31642.
 - **Distributed Muon, Hyperball, and EMA.** `Muon` moves whole matrices across devices via all-to-all, batches
   matching shapes into one Newton-Schulz pass, and treats each `"layers"` slice of `Stacked` as its own matrix.
   `Hyperball` keeps each weight at its initial L2 norm instead of weight decay. `EMA` averages `Param`s in float32
@@ -81,8 +81,8 @@ for _ in range(10):
   gathering the table. On 256 TPU v6e chips (128k vocab), that replaces a 525 MB table gather and 1.05 GB gradient
   all-reduce per step with 34 MB all-to-alls.
 - **Attention kernels and scans.** `Attention` runs `jm.attention.Xla("cudnn")` on GPU, `jm.attention.Splash()` on
-  TPU, or a custom kernel inside `jax.shard_map` so kernels need no sharding code. `Stacked` runs layers in one
-  `jax.lax.scan` with named remat checkpoints and optional `jm.gather_weights` for FSDP reduce-scatter.
+  TPU, or a custom kernel inside `jax.shard_map` with sliding `window_size`, `segment_ids`, and 1D/2D/3D `rope_tables`.
+  `Stacked` (or `Stacked.from_layers`) runs layers in one `jax.lax.scan` with named checkpoints or `jax.checkpoint_policies`.
 - **Float32 statistics and NaN checks.** Norms use two-pass float32 variance, RoPE rotates in float32, losses
   accumulate in float32, and out-of-range embedding ids or label indices return `NaN` instead of clamping.
 - **Checkpointing and logging.** Async Orbax `Checkpoints` (local paths and `gs://`) load directly into an abstract
@@ -94,10 +94,10 @@ for _ in range(10):
 | Area | APIs |
 |---|---|
 | Core | `Module`, `Variable`, `Param`, `BatchStat`, `split`, `merge`, `count` |
-| Sharding | `rules`, `logical`, `spec`, `specs`, `global_array`, `REPLICATED`, `DP`, `FSDP`, `TP`, `TP_VOCAB` |
-| Layers | `Linear`, `Embed`, `Conv`, `LayerNorm`, `RMSNorm`, `BatchNorm`, `MLP`, `Dropout`, `Attention`, `Stacked`, `gather_weights`, `rope_tables`, `apply_rope` |
+| Sharding | `rules`, `spec`, `specs`, `global_array`, `REPLICATED`, `DP`, `FSDP`, `TP`, `TP_VOCAB` |
+| Layers | `Linear`, `Embed`, `Conv`, `LayerNorm`, `RMSNorm`, `BatchNorm`, `MLP`, `Dropout`, `Attention`, `Stacked`, `rope_tables`, `apply_rope` |
 | Attention kernels | `jm.attention.Xla()` (or `Xla("cudnn")` on GPU), `Splash()` on TPU, or custom kernels |
-| Losses | `cross_entropy`, `sigmoid_cross_entropy` (from logits or fused with the matmul) |
+| Losses | `cross_entropy`, `sigmoid_cross_entropy`, `fused_cross_entropy`, `fused_sigmoid_cross_entropy`, `fused_loss` |
 | Optimizers and schedules | `Optimizer`, `SGD`, `AdamW`, `Muon`, `Hyperball`, `Frozen`, `EMA`, `grad_norm`, `accumulate`, `constant`, `linear`, `warmup_cosine`, `wsd` |
 | Training | `Checkpoints`, `PerProcess`, `Logger`, `Print`, `WandB` |
 
@@ -110,8 +110,6 @@ and [examples/mnist.py](examples/mnist.py) for complete training scripts.
 - `Embed`'s `dim` must divide evenly by the number of devices that split its table.
 - `Muon` and `Hyperball` split layers only on leading axes named `"layers"` (automatic in `Stacked`).
 - No `s3://` checkpoints (Orbax supports local paths and `gs://`).
-- At 256-way global FSDP, XLA all-reduces weight gradients unless layers gather inside `shard_map` with
-  `jm.gather_weights` and `Stacked(..., gather=False)`.
 
 ## Development
 

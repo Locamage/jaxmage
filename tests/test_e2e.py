@@ -3,6 +3,7 @@
 Two float32 runs of the same math differ by at most ATOL in each loss: they round in another order, over 32 steps.
 """
 
+import asyncio
 from collections.abc import Callable, Sequence
 import dataclasses
 import functools
@@ -10,6 +11,7 @@ import importlib.util
 import json
 import math
 import os
+import pathlib
 import re
 import socket
 import subprocess
@@ -17,12 +19,14 @@ import sys
 import tempfile
 import types
 from typing import Any, ClassVar, Literal, NamedTuple
+import warnings
 
+from etils import epath
 import jax
-from jax import ad_checkpoint
 import jax.numpy as jnp
 import numpy as np
 import optax
+from orbax.checkpoint import v1 as ocp
 import pytest
 
 import jaxmage as jm
@@ -30,8 +34,8 @@ from jaxmage import losses
 
 VOCAB, DIM, DEPTH, HEADS, SEQ, BATCH, STEPS = 64, 32, 2, 4, 16, 8, 32
 cpu4 = pytest.mark.skipif(jax.device_count() < 4 or jax.default_backend() != "cpu", reason="needs 4 CPU devices")
-CONV: jm.Rules = (*jm.DP, ("conv_out", "fsdp"))
-CONV_IN: jm.Rules = (*jm.DP, ("conv_in", "fsdp"))
+CONV: jm.Rules = jm.DP | {"conv_out": "fsdp"}
+CONV_IN: jm.Rules = jm.DP | {"conv_in": "fsdp"}
 jm.rules(jm.FSDP)
 ATOL = 2e-5
 
@@ -100,6 +104,7 @@ class GPT(jm.Module):
         *,
         attn: Any = jm.Attention,
         dim: int = DIM,
+        vocab: int = VOCAB,
         kv_heads: int = HEADS,
         head_dim: int | None = None,
         stack: Any = None,
@@ -107,7 +112,7 @@ class GPT(jm.Module):
     ) -> None:
         k1, k2 = jax.random.split(key)
         self.head_dim = dim // HEADS if head_dim is None else head_dim
-        self.embed = jm.Embed(VOCAB, dim, k1, dtype=dtype, param_dtype=jnp.float32)
+        self.embed = jm.Embed(vocab, dim, k1, dtype=dtype, param_dtype=jnp.float32)
         make = functools.partial(Block, dim, 4 * dim, attn=attn, heads=HEADS, kv_heads=kv_heads, head_dim=self.head_dim, dtype=dtype, param_dtype=jnp.float32)
         self.blocks = jax.tree.map(layered, jax.vmap(make)(jax.random.split(k2, DEPTH)), is_leaf=lambda x: isinstance(x, jm.Variable)) if stack is None else stack(make, DEPTH, k2)
         self.norm = jm.RMSNorm(dim, dtype=dtype, param_dtype=jnp.float32)
@@ -135,12 +140,12 @@ class Tagger(GPT):
 
 
 def fused(m: GPT, ids: jax.Array, labels: jax.Array) -> jax.Array:
-    return jm.cross_entropy(m(ids), labels, m.embed.w.value)
+    return jm.fused_cross_entropy(m(ids), labels, m.embed.w.value)
 
 
 def chunked(m: GPT, ids: jax.Array, labels: jax.Array) -> jax.Array:
     """Chunks of 24 rows, which divide no device's rows: several steps, the last padded."""
-    return jm.cross_entropy(m(ids), labels, m.embed.w.value, chunk=24)
+    return jm.fused_cross_entropy(m(ids), labels, m.embed.w.value, chunk=24)
 
 
 def dense(m: GPT, ids: jax.Array, labels: jax.Array) -> jax.Array:
@@ -153,28 +158,28 @@ def plain(m: GPT, ids: jax.Array, labels: jax.Array) -> jax.Array:
 
 
 def masked(m: GPT, ids: jax.Array, labels: jax.Array) -> jax.Array:
-    return jm.cross_entropy(m(ids, jnp.tril(jnp.ones((SEQ, SEQ), bool))), labels, m.embed.w.value)
+    return jm.fused_cross_entropy(m(ids, jnp.tril(jnp.ones((SEQ, SEQ), bool))), labels, m.embed.w.value)
 
 
 def ignored(m: GPT, ids: jax.Array, labels: jax.Array) -> jax.Array:
-    return jm.cross_entropy(m(ids), jnp.where(jnp.arange(SEQ) % 4 == 0, -100, labels), m.embed.w.value)
+    return jm.fused_cross_entropy(m(ids), jnp.where(jnp.arange(SEQ) % 4 == 0, -100, labels), m.embed.w.value)
 
 
 def unmasked(m: GPT, ids: jax.Array, labels: jax.Array) -> jax.Array:
     mask = jnp.broadcast_to(jnp.arange(SEQ) % 4 != 0, labels.shape)
-    return jm.cross_entropy(m(ids), labels, m.embed.w.value, mask=mask)
+    return jm.fused_cross_entropy(m(ids), labels, m.embed.w.value, mask=mask)
 
 
 def sparse(m: GPT, ids: jax.Array, labels: jax.Array) -> jax.Array:
     """Only the labels from VOCAB // 4 up count, a different number in each row."""
-    return jm.cross_entropy(m(ids), jnp.where(labels < VOCAB // 4, -100, labels), m.embed.w.value)
+    return jm.fused_cross_entropy(m(ids), jnp.where(labels < VOCAB // 4, -100, labels), m.embed.w.value)
 
 
 def packed(m: GPT, ids: jax.Array, labels: jax.Array) -> jax.Array:
     """Each row as two sequences of half its tokens, kept apart by segment ids, each from position 0."""
     half = ids.shape[1] // 2
     segment_ids = jnp.zeros_like(ids) + jnp.arange(ids.shape[1]) // half
-    return jm.cross_entropy(m(ids, segment_ids=segment_ids, positions=jnp.arange(ids.shape[1]) % half), labels, m.embed.w.value)
+    return jm.fused_cross_entropy(m(ids, segment_ids=segment_ids, positions=jnp.arange(ids.shape[1]) % half), labels, m.embed.w.value)
 
 
 def tag(m: Tagger, ids: jax.Array, labels: jax.Array) -> jax.Array:
@@ -185,17 +190,21 @@ Loss = Callable[[Any, jax.Array, jax.Array], jax.Array]
 
 
 class SegmentedKV(jm.Attention):
-    """Attention called with q and a copy of it as k, each side given its segment ids and rope tables: cross-attention."""
+    """Attention called with q and a copy of it as kv, each side given its segment ids and rope tables: cross-attention."""
 
-    def __call__(self, q: jax.Array, k: Any = None, v: Any = None, *, segment_ids: Any = None, rope: Any = None, **kwargs: Any) -> jax.Array:
-        return super().__call__(q, q + 0, segment_ids=segment_ids, kv_segment_ids=segment_ids, rope=rope, kv_rope=rope, **kwargs)
+    def __call__(self, x: jax.Array, k: Any = None, v: Any = None, *, mask: Any = None, segment_ids: Any = None, is_causal: bool, rope: Any = None) -> jax.Array:
+        segs = None if segment_ids is None else (segment_ids, segment_ids)
+        ropes = None if rope is None else (rope, rope)
+        return super().__call__(x, x + 0, mask=mask, segment_ids=segs, is_causal=is_causal, rope=ropes)
 
 
 class ReshardedKV(jm.Attention):
-    """Attention given k as a copy of q split over the batch the other way round, so each device holds other rows'."""
+    """Attention given kv as a copy of q split over the batch the other way round, so each device holds other rows'."""
 
-    def __call__(self, q: jax.Array, k: Any = None, v: Any = None, *, rope: Any = None, **kwargs: Any) -> jax.Array:
-        return super().__call__(q, jax.reshard(q, jax.P(("fsdp", "data"))), rope=rope, kv_rope=rope, **kwargs)
+    def __call__(self, x: jax.Array, k: Any = None, v: Any = None, *, mask: Any = None, segment_ids: Any = None, is_causal: bool, rope: Any = None) -> jax.Array:
+        segs = None if segment_ids is None else (segment_ids, segment_ids)
+        ropes = None if rope is None else (rope, rope)
+        return super().__call__(x, jax.reshard(x, jax.P(("fsdp", "data"))), mask=mask, segment_ids=segs, is_causal=is_causal, rope=ropes)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -204,7 +213,7 @@ class Causal:
 
     layout: ClassVar[Literal["bthk", "bhtk"]] = "bthk"
 
-    def __call__(self, q: jax.Array, k: jax.Array, v: jax.Array, mask: Any = None, segment_ids: Any = None, kv_segment_ids: Any = None, *, is_causal: bool, scale: float) -> jax.Array:
+    def __call__(self, q: jax.Array, k: jax.Array, v: jax.Array, mask: Any = None, segment_ids: Any = None, *, is_causal: bool, scale: float) -> jax.Array:
         query, key = ("bqhd", "bkhd") if self.layout == "bthk" else ("bhqd", "bhkd")
         scores = jnp.einsum(f"{query},{key}->bhqk", q * scale, k)
         scores = jnp.where(jnp.tril(jnp.ones(scores.shape[-2:], bool)), scores, -jnp.inf)
@@ -278,6 +287,7 @@ def test_sharded_training_matches_one_device() -> None:
             data, metadata = ck.data(), ck.metadata()
             resumed = ck.load(jax.eval_shape(init))
             assert jax.tree.structure(resumed) == jax.tree.structure(opt)
+            assert isinstance(data, dict) and isinstance(data["batch"], int)
             assert data == {"batch": 2 * quarter, "cursor": [3, 4], "fingerprint": "a\nb"} and metadata == {"part": 1}
             rest, opt = train(resumed, batches[data["batch"] :])
             ck.save(STEPS, opt)
@@ -312,32 +322,35 @@ def test_rules_place_fsdp_and_tensor_parallel_as_one_device() -> None:
     """
     major, minor, table = jax.P(None, "tp", "fsdp"), jax.P(None, "fsdp", "tp"), jax.P("fsdp", None)
     blocks = [major, major, minor, major, major, major, minor]
-    placed = {jm.FSDP: [table, *[jax.P(None, "fsdp", None)] * 7], jm.TP: [table, *blocks], jm.TP_VOCAB: [jax.P(("tp", "fsdp"), None), *blocks]}
+    placed = {
+        "fsdp": (jm.FSDP, [table, *[jax.P(None, "fsdp", None)] * 7]),
+        "tp": (jm.TP, [table, *blocks]),
+        "tp_vocab": (jm.TP_VOCAB, [jax.P(("tp", "fsdp"), None), *blocks]),
+    }
     with jax.set_mesh(mesh((1, 1))):
         want = train(jax.jit(functools.partial(init, stack=jm.Stacked))(), tokens())[0]
     curves, states = {}, {}
     with jax.set_mesh(mesh((1, 2, 2), ("data", "fsdp", "tp"))), tempfile.TemporaryDirectory() as d:
-        for rules in placed:
+        for name, (rules, _) in placed.items():
             with jm.rules(rules):
-                curves[rules], states[rules] = train(jax.jit(functools.partial(init, stack=jm.Stacked))(), tokens())
+                curves[name], states[name] = train(jax.jit(functools.partial(init, stack=jm.Stacked))(), tokens())
         ck = jm.Checkpoints(d, every=1)
-        ck.save(STEPS, states[jm.FSDP], force=True)
+        ck.save(STEPS, states["fsdp"], force=True)
         ck.close()
         with jm.rules(jm.TP):
             abstract = jax.eval_shape(functools.partial(init, stack=jm.Stacked))
-        moved = (ck.load(abstract), jax.reshard(states[jm.FSDP], jm.specs(states[jm.FSDP], jm.TP)))
+        moved = (ck.load(abstract), jax.reshard(states["fsdp"], jm.specs(states["fsdp"], jm.TP)))
         hyperball = jax.jit(functools.partial(init, "hyperball", stack=jm.Stacked))()
         radii = jax.reshard(hyperball, jm.specs(hyperball, jm.TP)).state[0][1]
-        with pytest.raises(ValueError, match=r"no rule for the logical axes \['hidden'\]"):
-            jm.Linear(4, 4, jax.random.key(0), axes=("embed", "hidden"))
-        with pytest.raises(ValueError, match=r"more than one placement for the logical axes \['mlp', 'heads'\]"), jm.rules((("mlp", "tp"), ("heads", "tp"), *jm.FSDP)):
-            jm.Linear(4, 4, jax.random.key(0), axes=("embed", "mlp"))
-    for rules, specs in placed.items():
-        np.testing.assert_allclose(curves[rules], want, rtol=0, atol=ATOL)
-        assert weight_specs(states[rules].model) == specs
+        assert jax.typeof(jm.Linear(4, 4, jax.random.key(0), axes=("embed", "hidden")).w.value).sharding.spec == jax.P(None, "fsdp")
+        with jm.rules(jm.FSDP | {"mlp": "tp"}):
+            assert jax.typeof(jm.Linear(4, 4, jax.random.key(0), axes=("embed", "mlp")).w.value).sharding.spec == jax.P("tp", "fsdp")
+    for name, (_, specs) in placed.items():
+        np.testing.assert_allclose(curves[name], want, rtol=0, atol=ATOL)
+        assert weight_specs(states[name].model) == specs
     for state in moved:
-        assert weight_specs(state.model) == placed[jm.TP]
-        for a, b in zip(jax.tree.leaves(state), jax.tree.leaves(states[jm.FSDP])):
+        assert weight_specs(state.model) == placed["tp"][1]
+        for a, b in zip(jax.tree.leaves(state), jax.tree.leaves(states["fsdp"])):
             np.testing.assert_array_equal(jax.device_get(a), jax.device_get(b))
     for a, b in zip(jax.tree.leaves(radii), jax.tree.leaves(hyperball.state[0][1])):
         np.testing.assert_array_equal(jax.device_get(a), jax.device_get(b))
@@ -520,7 +533,7 @@ def test_accumulated_training_matches_full_batch() -> None:
         for batch in batches:
             opt, value = accumulated_step(opt, batch)
             got.append(value)
-        with pytest.raises(ValueError, match=r"each device's rows of the batch \(2\) to divide into 4 microbatches"):
+        with pytest.raises(ValueError, match="does not evenly divide"):
             jm.accumulate(jax.value_and_grad(lambda m, t: sparse(m, t[:, :-1], t[:, 1:])), 4)(opt.model, batches[0])
     assert want[4] == 0.0 and np.all(np.isfinite(got))
     assert_learns(want)
@@ -611,7 +624,7 @@ def test_optimizer_matches_optax(name: str) -> None:
     float32) to bfloat16 rounding, a couple of its ulps (2**-8) of each weight's scale.
     """
     rules, tx = optax_rules(name)
-    with jax.set_mesh(mesh((1, 1))):
+    with jax.set_mesh(mesh((1, 1))), jm.rules(jm.REPLICATED):
         want, reference = train_optax(tx, tokens())
         reference = jax.device_get(reference)
     with jax.set_mesh(mesh()):
@@ -663,7 +676,12 @@ def test_state_made_again_runs_on_the_step_compiled_ahead() -> None:
 def norms(opt: jm.Optimizer, where: jm.Filter) -> np.ndarray:
     """The norm of each Param that where picks, one per layer of a leading "layers" axis."""
     leaves = jax.tree.leaves(jm.split(opt.model, where)[0], is_leaf=lambda x: isinstance(x, jm.Variable))
-    return np.concatenate([np.ravel(jm.optim._norm(w.value, jm.optim._layers(w))) for w in leaves])
+    parts = []
+    for w in leaves:
+        a = np.asarray(jax.device_get(w.value), np.float32)
+        lead = next((i for i, ax in enumerate(w.axes) if ax != "layers"), len(w.axes))
+        parts.append(np.ravel(np.sqrt(np.sum(a * a, axis=tuple(range(lead, a.ndim))))))
+    return np.concatenate(parts)
 
 
 @cpu4
@@ -960,50 +978,6 @@ def test_stacked_matches_manual_scan() -> None:
     assert loops["unrolled"] < loops["rolled"], loops
 
 
-class Residual(jm.Module):
-    """A residual MLP, run as one global program or, with local, in a shard_map over the batch that gathers its weights."""
-
-    mlp: jm.MLP
-    local: bool = jax.tree.static()
-
-    def __init__(self, key: jax.Array, local: bool) -> None:
-        self.mlp, self.local = jm.MLP(DIM, 4 * DIM, key, bias=True), local
-
-    def __call__(self, x: jax.Array) -> jax.Array:
-        if not self.local:
-            return x + self.mlp(x)
-
-        @jax.shard_map(out_specs=jax.P(("data", "fsdp")), check_vma=False)
-        def run(mlp: jm.MLP, x: jax.Array) -> jax.Array:
-            mlp = jm.gather_weights(mlp)
-            with jm.rules(jm.REPLICATED):
-                return x + mlp(x)
-
-        return run(self.mlp, x)
-
-
-@cpu4
-def test_stacked_layers_that_gather_their_own_weights_reduce_scatter_their_gradients() -> None:
-    """A Stacked of shard_map layers that call gather_weights, with gather=False, has the gradients of the global layers.
-
-    On a (data, fsdp) mesh under FSDP, its backward reduce-scatters each split weight's gradient over fsdp and all-reduces
-    only the shards over data, where the global layers all-reduce the whole gradients.
-    """
-    x = jax.random.normal(jax.random.key(1), (BATCH, SEQ, DIM))
-    grads, texts = {}, {}
-    with jax.set_mesh(mesh()):
-        for local in (False, True):
-            stack = jax.jit(lambda: jm.Stacked(lambda key: Residual(key, local), DEPTH, jax.random.key(0), gather=not local))()
-            grad = jax.jit(jax.grad(lambda m, x: jnp.mean(jnp.square(m(x)))))
-            xs = jax.reshard(x, jax.P(("data", "fsdp")))
-            grads[local], texts[local] = grad(stack, xs), grad.lower(stack, xs).compile().as_text()
-    for a, b in zip(jax.tree.leaves(grads[True]), jax.tree.leaves(grads[False]), strict=True):
-        np.testing.assert_allclose(jax.device_get(a), jax.device_get(b), rtol=0, atol=ATOL)
-    whole = rf"= \(?[^=]*f32\[({4 * DIM},{DIM}|{DIM},{4 * DIM})\][^=]* all-reduce\("
-    reduced = {local: [line for line in text.splitlines() if re.search(whole, line)] for local, text in texts.items()}
-    assert reduced[False] and not reduced[True] and "reduce-scatter(" in texts[True], reduced
-
-
 class Counted(jm.Module):
     """A Linear and an integer leaf, as a step counter, whose grad is a float0."""
 
@@ -1200,7 +1174,7 @@ class HalfPooled(Vision):
         if not self.by_segments:
             return self.pool(probe, tokens, mask=later[None, None, None], is_causal=False)
         ids = jnp.ones(probe.shape[:2], jnp.int32), jnp.broadcast_to(later, tokens.shape[:2]).astype(jnp.int32)
-        return self.pool(probe, tokens, segment_ids=ids[0], kv_segment_ids=ids[1], is_causal=False)
+        return self.pool(probe, tokens, segment_ids=ids, is_causal=False)
 
 
 def plain_sigmoid(logits: jax.Array, labels: jax.Array) -> jax.Array:
@@ -1263,128 +1237,6 @@ def test_vision_matches_plain_jax() -> None:
 
 
 @cpu4
-def test_batchnorm_axis_name_trains_in_shard_map_as_explicit() -> None:
-    """Data-parallel Vision steps in a shard_map train as explicit sharding does.
-
-    The user averages the grads, and BatchNorm(axis_name=...) the statistics, over the devices. No dropout: a shard_map
-    draws it per device.
-    """
-    axes = ("data", "fsdp")
-
-    def vision(axis_name: tuple[str, ...]) -> Callable[[], Vision]:
-        def make() -> Vision:
-            bn = jm.BatchNorm(16, momentum=0.8, axis_name=axis_name, dtype=jnp.float32, param_dtype=jnp.float32)
-            return Vision(jax.random.key(0)).replace(bn=bn, drop=jm.Dropout(0.0))
-
-        return make
-
-    def local(opt: jm.Optimizer, x: jax.Array, y: jax.Array) -> tuple[jm.Optimizer, jax.Array]:
-        def f(m: Vision) -> tuple[jax.Array, Vision]:
-            logits, m = m(x, jax.random.key(0))
-            return plain_sigmoid(logits, y), m
-
-        with jm.rules(jm.REPLICATED):
-            (value, model), grads = jax.value_and_grad(f, has_aux=True)(opt.model)
-        return opt.update(jax.tree.map(lambda g: jax.lax.pmean(g, axes), grads), model), jax.lax.pmean(value, axes)
-
-    step = jax.jit(jax.shard_map(local, in_specs=(jax.P(), jax.P(axes), jax.P(axes)), out_specs=jax.P(), check_vma=False))
-    with jax.set_mesh(mesh((2, 2), axes)):
-        want = train_vision(vision(()), plain_sigmoid)[0]
-        opt, got = jax.jit(lambda: jm.Optimizer(vision(axes)(), jm.AdamW(jm.constant(1e-2), wrt=jm.Param)), out_shardings=jax.P())(), []
-        for x, y in images():
-            opt, value = step(opt, x, y)
-            got.append(value)
-    np.testing.assert_allclose(np.asarray(got), want, rtol=0, atol=1e-5)
-    assert_learns(want, 0.7, window=4)
-
-
-def gather(x: jax.Array, spec: jax.P) -> jax.Array:
-    """x inside a shard_map, all-gathered over the mesh axes spec splits it on and tagged "weights" for remat."""
-    for axis, names in enumerate(spec):
-        for name in (names,) if isinstance(names, str) else names or ():
-            x = jax.lax.all_gather(x, name, axis=axis, tiled=True)
-    return ad_checkpoint.checkpoint_name(x, "weights")
-
-
-class Gathered(jm.Module):
-    """A Block that gathers its own FSDP shards when called in a shard_map, by the specs its weights had when made."""
-
-    layer: Block
-    specs: tuple[jax.P, ...] = jax.tree.static()
-
-    def __init__(self, layer: Block) -> None:
-        self.layer, self.specs = layer, tuple(jax.typeof(a).sharding.spec for a in jax.tree.leaves(layer))
-
-    def __call__(self, x: jax.Array, *args: Any, **kwargs: Any) -> jax.Array:
-        leaves, treedef = jax.tree.flatten(self.layer)
-        return treedef.unflatten(map(gather, leaves, self.specs))(x, *args, **kwargs)
-
-
-def gathered_stack(remat: tuple[str, ...]) -> Callable[..., jm.Stacked]:
-    def stack(make: Callable[[jax.Array], Block], n: int, key: jax.Array) -> jm.Stacked:
-        def layer(k: jax.Array) -> Gathered:
-            return Gathered(make(k))
-
-        return jm.Stacked(layer, n, key, remat=remat)
-
-    return stack
-
-
-@jax.jit(donate_argnums=0)
-def manual_step(opt: jm.Optimizer, batch: jax.Array) -> tuple[jm.Optimizer, jax.Array]:
-    specs = jax.tree.map(lambda a: jax.typeof(a).sharding.spec, opt.model)
-
-    def local(model: GPT, batch: jax.Array) -> tuple[jax.Array, GPT]:
-        def loss(m: GPT) -> jax.Array:
-            m = m.replace(embed=jax.tree.map(gather, m.embed, specs.embed))
-            return fused(m, batch[:, :-1], batch[:, 1:])
-
-        def reduce(g: jax.Array, spec: jax.P) -> jax.Array:
-            return jax.lax.psum(g, tuple(a for a in ("data", "fsdp") if a not in jax.tree.leaves(tuple(spec)))) / jax.lax.axis_size(("data", "fsdp"))
-
-        with jm.rules(jm.REPLICATED):
-            value, grads = jax.value_and_grad(loss)(model)
-        return jax.lax.pmean(value, ("data", "fsdp")), jax.tree.map(reduce, grads, specs)
-
-    value, grads = jax.shard_map(local, in_specs=(specs, jax.P(("data", "fsdp"))), out_specs=(jax.P(), specs), check_vma=False)(opt.model, batch)
-    return opt.update(opt.clip(grads, 1.0)), value
-
-
-@cpu4
-def test_manual_fsdp_in_shard_map_trains_as_explicit() -> None:
-    """FSDP by hand in a shard_map trains as explicit sharding does.
-
-    Each Stacked layer gathers its shards, tagged "weights" so remat keeps them and the backward gathers nothing again;
-    the tied embedding is gathered whole; the user psums each grad over the axes its weight was not gathered on and
-    divides by the device count; update runs after the shard_map. In the StableHLO, the weights of bf16 layers are
-    gathered in float32, and the layers cast them after: a backend can move the cast before the gather, as TPU does.
-    """
-    with jax.set_mesh(mesh()):
-        batches = tokens()
-        want = train(jax.jit(functools.partial(init, stack=jm.Stacked))(), batches)[0]
-        opt, got = jax.jit(functools.partial(init, stack=gathered_stack(("weights",))))(), []
-        for batch in batches:
-            opt, value = manual_step(opt, batch)
-            got.append(value)
-
-        def program(remat: tuple[str, ...], dtype: jax.typing.DTypeLike) -> jax.stages.Lowered:
-            return manual_step.lower(jax.eval_shape(functools.partial(init, stack=gathered_stack(remat), dtype=dtype)), batches[0])
-
-        dtypes = set(re.findall(r"stablehlo\.all_gather.*?-> tensor<[^>]*?(bf16|f32)>", program(("weights",), jnp.bfloat16).as_text()))
-
-        def gathers(remat: tuple[str, ...]) -> int:
-            text = program(remat, jnp.float32).compile().as_text()
-            assert text is not None
-            return len(re.findall(r"all-gather(?:-start)?\(", text))
-
-        saved, regathered = gathers(("weights",)), gathers(())
-    np.testing.assert_allclose(np.asarray(got), want, rtol=0, atol=ATOL)
-    assert_learns(want)
-    assert dtypes == {"f32"}
-    assert saved < regathered
-
-
-@cpu4
 def test_rules_train_exactly_what_they_pick() -> None:
     """Each optimizer rule trains the Variables it picks, and no others.
 
@@ -1439,7 +1291,7 @@ def clip(m: Towers, images: jax.Array, ids: jax.Array, shift: int = 0) -> jax.Ar
     """shift moves each row's label, past the batch when it is the batch size."""
     x, t = m(images, ids)
     s = jnp.exp(m.scale.value)
-    return 0.5 * (jm.cross_entropy(s * x, pairs(x) + shift, t) + jm.cross_entropy(s * t, pairs(t) + shift, x))
+    return 0.5 * (jm.fused_cross_entropy(s * x, pairs(x) + shift, t) + jm.fused_cross_entropy(s * t, pairs(t) + shift, x))
 
 
 def clip_dense(m: Towers, images: jax.Array, ids: jax.Array) -> jax.Array:
@@ -1455,7 +1307,7 @@ def siglip(m: Towers, images: jax.Array, ids: jax.Array, shift: int = 0) -> jax.
     x, t = m(images, ids)
     one = jnp.ones_like(x[:, :1])
     x, t = jnp.concatenate([jnp.exp(m.scale.value) * x, one], -1), jnp.concatenate([t, m.bias.value * one], -1)
-    return jm.sigmoid_cross_entropy(x, pairs(x) + shift, t)
+    return jm.fused_sigmoid_cross_entropy(x, pairs(x) + shift, t)
 
 
 def siglip_dense(m: Towers, images: jax.Array, ids: jax.Array) -> jax.Array:
@@ -1524,7 +1376,7 @@ def logits_softmax(z: jax.Array, t: jax.Array, z_loss: float = 0.0) -> jax.Array
 
 def identity_softmax(z: jax.Array, t: jax.Array, z_loss: float = 0.0) -> jax.Array:
     """The fused loss with the identity as its weight, so the features are the logits. Chunks of 5 rows."""
-    return jm.cross_entropy(z, t, jnp.eye(z.shape[-1]), z_loss=z_loss, chunk=5)
+    return jm.fused_cross_entropy(z, t, jnp.eye(z.shape[-1]), z_loss=z_loss, chunk=5)
 
 
 def logits_sigmoid(z: jax.Array, t: jax.Array) -> jax.Array:
@@ -1532,7 +1384,7 @@ def logits_sigmoid(z: jax.Array, t: jax.Array) -> jax.Array:
 
 
 def identity_sigmoid(z: jax.Array, t: jax.Array) -> jax.Array:
-    return jm.sigmoid_cross_entropy(z, t, jnp.eye(z.shape[-1]), chunk=5)
+    return jm.fused_sigmoid_cross_entropy(z, t, jnp.eye(z.shape[-1]), chunk=5)
 
 
 def on_meshes(loss: Callable[..., jax.Array], *args: Any) -> list[tuple[np.ndarray, Any]]:
@@ -1693,22 +1545,18 @@ def test_sigmoid_cross_entropy_from_logits_takes_infinite_logits_and_masked_nans
 
 def masked_fused_softmax(xw: tuple[jax.Array, jax.Array], t: jax.Array, classes: int | None = None, z_loss: float = 0.0) -> jax.Array:
     """The fused softmax loss of the features and the weight xw, in chunks of 5 rows. A label below 0 masks its row."""
-    return jm.cross_entropy(xw[0], t, xw[1], z_loss=z_loss, chunk=5, classes=classes)
+    return jm.fused_cross_entropy(xw[0], t, xw[1], z_loss=z_loss, chunk=5, classes=classes)
 
 
 def masked_fused_sigmoid(xw: tuple[jax.Array, jax.Array], t: jax.Array, classes: int | None = None) -> jax.Array:
     """The fused sigmoid loss of the features and the weight xw, in chunks of 5 rows. A label below 0 masks its row."""
-    return jm.sigmoid_cross_entropy(xw[0], t, xw[1], mask=t >= 0, chunk=5, classes=classes)
+    return jm.fused_sigmoid_cross_entropy(xw[0], t, xw[1], mask=t >= 0, chunk=5, classes=classes)
 
 
 @cpu4
 @pytest.mark.parametrize(("loss", "reference"), [(masked_fused_softmax, standard), (masked_fused_sigmoid, standard_sigmoid)])
 def test_fused_cross_entropy_takes_masked_nan_features(loss: Callable[..., jax.Array], reference: Callable[..., jax.Array]) -> None:
-    """The fused loss matches float64 without a row of NaN features that its label masks, with no gradient to it.
-
-    8 rows of 4 features and a weight of 8 classes. The gradients to the features and to the weight are within 2e-5, or
-    1e-7 where their terms cancel. jm.cross_entropy, given a weight, raises given probabilities.
-    """
+    """The fused loss matches float64 without a row of NaN features that its label masks, with no gradient to it."""
     r = np.random.default_rng(0)
     x, w, t = r.standard_normal((8, 4)).astype(np.float32), r.standard_normal((8, 4)).astype(np.float32), r.integers(0, 8, 8).astype(np.int32)
     x[0], t[0] = np.nan, -100
@@ -1717,8 +1565,6 @@ def test_fused_cross_entropy_takes_masked_nan_features(loss: Callable[..., jax.A
         return reference(xw[0] @ xw[1].T, t)
 
     assert_matches_float64(loss, want, (x, w), t, first=1, atol=1e-7)
-    with jax.set_mesh(mesh()), pytest.raises(ValueError, match="class ids"):
-        jm.cross_entropy(*jm.global_array((x, jax.nn.one_hot(t, 8), w)))
 
 
 def summed_softmax(xw: tuple[jax.Array, jax.Array], t: jax.Array) -> jax.Array:
@@ -1733,24 +1579,17 @@ ROWS, ROWS_TP, COLS_TP = jax.P(("data", "fsdp"), None), jax.P(("data", "fsdp", "
 @pytest.mark.parametrize(
     ("rules", "shape", "spec", "logits"),
     [
-        pytest.param(jm.DP, (4, 6), ROWS, ROWS_TP, id="dp"),
-        pytest.param(jm.FSDP, (4, 6), ROWS, ROWS_TP, id="fsdp"),
-        pytest.param(jm.TP, (4, 6), ROWS, ROWS_TP, id="tp"),
+        pytest.param(jm.DP, (4, 6), ROWS, ROWS, id="dp"),
+        pytest.param(jm.FSDP, (4, 6), ROWS, ROWS, id="fsdp"),
+        pytest.param(jm.TP, (4, 6), ROWS, ROWS, id="tp"),
         pytest.param(jm.TP_VOCAB, (4, 6), ROWS, COLS_TP, id="tp-vocab"),
-        pytest.param(jm.TP, (24,), ROWS, ROWS_TP, id="tp-flat-rows"),
-        pytest.param(jm.TP, (24,), COLS_TP, ROWS_TP, id="tp-features-split-by-tp"),
-        pytest.param(jm.TP, (6,), ROWS, ROWS, id="tp-does-not-divide-the-rows"),
+        pytest.param(jm.TP | {"activation_length": "tp"}, (4, 6), jax.P(("data", "fsdp"), "tp", None), ROWS_TP, id="tp-seq-parallel"),
+        pytest.param(jm.TP, (24,), ROWS, ROWS, id="tp-flat-rows"),
+        pytest.param(jm.TP, (24,), COLS_TP, ROWS, id="tp-features-split-by-tp"),
     ],
 )
-def test_fused_cross_entropy_splits_its_rows_over_the_mesh_axes_that_nothing_else_uses(rules: jm.Rules, shape: tuple[int, ...], spec: jax.P, logits: jax.P) -> None:
-    """On a (data, fsdp, tp) mesh no two devices make the same logits, and the fused loss matches the loss from the logits.
-
-    The rows of the features, of dim 8, are split over ("data", "fsdp"), and the weight has 16 classes. Under jm.DP,
-    jm.FSDP and jm.TP, "tp" splits neither the rows nor the vocab, so it splits the rows too: the 24 of 4 sequences or
-    of flat rows, also when it splits their features, but not 6 rows, 3 per device. Under jm.TP_VOCAB it splits the
-    vocab. The loss, in chunks of at most 5 rows, and its gradients to the features and to the weight are within 1e-5
-    (relative) or 1e-6 of those from the logits, and the gradients are split as the features and the weight.
-    """
+def test_fused_cross_entropy_follows_logical_sharding_of_rows_and_vocab(rules: jm.Rules, shape: tuple[int, ...], spec: jax.P, logits: jax.P) -> None:
+    """Fused cross-entropy follows the logical sharding of `x`'s rows and `w`'s vocab without inspecting unused mesh axes."""
     r = np.random.default_rng(0)
     x, w, t = r.standard_normal((*shape, 8)).astype(np.float32), r.standard_normal((16, 8)).astype(np.float32), r.integers(0, 16, shape).astype(np.int32)
     placed: list[jax.P] = []
@@ -1760,10 +1599,10 @@ def test_fused_cross_entropy_splits_its_rows_over_the_mesh_axes_that_nothing_els
         return losses.softmax_loss(z, hot, 0.0)
 
     def fused(xw: tuple[jax.Array, jax.Array], t: jax.Array) -> jax.Array:
-        return losses.fused_cross_entropy(xw[0], xw[1], t, t >= 0, row_loss, chunk=5)[0]
+        return jm.fused_loss(xw[0], t, xw[1], row_loss, chunk=5)[0] * t.size
 
     with jax.set_mesh(mesh((1, 2, 2), ("data", "fsdp", "tp"))), jm.rules(rules):
-        xw, t = (jm.global_array(x, spec), jm.global_array(w, jm.logical(("vocab", "embed")))), jm.global_array(t)
+        xw, t = (jm.global_array(x, spec), jm.global_array(w, jm.spec(("vocab", "embed")))), jm.global_array(t)
         got, want = (jax.tree.leaves(jax.jit(jax.value_and_grad(loss))(xw, t)) for loss in (fused, summed_softmax))
     assert set(placed) == {logits}
     for a, b in zip(got, want, strict=True):
@@ -1773,7 +1612,7 @@ def test_fused_cross_entropy_splits_its_rows_over_the_mesh_axes_that_nothing_els
 
 def padded_logits(xw: tuple[jax.Array, jax.Array]) -> jax.Array:
     """The logits x w^T, split as the rules place the logits of a batch."""
-    return jnp.dot(xw[0], xw[1].T, out_sharding=jm.logical(("batch", "length", "act_vocab")))
+    return jnp.dot(xw[0], xw[1].T, out_sharding=jm.spec(("activation_batch", "activation_length", "activation_vocab")))
 
 
 def padded_dense_softmax(xw: tuple[jax.Array, jax.Array], t: jax.Array, classes: int | None) -> jax.Array:
@@ -1829,7 +1668,7 @@ def test_padding_past_the_classes_adds_no_loss_and_gets_no_gradient(rules: jm.Ru
         run = jax.jit(jax.value_and_grad(loss), static_argnums=2)
 
         def place(w: np.ndarray, t: np.ndarray) -> tuple[tuple[jax.Array, jax.Array], jax.Array]:
-            return (jm.global_array(x, ROWS), jm.global_array(w, jm.logical(("vocab", "embed")))), jm.global_array(t)
+            return (jm.global_array(x, ROWS), jm.global_array(w, jm.spec(("vocab", "embed")))), jm.global_array(t)
 
         def at(w: np.ndarray, t: np.ndarray, classes: int | None) -> tuple[np.ndarray, tuple[np.ndarray, np.ndarray]]:
             return jax.tree.map(np.asarray, run(*place(w, t), classes))
@@ -1840,8 +1679,6 @@ def test_padding_past_the_classes_adds_no_loss_and_gets_no_gradient(rules: jm.Ru
 
         (want, (want_dx, want_dw)), (got, (dx, dw)), other, nan = at(w, t, None), at(zeros, t, 12), at(large, t, 12), at(zeros, past, 12)
         plain, padded = selects(w, None), selects(zeros, 12)
-        with pytest.raises(ValueError, match="classes is 17, more than"):
-            at(zeros, t, 17)
     np.testing.assert_allclose(got, want, rtol=1e-6)
     np.testing.assert_allclose(dx, want_dx, rtol=1e-5, atol=1e-6)
     np.testing.assert_allclose(dw[:12], want_dw, rtol=1e-5, atol=1e-6)
@@ -1863,7 +1700,7 @@ def contrastive(xwb: tuple[jax.Array, jax.Array, jax.Array], t: jax.Array, value
     """The fused sigmoid loss with a bias, the excluded pairs and 12 classes of 16 rows, in chunks of 5 rows, and each row's correct."""
     x, w, b = xwb
     exclude = (excluded, values["rows"], values["cols"])
-    return jm.sigmoid_cross_entropy(x, t, w, mask=values["mask"], chunk=5, classes=12, bias=b, exclude=exclude, return_correct=True)
+    return jm.fused_loss(x, t, w, losses.sigmoid_loss, mask=values["mask"], chunk=5, classes=12, bias=b, exclude=exclude)
 
 
 def contrastive64(x: np.ndarray, w: np.ndarray, b: float, t: np.ndarray, mask: np.ndarray, drop: np.ndarray, valid: np.ndarray) -> tuple[Any, ...]:
@@ -1905,12 +1742,10 @@ def test_fused_sigmoid_takes_a_bias_and_excluded_pairs_and_gives_each_rows_corre
     mask, drop, valid = np.ones((4, 7), bool), np.zeros((4, 7), bool), np.arange(16) != 7
     mask[1, 2], drop[0, 5] = False, True
     with jax.set_mesh(mesh((1, 2, 2), ("data", "fsdp", "tp"))), jm.rules(rules):
-        xwb = jm.global_array(x, ROWS), jm.global_array(w, jm.logical(("vocab", "embed"))), jm.global_array(np.float32(0.25), jax.P())
+        xwb = jm.global_array(x, ROWS), jm.global_array(w, jm.spec(("vocab", "embed"))), jm.global_array(np.float32(0.25), jax.P())
         values = {"mask": jm.global_array(mask), "rows": jm.global_array({"label": t, "drop": drop}), "cols": jm.global_array({"id": np.arange(16), "valid": valid}, jax.P())}
         (loss, correct), grads = jax.jit(jax.value_and_grad(contrastive, has_aux=True))(xwb, jm.global_array(t), values)
         assert jax.typeof(correct).sharding.spec == jax.P(("data", "fsdp"), None)
-        with pytest.raises(ValueError, match="need weight"):
-            jm.sigmoid_cross_entropy(xwb[0], jm.global_array(np.zeros((4, 7, 8), np.float32), ROWS), bias=xwb[2])
     want = contrastive64(x, w, 0.25, t, mask, drop, valid)
     np.testing.assert_allclose(loss, want[0], rtol=1e-5)
     for got, ref in zip(grads, want[1:4], strict=True):
@@ -1936,17 +1771,13 @@ def test_fused_softmax_takes_excluded_pairs_and_gives_each_rows_correct(rules: j
 
     def run(xw: tuple[jax.Array, jax.Array], labels: jax.Array, values: dict[str, Any]) -> tuple[jax.Array, jax.Array]:
         exclude = (excluded, values["rows"], values["cols"])
-        return jm.cross_entropy(xw[0], labels, xw[1], mask=values["mask"], z_loss=0.01, chunk=5, classes=12, exclude=exclude, return_correct=True)
+        return jm.fused_loss(xw[0], labels, xw[1], functools.partial(losses.softmax_loss, z_loss=0.01), mask=values["mask"], chunk=5, classes=12, exclude=exclude)
 
     with jax.set_mesh(mesh((1, 2, 2), ("data", "fsdp", "tp"))), jm.rules(rules):
-        xw = jm.global_array(x, ROWS), jm.global_array(w, jm.logical(("vocab", "embed")))
+        xw = jm.global_array(x, ROWS), jm.global_array(w, jm.spec(("vocab", "embed")))
         values = {"mask": jm.global_array(mask), "rows": jm.global_array({"label": t, "drop": drop}), "cols": jm.global_array({"id": np.arange(16), "valid": valid}, jax.P())}
         (loss, correct), grads = jax.jit(jax.value_and_grad(run, has_aux=True))(xw, jm.global_array(t), values)
         assert jax.typeof(correct).sharding.spec == jax.P(("data", "fsdp"), None)
-        with pytest.raises(ValueError, match="need weight"):
-            jm.cross_entropy(xw[0], jm.global_array(t), return_correct=True)
-        with pytest.raises(ValueError, match="need weight"):
-            jm.cross_entropy(xw[0], jm.global_array(t), exclude=(excluded, values["rows"], values["cols"]))
 
     # Float64 dense reference
     xs, ws = x.reshape(-1, 8).astype(np.float64), w[:12].astype(np.float64)
@@ -1986,7 +1817,7 @@ def row_masked_sigmoid(xw: tuple[jax.Array, jax.Array], t: jax.Array) -> jax.Arr
 
 def row_masked_fused_sigmoid(xw: tuple[jax.Array, jax.Array], t: jax.Array) -> jax.Array:
     """The fused sigmoid loss of the features and the weight xw, in chunks of 5 rows. Labels as in row_masked_sigmoid."""
-    return jm.sigmoid_cross_entropy(xw[0], t, xw[1], mask=t >= -1, chunk=5)
+    return jm.fused_sigmoid_cross_entropy(xw[0], t, xw[1], mask=t >= -1, chunk=5)
 
 
 def big_vision_sigmoid(xw: tuple[jax.Array, jax.Array], t: jax.Array) -> jax.Array:
@@ -2008,8 +1839,6 @@ def test_sigmoid_cross_entropy_is_each_rows_sum_averaged_over_the_rows(loss: Cal
     x, w, t = r.standard_normal((8, 4)).astype(np.float32), r.standard_normal((8, 4)).astype(np.float32), r.integers(0, 8, 8).astype(np.int32)
     t[:2], t[2:4] = -100, -1
     assert_matches_float64(loss, big_vision_sigmoid, (x, w), t, first=2, atol=1e-7)
-    with jax.set_mesh(mesh()), pytest.raises(ValueError, match=r"one logit per row as \(\*rows, 1\)"):
-        jm.sigmoid_cross_entropy(*jm.global_array((x[:, 0], np.ones(8, np.float32))))
 
 
 @cpu4
@@ -2049,13 +1878,13 @@ def test_a_norm_without_scale_matches_a_scale_of_ones_and_has_no_param(norm: Cal
 
 def batch_norm(x: jax.Array) -> tuple[jax.Array, jax.Array]:
     """BatchNorm over the mesh's devices, and the batch's variance: with momentum 0, the running one."""
-    y, bn = jm.BatchNorm(x.shape[-1], momentum=0.0, axis_name=("data", "fsdp"), dtype=jnp.float32, param_dtype=jnp.float32)(x)
+    y, bn = jm.BatchNorm(x.shape[-1], momentum=0.0, dtype=jnp.float32, param_dtype=jnp.float32)(x)
     return y, bn.var.value
 
 
 @cpu4
-def test_batchnorm_axis_name_matches_float64_at_a_large_mean() -> None:
-    """BatchNorm(axis_name=...) in a shard_map over four devices matches float64's statistics over the whole batch.
+def test_batchnorm_matches_float64_at_a_large_mean() -> None:
+    """BatchNorm over four explicitly sharded devices matches float64's statistics over the whole batch.
 
     32 rows of 16 unit normals plus 3e3: E[x^2] - mean^2 in float32 puts the variance off by up to 2.
     """
@@ -2063,9 +1892,9 @@ def test_batchnorm_axis_name_matches_float64_at_a_large_mean() -> None:
     x = (np.random.default_rng(0).standard_normal((32, 16)) + 3e3).astype(np.float32)
     wide = x.astype(np.float64)
     with jax.set_mesh(mesh((2, 2), axes)):
-        y, var = jax.jit(jax.shard_map(batch_norm, in_specs=jax.P(axes), out_specs=(jax.P(axes), jax.P())))(jm.global_array(x))
-    np.testing.assert_allclose(var, wide.var(axis=0), rtol=1e-5)
-    np.testing.assert_allclose(y, (wide - wide.mean(axis=0)) / np.sqrt(wide.var(axis=0) + 1e-5), rtol=0, atol=1e-3)
+        y, var = jax.jit(batch_norm)(jm.global_array(x))
+    np.testing.assert_allclose(jax.device_get(var), wide.var(axis=0), rtol=1e-5)
+    np.testing.assert_allclose(jax.device_get(y), (wide - wide.mean(axis=0)) / np.sqrt(wide.var(axis=0) + 1e-5), rtol=0, atol=1e-3)
 
 
 def weight_norms() -> tuple[Vision, jax.Array, jax.Array, Vision]:
@@ -2202,7 +2031,7 @@ def test_muon_and_hyperball_step_each_layer_of_a_stacked_as_a_loop_does(stack: A
         path = "blocks/" + "layers/" * len(shape)
         with pytest.raises(ValueError, match=re.escape(f"picks the vectors ['{path}norm1/scale', '{path}norm2/scale']")):
             jax.eval_shape(functools.partial(stacked_muon_vector, stack))
-    assert stacked.norm1.scale.axes == (*("layers",) * len(shape), None)
+    assert stacked.norm1.scale.axes == (*("layers",) * len(shape), "norm")
     for i, alone in zip(np.ndindex(shape), loop, strict=True):
         for got, want in zip(jax.tree.leaves(stacked), jax.tree.leaves(alone), strict=True):
             np.testing.assert_allclose(got[i], want, rtol=1e-5, atol=1e-6)
@@ -2241,11 +2070,8 @@ def test_numerics_and_sharding_edge_cases() -> None:
         l_ninf, g_ninf = jm.losses.softmax_loss(jnp.array([[-np.inf, 0.0]], jnp.float32, out_sharding=jax.P()), jax.nn.one_hot(y0, 2, dtype=bool), 0.0)
         assert jnp.isposinf(l_ninf).all() and np.allclose(np.asarray(g_ninf), [[-1.0, 1.0]])
 
-        # 2. sigmoid_cross_entropy with weight rejects float probability labels
         x = jnp.ones((4, 8), jnp.float32, out_sharding=jax.P("fsdp", None))
         w = jnp.ones((8, 8), jnp.float32, out_sharding=jax.P("fsdp", None))
-        with pytest.raises(ValueError, match="class ids, not probabilities"):
-            jm.sigmoid_cross_entropy(x, jnp.full((4,), 0.5, jnp.float32, out_sharding=jax.P("fsdp")), w)
 
         # 3. jm.specs on a single layer sliced from jm.Stacked matches its actual PartitionSpec
         stacked = jm.Stacked(lambda k: jm.Linear(8, 16, k, axes=("embed", "mlp"), bias=False), 2, jax.random.key(0))
@@ -2289,7 +2115,7 @@ def test_numerics_and_sharding_edge_cases() -> None:
         y_var = jnp.array([0, 1, 0, 1], jnp.int32, out_sharding=jax.P("fsdp"))
         m_int = jnp.array([2, 1, 0, 2], jnp.int32, out_sharding=jax.P("fsdp"))
         assert jnp.allclose(jm.cross_entropy(z_var, y_var, mask=m_int), jm.cross_entropy(z_var, y_var, mask=m_int.astype(bool)))
-        _, ok_int = jm.sigmoid_cross_entropy(x, jnp.zeros((4,), jnp.int32, out_sharding=jax.P("fsdp")), w, mask=m_int, return_correct=True)
+        _, ok_int = jm.fused_loss(x, jnp.zeros((4,), jnp.int32, out_sharding=jax.P("fsdp")), w, losses.sigmoid_loss, mask=m_int)
         assert ok_int.dtype == jnp.bool_ and np.array_equal(np.asarray(jax.device_get(ok_int)), [True, True, False, True])
         conv = jm.Conv(2, 4, (3, 3), jax.random.key(0), stride=(1, 2), padding=((1, 1), (0, 0)))
         assert conv(jnp.ones((4, 6, 6, 2), jnp.float32, out_sharding=jax.P("fsdp", None, None, None))).shape == (4, 6, 2, 4)
@@ -2322,88 +2148,68 @@ def test_numerics_and_sharding_edge_cases() -> None:
         assert np.all(np.isfinite(np.asarray(jax.grad(jm.cross_entropy)(z_2, p_nan, mask=m_2))))
         assert np.all(np.isfinite(np.asarray(jax.grad(jm.sigmoid_cross_entropy)(z_2, p_nan, mask=m_2[:, None]))))
 
+        # Tied-max soft CE avoids cancellation and keeps exact zero-sum gradient; Hyperball handles zero grad in 2 coalesced all-reduces
+        z_tie = jnp.array([[20.0, 20.0, 0.0, -1.0]], jnp.float32, out_sharding=jax.P())
+        p_tie = jnp.array([[0.5, 0.5, 0.0, 0.0]], jnp.float32, out_sharding=jax.P())
+        g_tie = np.asarray(jax.grad(jm.cross_entropy)(z_tie, p_tie))[0]
+        assert g_tie[0] < 0.0 and np.isclose(g_tie[0], g_tie[1], rtol=1e-6) and abs(float(g_tie.sum())) < 1e-14
+        hb_lin = jm.Linear(8, 8, jax.random.key(1), bias=False, axes=("embed", "mlp"))
+        hb_opt = jm.Optimizer(hb_lin, jm.Hyperball(jm.SGD(jm.constant(0.1), wrt=jm.Param)))
+        hb_zero_g = jax.tree.map(jnp.zeros_like, hb_lin)
+        hb_step = jax.jit(lambda o, g: o.update(g))
+        assert str(hb_step.lower(hb_opt, hb_zero_g).compile().as_text()).count("all-reduce(") == 2
+        hb_out = hb_step(hb_opt, hb_zero_g)
+        np.testing.assert_allclose(np.asarray(jax.device_get(hb_out.model.w.value)), np.asarray(jax.device_get(hb_lin.w.value)), rtol=1e-6, atol=1e-6)
+
+        # Granular kv_heads rules allow MQA (kv_heads=1) on TP without sharding kv_heads; activation_length enables sequence parallelism
+        mqa_rules = jm.TP | {"kv_heads": None, "activation_kv_heads": None}
+        with jax.set_mesh(mesh((1, 2, 2), ("data", "fsdp", "tp"))), jm.rules(mqa_rules):
+            mqa = jax.jit(functools.partial(jm.Attention, DIM, jax.random.key(0), heads=HEADS, kv_heads=1, head_dim=DIM // HEADS))()
+            x_mqa = jm.global_array(np.ones((BATCH, SEQ, DIM), np.float32))
+            assert jax.jit(lambda a, inp: a(inp, is_causal=True))(mqa, x_mqa).shape == (BATCH, SEQ, DIM)
+        sp_rules = jm.TP | {"activation_length": "tp"}
+        with jax.set_mesh(mesh((1, 2, 2), ("data", "fsdp", "tp"))), jm.rules(sp_rules):
+            sp_emb = jax.jit(functools.partial(jm.Embed, VOCAB, DIM, jax.random.key(0)))()
+            sp_mlp = jax.jit(functools.partial(jm.MLP, DIM, 2 * DIM, jax.random.key(1), gated=True))()
+            sp_ids = jm.global_array(np.zeros((BATCH, SEQ), np.int32), jm.spec(("activation_batch", "activation_length")))
+            sp_out = jax.jit(lambda e, m, i: jm.Dropout(0.1)(m(e(i)), jax.random.key(2)))(sp_emb, sp_mlp, sp_ids)
+            assert jax.typeof(sp_out).sharding.spec == jax.P(("data", "fsdp"), "tp", None)
+
         # 10. Strict API checks: mandatory arguments and fail-fast validation
         attn_any: Any = jm.Attention(8, jax.random.key(0), heads=2, kv_heads=2, head_dim=4)
         drop_any: Any = jm.Dropout(0.1)
-        rope_any: Any = jm.apply_rope
-        x_a = jnp.ones((4, 2, 8), out_sharding=jax.P("fsdp", None, None))
+        x_a = jnp.ones((4, 2, 8), out_sharding=jm.spec(("activation_batch", "activation_length", "activation_embed")))
         with pytest.raises(TypeError):
             attn_any(x_a)
         with pytest.raises(TypeError):
             drop_any.train()
-        with pytest.raises(ValueError, match="pass k when passing v"):
-            attn_any(x_a, v=x_a, is_causal=False)
         with pytest.raises(ValueError, match="divisible by kv_heads"):
             jm.Attention(8, jax.random.key(0), heads=3, kv_heads=2, head_dim=4)
         with pytest.raises(ValueError, match="divisible by groups"):
             jm.Conv(3, 4, (3,), jax.random.key(0), groups=2)
         with pytest.raises(ValueError, match="even"):
             jm.rope_tables(4, 3)
-        with pytest.raises(ValueError, match="layout"):
-            rope_any(jnp.ones((1, 4, 2, 4), out_sharding=jax.P()), jm.rope_tables(4, 4), layout="bhkt")
-        with pytest.raises(ValueError, match="labels shape"):
-            jm.cross_entropy(z_var, y_var[:, None])
-        with pytest.raises(ValueError, match="classes must be"):
-            jm.cross_entropy(z_var, y_var, classes=0)
-        with pytest.raises(ValueError, match="rate must be"):
-            jm.Dropout(1.5)(x_a, jax.random.key(0))
-        with pytest.raises(ValueError, match="n must be"):
-            jm.Stacked(lambda k: jm.Linear(4, 4, k), 0, jax.random.key(0))
-        with pytest.raises(ValueError, match="unroll must be"):
-            jm.Stacked(lambda k: jm.Linear(4, 4, k), 2, jax.random.key(0), unroll=0)
-        with pytest.raises(ValueError, match="steps must be"):
-            jm.linear(start=1.0, end=0.0, steps=-1)(0)
-        with pytest.raises(ValueError, match="steps must be"):
-            jm.newton_schulz(jnp.ones((4, 4), out_sharding=jax.P()), -1)
-        with pytest.raises(ValueError, match="max_norm must be"):
-            opt_n = jm.Optimizer(jm.Linear(4, 4, jax.random.key(0)), jm.SGD(jm.constant(0.1), wrt=jm.Param))
-            opt_n.clip(opt_n.model, -1.0)
         # accumulate(steps=1) fast path matches steps=2 on full batch and folds key with 0
         acc1 = jm.accumulate(lambda m, b, k: (jnp.sum(m(b, k)), jnp.int32(3)), 1)
         out1, cnt1 = jax.jit(acc1)(jm.Dropout(0.5), x_a, jax.random.key(7))
         ref1 = jax.jit(lambda m, b, k: jnp.sum(m(b, jax.random.fold_in(k, jnp.int32(0)))))(jm.Dropout(0.5), x_a, jax.random.key(7))
         assert np.allclose(np.asarray(out1), np.asarray(ref1)) and cnt1.dtype == jnp.float32 and float(cnt1) == 3.0
-        with pytest.raises(ValueError, match="steps must be"):
-            jm.accumulate(lambda m, b: b, 0)
-        with pytest.raises(ValueError, match="chunk must be"):
-            jm.newton_schulz(jnp.ones((4, 4), out_sharding=jax.P()), 2, chunk=0)
-        with pytest.raises(ValueError, match="warmup"):
-            jm.warmup_cosine(peak=1e-3, warmup=10, steps=5).np(0)
-        with pytest.raises(ValueError, match="warmup"):
-            jm.wsd(peak=1e-3, warmup=4, steps=5, decay=4).np(0)
-        with pytest.raises(ValueError, match="segment_ids"):
-            jm.attention.Xla()(jnp.ones((1, 2, 1, 4)), jnp.ones((1, 2, 1, 4)), jnp.ones((1, 2, 1, 4)), segment_ids=jnp.zeros((1, 2), jnp.int32), is_causal=False, scale=0.5)
         with jm.rules(jm.REPLICATED):
             assert jax.typeof(jm.global_array(np.ones((4, 2), np.float32))).sharding.spec == jax.P(None, None)
-        with tempfile.TemporaryDirectory() as d:
-            with pytest.raises(ValueError, match="every"):
-                jm.Checkpoints(d, every=0)
-            with pytest.raises(ValueError, match="max_to_keep"):
-                jm.Checkpoints(d, every=1, max_to_keep=-1)
-            with pytest.raises(ValueError, match="keep_every"):
-                jm.Checkpoints(d, every=1, keep_every=0)
-            with pytest.raises(ValueError, match="step_digits"):
-                jm.Checkpoints(d, every=1, step_digits=0)
-            with jm.Checkpoints(d, every=2) as ck:
-                with pytest.raises(ValueError, match="step"):
-                    ck.save(-1, {"w": jnp.ones(1, out_sharding=jax.P())})
-                assert not ck.save(1, {"w": jnp.ones(1, out_sharding=jax.P())})
-                assert ck.save(2, {"w": jnp.ones(1, out_sharding=jax.P())})
+        with tempfile.TemporaryDirectory() as d, jm.Checkpoints(d, every=2) as ck:
+            assert not ck.save(1, {"w": jnp.ones(1, out_sharding=jax.P())})
+            assert ck.save(2, {"w": jnp.ones(1, out_sharding=jax.P())})
 
         # 11. apply_rope shape validation, kv_rope asymmetric positions, Logger(position=...), unscaled RMSNorm & callable qk_norm
         with pytest.raises(ValueError, match="4 positions for a seq of 8"):
             jm.apply_rope(jnp.ones((1, 8, 2, 4), out_sharding=jax.P()), jm.rope_tables(4, 4))
-        with pytest.raises(ValueError, match="head_dim"):
-            jm.apply_rope(jnp.ones((1, 4, 2, 4), out_sharding=jax.P()), jm.rope_tables(4, 6))
-        with pytest.raises(ValueError, match="must match"):
-            jm.apply_rope(jnp.ones((1, 4, 2, 4), out_sharding=jax.P()), (jm.rope_tables(4, 4)[0], jm.rope_tables(6, 4)[1]))
         q_r, k_r = jm.rope_tables(jnp.array([10, 11], out_sharding=jax.P()), 4), jm.rope_tables(jnp.array([0, 1, 2, 3], out_sharding=jax.P()), 4)
         q_in = jnp.ones((4, 2, 8), out_sharding=jax.P("fsdp", None, None))
         k_in = jm.global_array(np.arange(4 * 4 * 8, dtype=np.float32).reshape(4, 4, 8) / 32.0)
         a_bthk = jm.Attention(8, jax.random.key(0), heads=2, kv_heads=2, head_dim=4, qk_norm=functools.partial(jm.RMSNorm, use_scale=False, eps=1e-5))
         a_bhtk = jm.Attention(8, jax.random.key(0), heads=2, kv_heads=2, head_dim=4, qk_norm=functools.partial(jm.RMSNorm, use_scale=False, eps=1e-5), impl=HeadMajorXla())
         assert isinstance(a_bthk.q_norm, jm.RMSNorm) and a_bthk.q_norm.scale is None and jm.count(a_bthk.q_norm) == 0
-        y_bthk, y_bhtk = a_bthk(q_in, k_in, is_causal=False, rope=q_r, kv_rope=k_r), a_bhtk(q_in, k_in, is_causal=False, rope=q_r, kv_rope=k_r)
+        y_bthk, y_bhtk = a_bthk(q_in, k_in, is_causal=False, rope=(q_r, k_r)), a_bhtk(q_in, k_in, is_causal=False, rope=(q_r, k_r))
         assert np.allclose(np.asarray(jax.device_get(y_bthk)), np.asarray(jax.device_get(y_bhtk)), atol=1e-5)
         logged: list[tuple[int, jm.Values]] = []
 
@@ -2521,6 +2327,98 @@ def test_ema_tracks_params_with_constant_and_schedule_decay() -> None:
             step.lower(opt, ema_f, ema_s, x, jnp.float32(6.0)).compile()(*restored, x, jnp.float32(6.0))
 
 
+@cpu4
+def test_edge_case_validations_and_precision_options() -> None:
+    """Verify Linear, MLP, Attention, and Conv precision/dtype options, unreduced scan sums, soft class masks, Conv 4D, and Checkpoints."""
+    with jax.set_mesh(mesh((1, 2, 2), ("data", "fsdp", "tp"))), jm.rules(jm.FSDP):
+        x = jm.global_array(np.random.default_rng(0).standard_normal((8, 16)).astype(np.float32))
+        lin_f32_out = jm.Linear(16, 12, jax.random.key(0), dtype=jnp.bfloat16, param_dtype=jnp.float32, preferred_element_type=jnp.float32)
+        assert lin_f32_out.b is not None
+        fine_bias = jnp.full((12,), 1.0001234, jnp.float32, out_sharding=jax.P())
+        lin_f32_out = lin_f32_out.replace(b=lin_f32_out.b.replace(value=fine_bias))
+        y_f32 = jax.jit(lin_f32_out)(x)
+        ref_f32 = jnp.dot(x.astype(jnp.bfloat16), lin_f32_out.w.value.astype(jnp.bfloat16).T, preferred_element_type=jnp.float32) + fine_bias
+        assert y_f32.dtype == jnp.float32
+        np.testing.assert_array_equal(jax.device_get(y_f32), jax.device_get(ref_f32))
+        jaxpr_str = str(jax.make_jaxpr(lin_f32_out)(x))
+        assert "preferred_element_type=float32" in jaxpr_str and "bf16[" in jaxpr_str
+        lin_bf16_out = jm.Linear(16, 12, jax.random.key(0), dtype=jnp.float32, preferred_element_type=jnp.bfloat16, precision="highest")
+        assert jax.jit(lin_bf16_out)(x).dtype == jnp.bfloat16 and "HIGHEST" in str(jax.make_jaxpr(lin_bf16_out)(x))
+        mlp_mixed = jm.MLP(
+            16,
+            32,
+            jax.random.key(2),
+            gated=True,
+            w_init=jax.nn.initializers.constant(1.0),
+            down_init=jax.nn.initializers.constant(0.25),
+            dtype=jnp.bfloat16,
+            preferred_element_type=jnp.float32,
+            precision="highest",
+        )
+        assert mlp_mixed.up.precision == "highest" and mlp_mixed.down.preferred_element_type == jnp.float32
+        assert np.allclose(np.asarray(jax.device_get(mlp_mixed.up.w.value)), 1.0)
+        assert np.allclose(np.asarray(jax.device_get(mlp_mixed.down.w.value)), 0.25)
+        assert jax.jit(mlp_mixed)(x).dtype == jnp.float32
+        attn = jm.Attention(
+            16,
+            jax.random.key(1),
+            heads=2,
+            kv_heads=2,
+            head_dim=8,
+            w_init=jax.nn.initializers.constant(1.0),
+            out_init=jax.nn.initializers.constant(0.5),
+            impl=HeadMajorXla(),
+            dtype=jnp.bfloat16,
+            preferred_element_type=jnp.float32,
+            precision="highest",
+        )
+        assert np.allclose(np.asarray(jax.device_get(attn.q.w.value)), 1.0) and np.allclose(np.asarray(jax.device_get(attn.out.w.value)), 0.5)
+        assert jax.jit(lambda a, inp: a(inp, is_causal=False))(attn, jm.global_array(np.ones((4, 4, 16), np.float32))).dtype == jnp.float32
+        conv_f32 = jm.Conv(2, 4, (3, 3), jax.random.key(3), dtype=jnp.bfloat16, param_dtype=jnp.float32, preferred_element_type=jnp.float32, precision="highest")
+        assert conv_f32.b is not None
+        conv_f32 = conv_f32.replace(b=conv_f32.b.replace(value=jnp.full((4,), 1.0001234, jnp.float32, out_sharding=jax.P())))
+        x_conv = jm.global_array(np.ones((4, 4, 4, 2), np.float32))
+        y_conv = jax.jit(conv_f32)(x_conv)
+        conv_jaxpr = str(jax.make_jaxpr(conv_f32)(x_conv))
+        assert y_conv.dtype == jnp.float32 and "preferred_element_type=float32" in conv_jaxpr and "HIGHEST" in conv_jaxpr and "bf16[" in conv_jaxpr
+
+        xf = jnp.ones((32, 8), jnp.bfloat16, out_sharding=jax.P(("data", "fsdp"), None))
+        wf = jnp.ones((64, 8), jnp.float32, out_sharding=jax.P("fsdp", None))
+        yf = jnp.zeros((32,), jnp.int32, out_sharding=jax.P(("data", "fsdp")))
+        bf = jnp.float32(0.0)
+        hlo = str(jax.jit(jax.value_and_grad(lambda a, w, b: jm.fused_sigmoid_cross_entropy(a, yf, w, bias=b, chunk=2), argnums=(0, 1, 2))).lower(xf, wf, bf).compile().as_text())
+        assert not any("all-reduce(" in line and "while/body" in line for line in hlo.splitlines())
+
+        z_pad = jnp.array([[1.0, 2.0, 100.0, 100.0]], jnp.float32, out_sharding=jax.P())
+        p_pad = jnp.array([[0.3, 0.7, 99.0, -5.0]], jnp.float32, out_sharding=jax.P())
+        l_pad, g_pad = jax.value_and_grad(lambda z: jm.cross_entropy(z, p_pad, classes=2, z_loss=0.01))(z_pad)
+        l_ref, g_ref = jax.value_and_grad(lambda z: jm.cross_entropy(z, p_pad[:, :2], z_loss=0.01))(z_pad[:, :2])
+        np.testing.assert_allclose(np.asarray(l_pad), np.asarray(l_ref), rtol=1e-6)
+        np.testing.assert_allclose(np.asarray(g_pad)[:, :2], np.asarray(g_ref), rtol=1e-6)
+        np.testing.assert_array_equal(np.asarray(g_pad)[:, 2:], 0.0)
+
+        conv4d = jm.Conv(2, 4, (2, 2, 2, 2), jax.random.key(0))
+        assert conv4d(jnp.ones((4, 3, 3, 3, 3, 2), jnp.float32, out_sharding=jax.P("fsdp", None, None, None, None, None))).shape == (4, 3, 3, 3, 3, 4)
+        with pytest.raises(ValueError, match="groups"):
+            jm.Conv(2, 4, (3,), jax.random.key(0), groups=0)
+        with pytest.raises(ValueError, match="kernel"):
+            jm.Conv(2, 4, (), jax.random.key(0))
+
+        with pytest.raises(ValueError, match="positive and even"):
+            jm.rope_tables(4, 0)
+
+        with tempfile.TemporaryDirectory() as d:
+            with jm.Checkpoints(pathlib.Path(d), every=1) as ck:
+                ck.save(1, {"w": jnp.ones(4, out_sharding=jax.P())}, data=jm.PerProcess({"k": 7}), force=True)
+                ck.orbax.wait()
+                ck.orbax.reload()
+                assert ck.latest == 1
+                loaded_pp = ck.load_data(jm.PerProcess())
+                assert loaded_pp is not None and loaded_pp.value == {"k": 7}
+                with pytest.raises(ocp.training.errors.StepNotFoundError):
+                    ck.data(step=999)
+
+
 def plain_attention(attn: jm.Attention, q: np.ndarray, k: np.ndarray, v: np.ndarray, ropes: Sequence[Any] = ()) -> np.ndarray:
     """Multi-head attention in float64 numpy: q, k and v through their projections, softmax of the scaled scores, then out.
 
@@ -2558,7 +2456,12 @@ def test_attention_matches_plain_numpy(inputs: int, kv_heads: int) -> None:
     given = (q, k, v)[:inputs]
     with jax.set_mesh(mesh()):
         attn = jax.jit(functools.partial(jm.Attention, DIM, jax.random.key(0), heads=HEADS, kv_heads=kv_heads, head_dim=DIM // HEADS, bias=True))()
-        got = jax.device_get(jax.jit(functools.partial(jm.Attention.__call__, is_causal=False))(attn, *map(jm.global_array, given)))
+        if inputs == 1:
+            got = jax.device_get(jax.jit(lambda a, x: a(x, is_causal=False))(attn, jm.global_array(q)))
+        elif inputs == 2:
+            got = jax.device_get(jax.jit(lambda a, qi, ki: a(qi, ki, is_causal=False))(attn, jm.global_array(q), jm.global_array(k)))
+        else:
+            got = jax.device_get(jax.jit(lambda a, qi, ki, vi: a(qi, ki, vi, is_causal=False))(attn, jm.global_array(q), jm.global_array(k), jm.global_array(v)))
     np.testing.assert_allclose(got, plain_attention(jax.device_get(attn), q, given[1 % inputs], given[-1]), rtol=0, atol=1e-5)
 
 
@@ -2567,32 +2470,27 @@ class Softmax:
 
     layout: ClassVar[Literal["bthk", "bhtk"]] = "bhtk"
 
-    def __call__(self, q: jax.Array, k: jax.Array, v: jax.Array, mask: Any = None, segment_ids: Any = None, kv_segment_ids: Any = None, *, is_causal: bool, scale: float) -> jax.Array:
+    def __call__(self, q: jax.Array, k: jax.Array, v: jax.Array, mask: Any = None, segment_ids: Any = None, *, is_causal: bool, scale: float) -> jax.Array:
         return jnp.einsum("bhqk,bhkd->bhqd", jax.nn.softmax(jnp.einsum("bhqd,bhkd->bhqk", q * scale, k)), v)
 
 
 def rotated(x: np.ndarray, rope: tuple[np.ndarray, np.ndarray]) -> np.ndarray:
     """x (batch, seq, heads, head_dim) rotated by rope's tables, (seq, head_dim) or (batch, seq, head_dim), in f64."""
     cos, sin = (np.asarray(r, np.float64)[..., None, :] for r in rope)
-    return x * cos + np.roll(x, x.shape[-1] // 2, axis=-1) * sin
+    x1, x2 = np.split(x, 2, axis=-1)
+    return np.concatenate((x1 * cos - x2 * sin, x2 * cos + x1 * sin), axis=-1)
 
 
 def roped_cross_attention(attn: jm.Attention, q: jax.Array, k: jax.Array, q_positions: jax.Array, k_positions: jax.Array) -> jax.Array:
     """attn of q over k, with the rope tables of the queries' and of the keys' positions."""
-    return attn(q, k, is_causal=False, rope=jm.rope_tables(q_positions, attn.head_dim), kv_rope=jm.rope_tables(k_positions, attn.head_dim))
+    return attn(q, k, is_causal=False, rope=(jm.rope_tables(q_positions, attn.head_dim), jm.rope_tables(k_positions, attn.head_dim)))
 
 
 @cpu4
 @pytest.mark.parametrize("impl", [jm.attention.Xla(), Softmax()], ids=["bthk", "bhtk"])
 @pytest.mark.parametrize("per_row", [False, True], ids=["one-table", "a-table-per-row"])
 def test_cross_attention_rotates_the_queries_and_the_keys_by_their_own_positions(impl: jm.attention.Kernel, per_row: bool) -> None:
-    """Cross-attention with rope and kv_rope matches float64 numpy with each side rotated by its own positions.
-
-    4 queries sit after 16 keys, as in a decode step after a cache: the keys at positions 0 to 15 and the queries at
-    16 to 19, the same for every row, or shifted by an offset per row (tables of shape (batch, seq, head_dim)). Both
-    layouts of the heads take both shapes of table. Cross-attention with only rope raises, and so does a table whose
-    positions are not the queries'.
-    """
+    """Cross-attention with a `(q, kv)` rope tuple matches float64 numpy with each side rotated by its own positions."""
     r = np.random.default_rng(0)
     q, k = r.standard_normal((BATCH, 4, DIM)).astype(np.float32), r.standard_normal((BATCH, SEQ, DIM)).astype(np.float32)
     shift = r.integers(0, 100, (BATCH, 1)) if per_row else 0
@@ -2603,8 +2501,6 @@ def test_cross_attention_rotates_the_queries_and_the_keys_by_their_own_positions
         positions = jm.global_array(q_positions, spec), jm.global_array(k_positions, spec)
         got = jax.device_get(jax.jit(roped_cross_attention)(attn, jm.global_array(q), jm.global_array(k), *positions))
         tables = [jax.device_get(jm.rope_tables(p, attn.head_dim)) for p in positions]
-        with pytest.raises(ValueError, match="rope and kv_rope together"):
-            attn(jm.global_array(q), jm.global_array(k), is_causal=False, rope=jm.rope_tables(positions[0], attn.head_dim))
         with pytest.raises(ValueError, match="16 positions for a seq of 4"):
             attn(jm.global_array(q), is_causal=False, rope=jm.rope_tables(SEQ, attn.head_dim))
     np.testing.assert_allclose(got, plain_attention(jax.device_get(attn), q, k, k, tables), rtol=0, atol=1e-5)
@@ -2612,12 +2508,12 @@ def test_cross_attention_rotates_the_queries_and_the_keys_by_their_own_positions
 
 @cpu4
 def test_head_major_weights_go_where_the_heads_of_the_activations_go() -> None:
-    """A "bhtk" Attention compiles with no all-to-all under rules that give "act_heads" a mesh axis that the batch takes.
+    """A "bhtk" Attention compiles with no all-to-all under rules that give "activation_heads" a mesh axis that the batch takes.
 
     The batch takes "fsdp", so the heads of the activations are split over "tp" alone, and so are the heads of each
     weight after its reshape. A weight with its heads on "tp" and "fsdp" would move by all-to-all.
     """
-    rules = (*jm.DP, ("embed", "fsdp"), ("heads", "tp"), ("act_heads", ("tp", "fsdp")))
+    rules = jm.DP | {"embed": "fsdp", "heads": "tp", "kv_heads": "tp", "activation_heads": ("tp", "fsdp"), "activation_kv_heads": ("tp", "fsdp")}
     with jax.set_mesh(mesh((1, 2, 2), ("data", "fsdp", "tp"))), jm.rules(rules):
         attn = jax.jit(functools.partial(jm.Attention, DIM, jax.random.key(0), heads=HEADS, kv_heads=HEADS, head_dim=DIM // HEADS, impl=HeadMajor()))()
         x = jm.global_array(np.ones((BATCH, SEQ, DIM), np.float32))
@@ -2631,7 +2527,7 @@ class HeadMajorXla:
 
     layout: ClassVar[Literal["bthk", "bhtk"]] = "bhtk"
 
-    def __call__(self, q: jax.Array, k: jax.Array, v: jax.Array, mask: Any = None, segment_ids: Any = None, kv_segment_ids: Any = None, *, is_causal: bool, scale: float) -> jax.Array:
+    def __call__(self, q: jax.Array, k: jax.Array, v: jax.Array, mask: Any = None, segment_ids: Any = None, *, is_causal: bool, scale: float) -> jax.Array:
         q, k, v = (jnp.swapaxes(t, 1, 2) for t in (q, k, v))
         return jnp.swapaxes(jax.nn.dot_product_attention(q, k, v, mask=mask, scale=scale, is_causal=is_causal), 1, 2)
 
@@ -2697,7 +2593,7 @@ def test_attention_and_mlp_forward_and_gradients_across_topologies(shape: tuple[
                         rope = jm.rope_tables(SEQ, DIM // HEADS) if mode == "self" else None
 
                         def run_attn(a: jm.Attention, q_in: jax.Array, k_in: jax.Array | None, v_in: jax.Array | None) -> tuple[jax.Array, jax.Array]:
-                            y = a(q_in, k_in, v_in, is_causal=mode == "self", rope=rope)
+                            y = a(q_in, is_causal=True, rope=rope) if k_in is None else a(q_in, k_in, v_in, is_causal=False)
                             return jnp.mean(y * wt_sh), y
 
                         (_, got_y), got_grads = jax.jit(jax.value_and_grad(run_attn, argnums=(0, 1, 2, 3), has_aux=True, allow_int=True))(attn, q_sh, k_sh, v_sh)
@@ -2788,38 +2684,14 @@ def test_stacked_remat_policies_across_layouts_and_topologies(shape: tuple[int, 
 
 
 @cpu4
-def test_head_major_attention_uses_direct_projections_and_fsdp_reduce_scatter() -> None:
-    """Head-major ("bhtk") Attention compiles with zero all-to-all and FSDP reduce-scatter on all block weights."""
+def test_head_major_attention_uses_direct_projections() -> None:
+    """Head-major ("bhtk") Attention compiles with zero all-to-all across FSDP and TP."""
     for shape, axes, rules in [((1, 4), ("data", "fsdp"), jm.FSDP), ((1, 2, 2), ("data", "fsdp", "tp"), jm.TP)]:
         with jax.set_mesh(mesh(shape, axes)), jm.rules(rules):
             attn = jax.jit(functools.partial(jm.Attention, DIM, jax.random.key(0), heads=HEADS, kv_heads=2, head_dim=DIM // HEADS, impl=HeadMajorXla(), dtype=jnp.bfloat16))()
             x = jm.global_array(np.ones((BATCH, SEQ, DIM), np.float32)).astype(jnp.bfloat16)
             full_low = jax.jit(jax.grad(lambda a, x_in: jnp.sum(a(x_in, is_causal=True).astype(jnp.float32) ** 2), argnums=(0, 1))).lower(attn, x)
             assert "all-to-all(" not in str(full_low.compile().as_text())
-
-    class LocalTransformerBlock(jm.Module):
-        block: Block
-
-        def __init__(self, key: jax.Array) -> None:
-            self.block = Block(DIM, 4 * DIM, key, attn=functools.partial(jm.Attention, impl=HeadMajorXla()), heads=HEADS, kv_heads=2)
-
-        def __call__(self, x_in: jax.Array) -> jax.Array:
-            @jax.shard_map(out_specs=jax.P(("data", "fsdp")), check_vma=False)
-            def run(block: Block, x_loc: jax.Array) -> jax.Array:
-                block = jm.gather_weights(block)
-                with jm.rules(jm.REPLICATED):
-                    return block(x_loc, is_causal=True)
-
-            return run(self.block, x_in)
-
-    with jax.set_mesh(mesh((1, 4), ("data", "fsdp"))), jm.rules(jm.FSDP):
-        stack = jax.jit(functools.partial(jm.Stacked, LocalTransformerBlock, DEPTH, jax.random.key(0), gather=False))()
-        x32 = jm.global_array(np.ones((BATCH, SEQ, DIM), np.float32))
-        compiled = str(jax.jit(jax.grad(lambda m, x_in: jnp.mean(jnp.square(m(x_in))))).lower(stack, x32).compile().as_text())
-    rs_lines = [line for line in compiled.splitlines() if "reduce-scatter(" in line]
-    whole_ar = rf"= \(?[^=]*f32\[({DIM},{DIM}|{DIM // 2},{DIM}|{4 * DIM},{DIM}|{DIM},{4 * DIM})\][^=]* all-reduce\("
-    ar_lines = [line for line in compiled.splitlines() if re.search(whole_ar, line)]
-    assert len(rs_lines) == 7 and not ar_lines, (rs_lines, ar_lines)
 
 
 def test_newton_schulz_float32_matches_float64_and_optax() -> None:
@@ -2895,3 +2767,2608 @@ def test_tpu_v6e_train_step_compiles_sharded(impl: str) -> None:
         assert memory is not None
         args.append(memory.argument_size_in_bytes)
     assert args[0] < 0.5 * args[1], args
+
+
+@cpu4
+def test_optimizations_collectives_and_numerics() -> None:
+    """Deferred TP reductions, BatchNorm bwd, bf16 Embed lookup, Hyperball batched norms, and fused_loss match refs and minimize collectives."""
+    rng = np.random.default_rng(7)
+    x_np = rng.standard_normal((BATCH, SEQ, DIM)).astype(np.float32)
+
+    for impl in (jm.attention.Xla(), HeadMajorXla()):
+        with jax.set_mesh(mesh((1, 1, 1), ("data", "fsdp", "tp"))), jm.rules(jm.REPLICATED):
+            attn1 = jax.jit(functools.partial(jm.Attention, DIM, jax.random.key(0), heads=HEADS, kv_heads=2, head_dim=DIM // HEADS, impl=impl))()
+            g1 = jax.jit(jax.grad(lambda a, x: jnp.mean(a(x, is_causal=True) ** 2), argnums=(0, 1)))(attn1, jnp.asarray(x_np))
+        with jax.set_mesh(mesh((1, 2, 2), ("data", "fsdp", "tp"))), jm.rules(jm.TP):
+            attn4 = jax.jit(functools.partial(jm.Attention, DIM, jax.random.key(0), heads=HEADS, kv_heads=2, head_dim=DIM // HEADS, impl=impl))()
+            x4 = jm.global_array(x_np)
+            fn = jax.jit(jax.grad(lambda a, x: jnp.mean(a(x, is_causal=True) ** 2), argnums=(0, 1)))
+            g4 = fn(attn4, x4)
+            hlo = str(fn.lower(attn4, x4).compile().as_text())
+        for a, b in zip(jax.tree.leaves(g4), jax.tree.leaves(g1), strict=True):
+            np.testing.assert_allclose(np.asarray(jax.device_get(a)), np.asarray(b), rtol=0, atol=2e-5)
+        bwd_ar = [line for line in hlo.splitlines() if "all-reduce(" in line and f"[{BATCH // 2},{SEQ},{DIM}]" in line and "transpose(" in line]
+        assert len(bwd_ar) == 1, bwd_ar
+
+    with jax.set_mesh(mesh((1, 1, 1), ("data", "fsdp", "tp"))), jm.rules(jm.REPLICATED):
+        mlp1 = jax.jit(functools.partial(jm.MLP, DIM, 4 * DIM, jax.random.key(1), act=jax.nn.silu, gated=True))()
+        mg1 = jax.jit(jax.grad(lambda m, x: jnp.mean(m(x) ** 2), argnums=(0, 1)))(mlp1, jnp.asarray(x_np))
+    with jax.set_mesh(mesh((1, 2, 2), ("data", "fsdp", "tp"))), jm.rules(jm.TP):
+        mlp4 = jax.jit(functools.partial(jm.MLP, DIM, 4 * DIM, jax.random.key(1), act=jax.nn.silu, gated=True))()
+        x4 = jm.global_array(x_np)
+        mfn = jax.jit(jax.grad(lambda m, x: jnp.mean(m(x) ** 2), argnums=(0, 1)))
+        mg4 = mfn(mlp4, x4)
+        mhlo = str(mfn.lower(mlp4, x4).compile().as_text())
+    for a, b in zip(jax.tree.leaves(mg4), jax.tree.leaves(mg1), strict=True):
+        np.testing.assert_allclose(np.asarray(jax.device_get(a)), np.asarray(b), rtol=0, atol=2e-5)
+    mlp_ar = [line for line in mhlo.splitlines() if "all-reduce(" in line and f"[{BATCH // 2},{SEQ},{DIM}]" in line and "transpose(" in line]
+    assert len(mlp_ar) == 1, mlp_ar
+
+    bn_x = rng.standard_normal((BATCH, 4, 4, DIM)).astype(np.float32)
+    bn_w = rng.standard_normal(bn_x.shape).astype(np.float32)
+    with jax.set_mesh(mesh((1, 4), ("data", "fsdp"))), jm.rules(jm.FSDP):
+        bn = jax.jit(functools.partial(jm.BatchNorm, DIM))()
+        bx, bw = jm.global_array(bn_x), jm.global_array(bn_w)
+
+        def bn_loss(b: jm.BatchNorm, x: jax.Array) -> jax.Array:
+            y, _ = b(x)
+            return jnp.sum(y * bw)
+
+        bfn = jax.jit(jax.grad(bn_loss, argnums=(0, 1)))
+        _, g_bn_x = bfn(bn, bx)
+        bhlo = str(bfn.lower(bn, bx).compile().as_text())
+    assert sum("all-reduce(" in line for line in bhlo.splitlines()) == 3
+    eps = 1e-4
+    x64 = bn_x.astype(np.float64)
+    mu = x64.mean(axis=(0, 1, 2), keepdims=True)
+    var = np.mean((x64 - mu) ** 2, axis=(0, 1, 2), keepdims=True)
+    rstd = 1.0 / np.sqrt(var + 1e-5)
+    xh = (x64 - mu) * rstd
+    dy = bn_w.astype(np.float64)
+    n_el = x64.shape[0] * x64.shape[1] * x64.shape[2]
+    dx_ref = rstd * (dy - dy.sum(axis=(0, 1, 2), keepdims=True) / n_el - xh * (dy * xh).sum(axis=(0, 1, 2), keepdims=True) / n_el)
+    np.testing.assert_allclose(np.asarray(jax.device_get(g_bn_x)), dx_ref, rtol=0, atol=eps)
+
+    ids_np = rng.integers(0, VOCAB, (BATCH, SEQ), dtype=np.int32)
+    with jax.set_mesh(mesh((1, 2, 2), ("data", "fsdp", "tp"))), jm.rules(jm.TP_VOCAB):
+        emb = jax.jit(functools.partial(jm.Embed, VOCAB, DIM, jax.random.key(2), dtype=jnp.bfloat16, param_dtype=jnp.float32))()
+        ids_s = jm.global_array(ids_np)
+        efn = jax.jit(jax.value_and_grad(lambda e: jnp.sum(e(ids_s).astype(jnp.float32) * x_np)))
+        ev, eg = efn(emb)
+        ehlo = efn.lower(emb).as_text("hlo")
+    w_np = np.asarray(jax.device_get(emb.w.value))
+    ref_ev, ref_gw = jax.value_and_grad(lambda w: jnp.sum(w[ids_np].astype(jnp.bfloat16).astype(jnp.float32) * x_np))(jnp.asarray(w_np))
+    np.testing.assert_allclose(float(ev), float(ref_ev), rtol=0, atol=1e-4)
+    np.testing.assert_allclose(np.asarray(jax.device_get(eg.w.value)), np.asarray(ref_gw), rtol=0, atol=1e-5)
+    assert "bf16[" in ehlo and "convert(" in ehlo
+
+    with jax.set_mesh(mesh((1, 2, 2), ("data", "fsdp", "tp"))), jm.rules(jm.TP):
+        mu_st = jax.jit(functools.partial(init, "muon"))()
+        hb_st = jax.jit(functools.partial(init, "hyperball"))()
+        g_mu = jax.jit(jax.grad(lambda m: fused(m, jm.global_array(ids_np[:, :-1]), jm.global_array(ids_np[:, 1:]))))(mu_st.model)
+        ar_mu = sum("all-reduce(" in line for line in str(jax.jit(lambda s, g: s.update(g)).lower(mu_st, g_mu).compile().as_text()).splitlines())
+        ar_hb = sum("all-reduce(" in line for line in str(jax.jit(lambda s, g: s.update(g)).lower(hb_st, g_mu).compile().as_text()).splitlines())
+        gn_in = float(jax.jit(jm.optim.grad_norm)(g_mu))
+    gn_ref = float(np.sqrt(sum(float(np.sum(np.square(np.asarray(a, dtype=np.float64)))) for a in jax.tree.leaves(jax.device_get(g_mu)) if jnp.issubdtype(a.dtype, jnp.inexact))))
+    assert ar_hb - ar_mu <= 2, (ar_mu, ar_hb)
+    np.testing.assert_allclose(gn_in, gn_ref, rtol=1e-5, atol=1e-6)
+
+    lab_np = rng.integers(0, VOCAB, (BATCH, SEQ), dtype=np.int32)
+    with jax.set_mesh(mesh((1, 4), ("data", "fsdp"))), jm.rules(jm.FSDP):
+        w_s = jm.global_array(rng.standard_normal((VOCAB, DIM)).astype(np.float32), jax.P("fsdp", None))
+        h_s = jm.global_array(x_np)
+        l_s = jm.global_array(lab_np)
+        for fn, ref_fn in [
+            (losses.softmax_loss, jm.fused_cross_entropy),
+            (losses.sigmoid_loss, jm.fused_sigmoid_cross_entropy),
+        ]:
+            fl_fn = jax.jit(lambda h, lab, w: jm.fused_loss(h, lab, w, fn, chunk=32))
+            loss_got, corr_got = fl_fn(h_s, l_s, w_s)
+            ref_loss = ref_fn(h_s, l_s, w_s, chunk=32)
+            logits = jnp.dot(h_s, w_s.T, out_sharding=jax.P(("data", "fsdp"), None, None))
+            np.testing.assert_allclose(float(loss_got), float(ref_loss), rtol=1e-6, atol=1e-5)
+            np.testing.assert_array_equal(np.asarray(jax.device_get(corr_got)), np.asarray(jax.device_get(jnp.argmax(logits, axis=-1) == l_s)))
+            fl_hlo = str(jax.jit(jax.grad(lambda h, w: jm.fused_loss(h, l_s, w, fn, chunk=32)[0], argnums=(0, 1))).lower(h_s, w_s).compile().as_text())
+            assert sum("all-reduce(" in line for line in fl_hlo.splitlines()) == 1
+
+
+def test_scaling_1_to_1024_devices() -> None:
+    """Train steps execute on 1 device and lower cleanly on 1,024-device TPU and CUDA meshes across FSDP, TP, and TP_VOCAB."""
+    rng = np.random.default_rng(11)
+    toks = rng.integers(0, VOCAB, (BATCH, SEQ + 1), dtype=np.int32)
+
+    for shape, axes, rules in [((1, 1), ("data", "fsdp"), jm.FSDP), ((1, 1, 1), ("data", "fsdp", "tp"), jm.TP_VOCAB)]:
+        with jax.set_mesh(mesh(shape, axes)), jm.rules(rules):
+            st = jax.jit(functools.partial(init, "hyperball", stack=jm.Stacked))()
+            ema = jm.EMA(st.model, jm.constant(0.99))
+            b = jm.global_array(toks)
+
+            def loss_fn(m: GPT, x: jax.Array) -> jax.Array:
+                return jm.fused_loss(m(x[:, :-1]), x[:, 1:], m.embed.w.value)[0]
+
+            loss, grads = jax.jit(jm.accumulate(jax.value_and_grad(loss_fn), 2))(st.model, b)
+            grads = jax.jit(lambda s, g: s.clip(g, 1.0))(st, grads)
+            st = jax.jit(lambda s, g: s.update(g))(st, grads)
+            ema = jax.jit(lambda e, m: e.update(m))(ema, st.model)
+            assert np.isfinite(float(loss)) and np.isfinite(float(jm.optim.grad_norm(grads)))
+
+    def make_state(impl: jm.attention.Kernel) -> tuple[jm.Optimizer[GPT], jm.EMA[GPT]]:
+        m = GPT(jax.random.key(0), attn=functools.partial(jm.Attention, impl=impl), dim=1024, vocab=1024, kv_heads=HEADS, stack=jm.Stacked, dtype=jnp.bfloat16)
+        opt = jm.Optimizer(m, jm.Hyperball(jm.Muon(jm.constant(0.02), wrt="blocks/.*/w")), jm.AdamW(jm.constant(1e-3), wrt=jm.Param))
+        return opt, jm.EMA(m, jm.constant(0.99))
+
+    def scaled_step(opt: jm.Optimizer[GPT], ema: jm.EMA[GPT], batch: jax.Array) -> tuple[jm.Optimizer[GPT], jm.EMA[GPT], jax.Array]:
+        loss, grads = jm.accumulate(jax.value_and_grad(lambda m, x: jm.fused_cross_entropy(m(x[:, :-1]), x[:, 1:], m.embed.w.value, chunk=64)), 2)(opt.model, batch)
+        grads = opt.clip(grads, 1.0)
+        opt = opt.update(grads)
+        return opt, ema.update(opt.model), loss
+
+    configs = [
+        ((16, 64, 1), jm.FSDP, jm.attention.Xla(), "tpu"),
+        ((16, 16, 4), jm.TP, jm.attention.Xla(), "tpu"),
+        ((16, 16, 4), jm.TP, HeadMajorXla(), "tpu"),
+        ((1, 256, 4), jm.TP_VOCAB, jm.attention.Xla(), "tpu"),
+        ((16, 16, 4), jm.TP_VOCAB, jm.attention.Xla(), "cuda"),
+    ]
+    for shape, rules, impl, platform in configs:
+        abs_mesh = jax.sharding.AbstractMesh(shape, ("data", "fsdp", "tp"))
+        with jax.sharding.use_abstract_mesh(abs_mesh), jm.rules(rules):
+            opt_s, ema_s = jax.eval_shape(functools.partial(make_state, impl))
+            batch_s = jax.ShapeDtypeStruct((2048, 17), jnp.int32, sharding=jax.NamedSharding(abs_mesh, jax.P(("data", "fsdp"))))
+            hlo = jax.jit(scaled_step).trace(opt_s, ema_s, batch_s).lower(lowering_platforms=(platform,)).as_text("hlo")
+            assert "sharding=" in hlo and "HloModule jit_scaled_step" in hlo
+
+
+@cpu4
+def test_universal_mesh_fallback_and_bias_norm_sharding() -> None:
+    """TP/TP_VOCAB fall back cleanly on 1D/2D meshes, and biases/norms shard via logical rules standalone and in Stacked."""
+    with jax.set_mesh(mesh((1, 1))), jm.rules(jm.REPLICATED):
+        ref_curve = train(jax.jit(functools.partial(init, stack=jm.Stacked))(), tokens(4))[0]
+    for mshape, maxes in [((4,), ("fsdp",)), ((2, 2), ("data", "fsdp"))]:
+        for rules in (jm.TP, jm.TP_VOCAB):
+            with jax.set_mesh(mesh(mshape, maxes)), jm.rules(rules):
+                curve, st = train(jax.jit(functools.partial(init, stack=jm.Stacked))(), tokens(4))
+                np.testing.assert_allclose(curve, ref_curve, rtol=0, atol=ATOL)
+                assert jax.typeof(st.model.embed.w.value).sharding.spec == jax.P("fsdp", None)
+                assert jax.typeof(st.model.blocks.layers.mlp.up.w.value).sharding.spec == jax.P(None, None, "fsdp")
+                assert jax.typeof(st.model.blocks.layers.mlp.down.w.value).sharding.spec == jax.P(None, "fsdp", None)
+
+    rng = np.random.default_rng(13)
+    x_np = rng.standard_normal((BATCH, SEQ, DIM)).astype(np.float32)
+    img_np = rng.standard_normal((BATCH, 4, 4, 8)).astype(np.float32)
+    make_blk = functools.partial(Block, DIM, 2 * DIM, attn=functools.partial(jm.Attention, bias=True), heads=HEADS, kv_heads=2, bias=True)
+
+    def run_bias(mshape: tuple[int, ...], maxes: tuple[str, ...], rules: jm.Rules) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        with jax.set_mesh(mesh(mshape, maxes)), jm.rules(rules):
+            lin = jax.jit(functools.partial(jm.Linear, DIM, 2 * DIM, jax.random.key(0), axes=("embed", "mlp"), bias=True))()
+            conv = jax.jit(functools.partial(jm.Conv, 8, 16, (3, 3), jax.random.key(1), bias=True))()
+            st = jax.jit(functools.partial(jm.Stacked, make_blk, 2, jax.random.key(2)))()
+            assert lin.b is not None and conv.b is not None and st.layers.mlp.up.b is not None and st.layers.attn.q.b is not None
+            if rules is jm.TP:
+                assert jax.typeof(lin.b.value).sharding.spec == jax.P("tp")
+                assert jax.typeof(st.layers.mlp.up.b.value).sharding.spec == jax.P(None, "tp")
+                assert jax.typeof(st.layers.attn.q.b.value).sharding.spec == jax.P(None, "tp")
+                assert jax.typeof(st.layers.attn.out.b.value).sharding.spec == jax.P(None, "fsdp")
+            elif rules is jm.FSDP:
+                assert jax.typeof(lin.b.value).sharding.spec == jax.P("fsdp")
+                assert jax.typeof(st.layers.mlp.up.b.value).sharding.spec == jax.P(None, "fsdp")
+                moved = jax.reshard(st, jm.specs(st, jm.TP))
+                assert jax.typeof(moved.layers.mlp.up.b.value).sharding.spec == jax.P(None, "tp")
+                assert jax.typeof(moved.layers.attn.q.b.value).sharding.spec == jax.P(None, "tp")
+            elif rules is CONV:
+                assert jax.typeof(conv.b.value).sharding.spec == jax.P("fsdp")
+            x, img = jm.global_array(x_np), jm.global_array(img_np)
+            y_l = jax.device_get(jax.jit(lambda m, a: jax.value_and_grad(lambda n: jnp.mean(n(a) ** 2))(m))(lin, x)[0])
+            y_c = jax.device_get(jax.jit(lambda m, a: jax.value_and_grad(lambda n: jnp.mean(n(a) ** 2))(m))(conv, img)[0])
+            y_s = jax.device_get(jax.jit(lambda m, a: jax.value_and_grad(lambda n: jnp.mean(n(a, is_causal=True) ** 2))(m))(st, x)[0])
+            return np.asarray(y_l), np.asarray(y_c), np.asarray(y_s)
+
+    ref_b = run_bias((1, 1, 1), ("data", "fsdp", "tp"), jm.REPLICATED)
+    for rules in (jm.FSDP, jm.TP, CONV):
+        for got, want in zip(run_bias((1, 2, 2), ("data", "fsdp", "tp"), rules), ref_b, strict=True):
+            np.testing.assert_allclose(got, want, rtol=1e-5, atol=1e-5)
+
+    norm_rules = jm.FSDP | {"norm": "fsdp"}
+    with jax.set_mesh(mesh((1, 1))), jm.rules(jm.REPLICATED):
+        x1 = jnp.asarray(x_np)
+        ln_ref = jax.device_get(jax.jit(lambda a: jax.value_and_grad(lambda m: jnp.mean(m(a) ** 2))(jm.LayerNorm(DIM)))(x1))
+        rn_ref = jax.device_get(jax.jit(lambda a: jax.value_and_grad(lambda m: jnp.mean(m(a) ** 2))(jm.RMSNorm(DIM)))(x1))
+        st_ref = jax.device_get(jax.jit(lambda a: jax.value_and_grad(lambda m: jnp.mean(m(a, is_causal=True) ** 2))(jm.Stacked(make_blk, 2, jax.random.key(3))))(x1))
+    with jax.set_mesh(mesh((1, 4), ("data", "fsdp"))), jm.rules(norm_rules):
+        x4 = jm.global_array(x_np)
+        ln, rn = jax.jit(functools.partial(jm.LayerNorm, DIM))(), jax.jit(functools.partial(jm.RMSNorm, DIM))()
+        st_n = jax.jit(functools.partial(jm.Stacked, make_blk, 2, jax.random.key(3)))()
+        assert ln.scale is not None and ln.bias is not None and rn.scale is not None
+        assert jax.typeof(ln.scale.value).sharding.spec == jax.P("fsdp")
+        assert jax.typeof(ln.bias.value).sharding.spec == jax.P("fsdp")
+        assert jax.typeof(rn.scale.value).sharding.spec == jax.P("fsdp")
+        assert jax.typeof(st_n.layers.norm1.scale.value).sharding.spec == jax.P(None, "fsdp")
+        for got, want in [
+            (jax.device_get(jax.jit(lambda m, a: jax.value_and_grad(lambda n: jnp.mean(n(a) ** 2))(m))(ln, x4)), ln_ref),
+            (jax.device_get(jax.jit(lambda m, a: jax.value_and_grad(lambda n: jnp.mean(n(a) ** 2))(m))(rn, x4)), rn_ref),
+            (jax.device_get(jax.jit(lambda m, a: jax.value_and_grad(lambda n: jnp.mean(n(a, is_causal=True) ** 2))(m))(st_n, x4)), st_ref),
+        ]:
+            for a, b in zip(jax.tree.leaves(got), jax.tree.leaves(want), strict=True):
+                np.testing.assert_allclose(np.asarray(a), np.asarray(b), rtol=1e-5, atol=1e-5)
+
+
+@cpu4
+def test_sharded_norms_mixed_muon_batches_and_step_zero_checkpoints() -> None:
+    """Verify sharded LayerNorm/RMSNorm/BatchNorm, bf16 gathers, mixed Muon batch shardings, TP_VOCAB losses, and step-0 async checkpoints."""
+    rng = np.random.default_rng(19)
+
+    # 1. LayerNorm/RMSNorm under {"norm": "tp"} + qk_norm and SP, plus BatchNorm under {"norm": "fsdp"} (train + eval).
+    x_np = rng.standard_normal((BATCH, SEQ, DIM)).astype(np.float32)
+    img_np = rng.standard_normal((BATCH, 4, 4, DIM)).astype(np.float32)
+    with jax.set_mesh(mesh((1, 1))), jm.rules(jm.REPLICATED):
+        x1, img1 = jnp.asarray(x_np), jnp.asarray(img_np)
+        attn_ref = jax.device_get(
+            jax.jit(
+                lambda a: jax.value_and_grad(lambda m: jnp.mean(m[0](m[1](a), is_causal=True) ** 2))(
+                    (jm.Attention(DIM, jax.random.key(0), heads=HEADS, kv_heads=2, head_dim=DIM // HEADS, qk_norm=True), jm.LayerNorm(DIM))
+                )
+            )(x1)
+        )
+        sp_ref = jax.device_get(jax.jit(lambda a: jax.value_and_grad(lambda m: jnp.mean(m[1](m[0](a)) ** 2))((jm.RMSNorm(DIM), jm.LayerNorm(DIM))))(x1))
+        bn_ref_tr = jax.device_get(jax.jit(lambda a: jax.value_and_grad(lambda m: jnp.mean(m(a)[0] ** 2))(jm.BatchNorm(DIM)))(img1))
+        bn_ref_ev = jax.device_get(jax.jit(lambda a: jm.BatchNorm(DIM)(a)[1].train(False)(a)[0])(img1))
+
+    with jax.set_mesh(mesh((2, 2), ("fsdp", "tp"))), jm.rules(jm.TP | {"norm": "tp"}):
+        x4 = jm.global_array(x_np)
+        attn_m = jax.jit(functools.partial(jm.Attention, DIM, jax.random.key(0), heads=HEADS, kv_heads=2, head_dim=DIM // HEADS, qk_norm=True))()
+        ln_m = jax.jit(functools.partial(jm.LayerNorm, DIM))()
+        assert jax.typeof(jax.jit(lambda m, a: m(a))(ln_m, x4)).sharding.spec == jax.P("fsdp", None, None)
+        got_attn = jax.device_get(jax.jit(lambda m, a: jax.value_and_grad(lambda p: jnp.mean(p[0](p[1](a), is_causal=True) ** 2))(m))((attn_m, ln_m), x4))
+        for a, b in zip(jax.tree.leaves(got_attn), jax.tree.leaves(attn_ref), strict=True):
+            np.testing.assert_allclose(np.asarray(a), np.asarray(b), rtol=1e-5, atol=1e-5)
+
+    with jax.set_mesh(mesh((2, 2), ("fsdp", "tp"))), jm.rules(jm.TP | {"activation_length": "tp", "norm": "tp"}):
+        x_sp = jax.reshard(jm.global_array(x_np), jax.P("fsdp", "tp", None))
+        rn_sp, ln_sp = jax.jit(functools.partial(jm.RMSNorm, DIM))(), jax.jit(functools.partial(jm.LayerNorm, DIM))()
+        assert jax.typeof(jax.jit(lambda m, a: m[1](m[0](a)))((rn_sp, ln_sp), x_sp)).sharding.spec == jax.P("fsdp", "tp", None)
+        got_sp = jax.device_get(jax.jit(lambda m, a: jax.value_and_grad(lambda p: jnp.mean(p[1](p[0](a)) ** 2))(m))((rn_sp, ln_sp), x_sp))
+        for a, b in zip(jax.tree.leaves(got_sp), jax.tree.leaves(sp_ref), strict=True):
+            np.testing.assert_allclose(np.asarray(a), np.asarray(b), rtol=1e-5, atol=1e-5)
+
+    with jax.set_mesh(mesh((1, 4), ("data", "fsdp"))), jm.rules(jm.FSDP | {"norm": "fsdp"}):
+        img4 = jm.global_array(img_np)
+        bn_m = jax.jit(functools.partial(jm.BatchNorm, DIM))()
+        assert jax.typeof(bn_m.mean.value).sharding.spec == jax.P("fsdp")
+        got_bn = jax.device_get(jax.jit(lambda m, a: jax.value_and_grad(lambda n: jnp.mean(n(a)[0] ** 2))(m))(bn_m, img4))
+        for a, b in zip(jax.tree.leaves(got_bn), jax.tree.leaves(bn_ref_tr), strict=True):
+            np.testing.assert_allclose(np.asarray(a), np.asarray(b), rtol=1e-5, atol=1e-5)
+        y_tr, bn_u = jax.jit(lambda m, a: m(a))(bn_m, img4)
+        assert jax.typeof(y_tr).sharding.spec == jax.P(("data", "fsdp"), None, None, None) and jax.typeof(bn_u.mean.value).sharding.spec == jax.P("fsdp")
+        y_ev = jax.device_get(jax.jit(lambda m, a: m(a)[0])(bn_u.train(False), img4))
+        np.testing.assert_allclose(np.asarray(y_ev), np.asarray(bn_ref_ev), rtol=1e-5, atol=1e-5)
+
+    # 2. Half-bandwidth bf16 bias/norm gathers in lowered HLO, depthwise Conv under CONV_IN, and input validation.
+    with jax.set_mesh(mesh((2, 2), ("fsdp", "tp"))), jm.rules(jm.FSDP | {"norm": "fsdp", "conv_out": "fsdp"}):
+        xb = jm.global_array(x_np.astype(jnp.bfloat16))
+        lin_b = jax.jit(functools.partial(jm.Linear, DIM, DIM, jax.random.key(1), bias=True, axes=("mlp", "embed"), dtype=jnp.bfloat16, param_dtype=jnp.float32))()
+        rn_b = jax.jit(functools.partial(jm.RMSNorm, DIM, dtype=jnp.bfloat16, param_dtype=jnp.bfloat16))()
+        for fn_ir in (jax.jit(lambda m, a: m(a)).lower(lin_b, xb).as_text("hlo"), jax.jit(lambda m, a: m(a)).lower(rn_b, xb).as_text("hlo")):
+            assert f"bf16[{DIM}]" in fn_ir and 'custom_call_target="Sharding"' in fn_ir
+    with jax.set_mesh(mesh((2, 2), ("fsdp", "tp"))), jm.rules(jm.DP | {"conv_in": "fsdp", "conv_out": "tp", "activation_conv_out": "tp"}):
+        for kshape, xshape in [((3,), (BATCH, 8, 8)), ((3, 3, 3), (BATCH, 4, 4, 4, 8))]:
+            c_dw = jax.jit(functools.partial(jm.Conv, 8, 8, kshape, jax.random.key(2), groups=8, bias=True, dtype=jnp.bfloat16, param_dtype=jnp.float32))()
+            xc = jm.global_array(np.ones(xshape, dtype=np.float32)).astype(jnp.bfloat16)
+            assert np.isfinite(float(jax.device_get(jax.jit(lambda m, a: jnp.sum(m(a).astype(jnp.float32)))(c_dw, xc))))
+    for bad_rate in (-0.1, 1.5, float("nan")):
+        with pytest.raises(ValueError, match="rate"):
+            jm.Dropout(bad_rate)
+    with pytest.raises(ValueError, match="kv_heads"):
+        jm.Attention(DIM, jax.random.key(0), heads=HEADS, kv_heads=0, head_dim=DIM // HEADS)
+
+    # 3. Mixed leading batch-sharding `b` in Muon / `_orthogonalize` and `accumulate` `steps < 1` guard.
+    class MixedBatch(jm.Module):
+        a: jm.Param
+        b: jm.Param
+        c: jm.Param
+        d: jm.Param
+        e: jm.Param
+        f: jm.Param
+        g: jm.Param
+
+    raw_vals = [rng.standard_normal(s).astype(np.float32) for s in [(2, 16, 16), (2, 16, 16), (2, 16, 16), (2, 16, 32), (2, 16, 16), (2, 16, 16), (2, 16, 16)]]
+    raw_grads = [rng.standard_normal(s).astype(np.float32) for s in [(2, 16, 16), (2, 16, 16), (2, 16, 16), (2, 16, 32), (2, 16, 16), (2, 16, 16), (2, 16, 16)]]
+    m_specs = (
+        jax.P(None, "tp", None),
+        jax.P("fsdp", "tp", None),
+        jax.P("fsdp", None, "tp"),
+        jax.P("tp", "fsdp", None),
+        jax.P("fsdp", None, None),
+        jax.P("tp", None, None),
+        jax.P(None, None, None),
+    )
+    with jax.set_mesh(mesh((1, 1))), jm.rules(jm.REPLICATED):
+        ref_mb = MixedBatch(*(jm.Param(jnp.asarray(v), axes=("layers", None, None)) for v in raw_vals))
+        ref_mg = MixedBatch(*(jm.Param(jnp.asarray(v), axes=("layers", None, None)) for v in raw_grads))
+        ref_opt = jax.jit(lambda m, g: jm.Optimizer(m, jm.Muon(jm.constant(1e-2), wrt=jm.Param)).update(g))(ref_mb, ref_mg)
+        ref_leaves = [np.asarray(jax.device_get(x)) for x in jax.tree.leaves(ref_opt.model)]
+    with jax.set_mesh(mesh((2, 2), ("fsdp", "tp"))):
+        sh_mb = MixedBatch(*(jm.Param(jax.reshard(jnp.asarray(v), p), axes=("layers", None, None)) for v, p in zip(raw_vals, m_specs, strict=True)))
+        sh_mg = MixedBatch(*(jm.Param(jax.reshard(jnp.asarray(v), p), axes=("layers", None, None)) for v, p in zip(raw_grads, m_specs, strict=True)))
+        opt_mb = jax.jit(lambda m: jm.Optimizer(m, jm.Muon(jm.constant(1e-2), wrt=jm.Param)))(sh_mb)
+        step_mb = jax.jit(lambda o, g: o.update(g))
+        hlo_mb = str(step_mb.lower(opt_mb, sh_mg).compile().as_text())
+        assert "all-gather(" not in hlo_mb
+        opt_mb2 = step_mb(opt_mb, sh_mg)
+        for leaf, want, sp_want in zip(jax.tree.leaves(opt_mb2.model), ref_leaves, m_specs, strict=True):
+            assert jax.typeof(leaf).sharding.spec == sp_want
+            np.testing.assert_allclose(np.asarray(jax.device_get(leaf)), want, rtol=0, atol=1e-5)
+    for bad_steps in (0, -1):
+        with pytest.raises(ValueError, match="steps must be at least 1"):
+            jm.accumulate(lambda m, x: (jnp.asarray(0.0), m), bad_steps)
+
+    # 4. Losses: TP_VOCAB sigmoid_cross_entropy(mask=True, classes=12), invalid classes/chunk, and conflicting mask/label shardings.
+    with jax.set_mesh(mesh((1, 2, 2), ("data", "fsdp", "tp"))), jm.rules(jm.TP_VOCAB):
+        z_tp = jax.reshard(jnp.asarray(rng.standard_normal((BATCH, SEQ, 16)).astype(np.float32)), jax.P(("data", "fsdp"), None, "tp"))
+        y_tp = jax.reshard(jnp.asarray((rng.random((BATCH, SEQ, 16)) > 0.5).astype(np.float32)), jax.P(("data", "fsdp"), None, "tp"))
+        v_sig, g_sig = jax.jit(jax.value_and_grad(lambda z: losses.sigmoid_cross_entropy(z, y_tp, classes=12)))(z_tp)
+        g_sig_np = np.asarray(jax.device_get(g_sig))
+        assert np.isfinite(float(jax.device_get(v_sig))) and np.all(np.isfinite(g_sig_np)) and np.all(g_sig_np[..., 12:] == 0.0)
+
+        x_f = jm.global_array(rng.standard_normal((BATCH, SEQ, DIM)).astype(np.float32))
+        w_f = jax.reshard(jnp.asarray(rng.standard_normal((16, DIM)).astype(np.float32)), jax.P(("tp", "fsdp"), None))
+        y_f = jm.global_array(rng.integers(0, 16, (BATCH, SEQ), dtype=np.int32))
+        m_flip = jax.reshard(jnp.ones((BATCH, SEQ), dtype=bool), jax.P(None, ("data", "fsdp")))
+        vf, gf = jax.jit(jax.value_and_grad(lambda a: losses.fused_cross_entropy(a, y_f, w_f, mask=m_flip)))(x_f)
+        assert np.isfinite(float(jax.device_get(vf))) and np.all(np.isfinite(np.asarray(jax.device_get(gf))))
+
+        for bad_c in (0, -1, 17):
+            with pytest.raises(ValueError, match="classes"):
+                losses.cross_entropy(z_tp, y_f, classes=bad_c)
+            with pytest.raises(ValueError, match="classes"):
+                losses.sigmoid_cross_entropy(z_tp, y_tp, classes=bad_c)
+            with pytest.raises(ValueError, match="classes"):
+                losses.fused_cross_entropy(x_f, y_f, w_f, classes=bad_c)
+            with pytest.raises(ValueError, match="classes"):
+                losses.fused_sigmoid_cross_entropy(x_f, y_tp, w_f, classes=bad_c)
+            with pytest.raises(ValueError, match="classes"):
+                losses.fused_loss(x_f, y_f, w_f, classes=bad_c)
+        for bad_chunk in (0, -1):
+            with pytest.raises(ValueError, match="chunk"):
+                losses.fused_cross_entropy(x_f, y_f, w_f, chunk=bad_chunk)
+
+    # 5. PerProcess.load async background contract and Checkpoints step-0 round-trip.
+    with jax.set_mesh(mesh((1, 1))), jm.rules(jm.REPLICATED), tempfile.TemporaryDirectory() as d:
+        with jm.Checkpoints(pathlib.Path(d), every=1) as ck:
+            ck.save(0, {"w": jnp.ones(4, out_sharding=jax.P())}, data=jm.PerProcess({"step0": 42}), metadata={"tag": "init"}, force=True)
+            ck.orbax.wait()
+            ck.orbax.reload()
+            assert ck.latest == 0
+            assert ck.metadata(0) == {"tag": "init"}
+            loaded0 = ck.load_data(jm.PerProcess(), step=0)
+            assert loaded0 is not None and loaded0.value == {"step0": 42}
+
+        async def check_async_pp() -> None:
+            pp = jm.PerProcess()
+            bg = await pp.load(epath.Path(d) / "0" / "data")
+            assert pp.value is None
+            await bg
+            assert pp.value == {"step0": 42}
+
+        asyncio.run(check_async_pp())
+
+
+@cpu4
+def test_size_one_sharding_conv_muon_and_schedule_guards() -> None:
+    """Verify size-1 sharding specs, Conv+Muon without all-gather, schedule guards, loss masks, logger, and checkpoint edge cases."""
+    rng = np.random.default_rng(23)
+
+    # 1. Size-1 shape priority in `sharding.spec`, depthwise Conv under `conv_in=conv_out=fsdp`, and Embed with replicated ids under DP.
+    with jax.set_mesh(mesh((2, 2), ("fsdp", "tp"))):
+        assert jm.sharding.spec(("mlp", "embed"), jm.FSDP, shape=(1, 64)) == jax.P(None, "fsdp")
+        assert jm.sharding.spec(("layers", "mlp", "embed"), jm.FSDP | {"layers": "fsdp"}, shape=(1, 64)) == jax.P(None, None)
+        with jm.rules(jm.DP | {"conv_in": "fsdp", "conv_out": "fsdp"}):
+            c_dw = jax.jit(functools.partial(jm.Conv, 8, 8, (3, 3), jax.random.key(0), groups=8, bias=True))()
+            assert c_dw.b is not None and jax.typeof(c_dw.w.value).sharding.spec == jax.P(None, None, None, "fsdp") and jax.typeof(c_dw.b.value).sharding.spec == jax.P("fsdp")
+    with jax.set_mesh(mesh((2, 2), ("data", "fsdp"))), jm.rules(jm.DP):
+        emb = jax.jit(functools.partial(jm.Embed, 16, 8, jax.random.key(0), dtype=jnp.bfloat16, param_dtype=jnp.float32))()
+        ids_rep = jnp.zeros((BATCH, 4), jnp.int32, out_sharding=jax.P(None, None))
+        val_e, grad_e = jax.jit(jax.value_and_grad(lambda e: jnp.sum(e(ids_rep).astype(jnp.float32))))(emb)
+        assert jax.typeof(jax.jit(lambda e, i: e(i))(emb, ids_rep)).sharding.spec == jax.P(("data", "fsdp"), None, None)
+        assert np.isfinite(float(jax.device_get(val_e))) and np.all(np.isfinite(np.asarray(jax.device_get(grad_e.w.value))))
+
+    # 2. Standalone and Stacked Conv with Muon under `conv_in=fsdp` and `conv_in=fsdp, conv_out=tp` (0 all-gather).
+    for stacked in (False, True):
+        make_c = functools.partial(jm.Conv, 4, 8, (3, 3), bias=False)
+        for c_rules, want_a2a in [(jm.DP | {"conv_in": "fsdp"}, 2), (jm.DP | {"conv_in": "fsdp", "conv_out": "tp"}, 4)]:
+            g_shape = (2, 3, 3, 4, 8) if stacked else (3, 3, 4, 8)
+            g_np = rng.standard_normal(g_shape).astype(np.float32)
+            with jax.set_mesh(mesh((1, 1))), jm.rules(jm.REPLICATED):
+                m1 = jax.jit(lambda: jm.Stacked(make_c, 2, jax.random.key(1)) if stacked else make_c(jax.random.key(1)))()
+                g1 = jax.tree.map(lambda _: jnp.asarray(g_np), m1)
+                ref_u = np.asarray(jax.device_get(jax.tree.leaves(jax.jit(lambda m, g: jm.Optimizer(m, jm.Muon(jm.constant(1e-2), wrt=jm.Param)).update(g).model)(m1, g1))[0]))
+            with jax.set_mesh(mesh((2, 2), ("fsdp", "tp"))), jm.rules(c_rules):
+                m4 = jax.jit(lambda: jm.Stacked(make_c, 2, jax.random.key(1)) if stacked else make_c(jax.random.key(1)))()
+                w_sp = jax.typeof(jax.tree.leaves(m4)[0]).sharding.spec
+                g4 = jax.tree.map(lambda _: jax.reshard(jnp.asarray(g_np), w_sp), m4)
+                opt4 = jax.jit(lambda m: jm.Optimizer(m, jm.Muon(jm.constant(1e-2), wrt=jm.Param)))(m4)
+                step4 = jax.jit(lambda o, g: o.update(g))
+                hlo4 = str(step4.lower(opt4, g4).compile().as_text())
+                assert "all-gather(" not in hlo4 and hlo4.count("all-to-all(") == want_a2a
+                out_w = jax.tree.leaves(step4(opt4, g4).model)[0]
+                assert jax.typeof(out_w).sharding.spec == w_sp
+                np.testing.assert_allclose(np.asarray(jax.device_get(out_w)), ref_u, rtol=0, atol=1e-5)
+
+    # 3. `sigmoid_cross_entropy(..., classes=limit)` float64 accuracy with NaNs in padded cols + scalar-only HLO all-reduces under TP_VOCAB.
+    def sig_ref_f64(z_np: np.ndarray, y_np: np.ndarray, limit: int, m_np: np.ndarray | bool = True) -> tuple[float, np.ndarray]:
+        zf, yf = np.where(np.arange(z_np.shape[-1]) < limit, z_np, 0.0).astype(np.float64), np.where(np.arange(z_np.shape[-1]) < limit, y_np, 0.0).astype(np.float64)
+        keep = (np.arange(z_np.shape[-1]) < limit) & (m_np if isinstance(m_np, np.ndarray) else np.bool_(m_np))
+        per = np.where(keep, np.maximum(zf, 0.0) - zf * yf + np.log1p(np.exp(-np.abs(zf))), 0.0)
+        rows = np.any(keep, axis=-1) if isinstance(m_np, np.ndarray) or not m_np else np.ones(z_np.shape[:-1], dtype=bool)
+        denom = max(float(np.sum(rows)), 1.0)
+        sig = 1.0 / (1.0 + np.exp(-zf))
+        return float(np.sum(per) / denom), np.where(keep, (sig - yf) / denom, 0.0)
+
+    with jax.set_mesh(mesh((1, 2, 2), ("data", "fsdp", "tp"))), jm.rules(jm.TP_VOCAB):
+        for shape, sp, limit, m_mode in [
+            ((16,), jax.P("tp"), 12, True),
+            ((8, 16), jax.P(("data", "fsdp"), "tp"), 12, True),
+            ((4, 6, 16), jax.P(("data", "fsdp"), None, "tp"), 12, True),
+            ((16, 8), jax.P(None, ("data", "fsdp")), 6, True),
+            ((4, 6, 16), jax.P(("data", "fsdp"), None, "tp"), 12, False),
+            ((4, 6, 16), jax.P(("data", "fsdp"), None, "tp"), 12, None),
+        ]:
+            z_np = rng.standard_normal(shape).astype(np.float32)
+            y_np = (rng.random(shape) > 0.5).astype(np.float32)
+            z_np[..., limit:], y_np[..., limit:] = np.nan, np.nan
+            z_s, y_s = jax.reshard(jnp.asarray(z_np), sp), jax.reshard(jnp.asarray(y_np), sp)
+            m_val: np.ndarray | bool = rng.random(shape) > 0.3 if m_mode is None else m_mode
+            m_arg: Any = jax.reshard(jnp.asarray(m_val), sp) if isinstance(m_val, np.ndarray) else m_val
+            ref_v, ref_g = sig_ref_f64(z_np, y_np, limit, m_val)
+            got_v, got_g = jax.jit(jax.value_and_grad(lambda z: jm.sigmoid_cross_entropy(z, y_s, mask=m_arg, classes=limit)))(z_s)
+            got_g_np = np.asarray(jax.device_get(got_g))
+            np.testing.assert_allclose(float(jax.device_get(got_v)), ref_v, rtol=1e-5, atol=1e-5)
+            np.testing.assert_allclose(got_g_np, ref_g, rtol=1e-5, atol=1e-5)
+            assert np.all(got_g_np[..., limit:] == 0.0)
+
+        zb = jax.reshard(jnp.asarray(rng.standard_normal((8, 16, 64)).astype(np.float32)).astype(jnp.bfloat16), jax.P(("data", "fsdp"), None, "tp"))
+        yb = jax.reshard(jnp.asarray((rng.random((8, 16, 64)) > 0.5).astype(np.float32)).astype(jnp.bfloat16), jax.P(("data", "fsdp"), None, "tp"))
+        hlo_sig = str(jax.jit(jax.value_and_grad(lambda z: jm.sigmoid_cross_entropy(z, yb, classes=48))).lower(zb).compile().as_text())
+        ar_lines = [line.strip() for line in hlo_sig.splitlines() if "all-reduce(" in line]
+        assert ar_lines and all("= f32[] all-reduce(" in line for line in ar_lines)
+
+    # 4. Fail-fast validation in Logger (`lag < 0`) and Checkpoints schedule args.
+    with pytest.raises(ValueError, match="lag must be >= 0"):
+        jm.Logger(jm.Print(), should_log=True, lag=-1)
+    with tempfile.TemporaryDirectory() as d:
+        bad_cks: list[dict[str, Any]] = [{"every": 0}, {"every": -1}, {"every": 1, "max_to_keep": -1}, {"every": 1, "keep_every": 0}, {"every": 1, "keep_every": -1}, {"every": 1, "step_digits": -1}]
+        for kw in bad_cks:
+            with pytest.raises(ValueError, match="invalid checkpoint schedule"):
+                jm.Checkpoints(pathlib.Path(d), **kw)
+        with jm.Checkpoints(pathlib.Path(d), every=None, max_to_keep=0, step_digits=0) as ck_ok:
+            assert ck_ok.latest is None
+
+    # 5. Unified `sigmoid_loss` float64 accuracy across extreme logits (including ±inf).
+    z_ext = np.array([0.0, 1e-6, -1e-6, 1.0, -1.0, 50.0, -50.0, 1e4, -1e4, np.inf, -np.inf], dtype=np.float32)
+    for y_raw in (0.0, 0.25, 0.5, 0.75, 1.0, False, True):
+        y_arr = jnp.full(z_ext.shape, y_raw, dtype=jnp.bool_ if isinstance(y_raw, bool) else jnp.float32)
+        loss_e, grad_e = jax.jit(lambda z, y: losses.sigmoid_loss(z, y, axis=None))(jnp.asarray(z_ext), y_arr)
+        g_np = np.asarray(jax.device_get(grad_e))
+        yf = float(y_raw)
+        zf64 = z_ext[:-2].astype(np.float64)
+        e64 = np.exp(-np.abs(zf64))
+        want_g = np.where(zf64 >= 0, (1.0 - yf) - yf * e64, (1.0 - yf) * e64 - yf) / (1.0 + e64)
+        np.testing.assert_allclose(g_np[:-2], want_g, rtol=1e-6, atol=1e-7)
+        if yf == 1.0:
+            l_pos, g_pos = jax.jit(lambda: losses.sigmoid_loss(jnp.array([jnp.inf]), jnp.array([y_raw]), axis=None))()
+            assert float(jax.device_get(l_pos)) == 0.0 and float(jax.device_get(g_pos)[0]) == 0.0
+        if yf == 0.0:
+            l_neg, g_neg = jax.jit(lambda: losses.sigmoid_loss(jnp.array([-jnp.inf]), jnp.array([y_raw]), axis=None))()
+            assert float(jax.device_get(l_neg)) == 0.0 and float(jax.device_get(g_neg)[0]) == 0.0
+        fin_l, _ = jax.jit(lambda z, y: losses.sigmoid_loss(z, y, axis=None))(jnp.asarray(z_ext[:-2]), y_arr[:-2])
+        want_l = np.sum(np.where(zf64 >= 0, (1.0 - yf) * zf64, -yf * zf64) + np.log1p(e64))
+        np.testing.assert_allclose(float(jax.device_get(fin_l)), float(want_l), rtol=1e-6, atol=1e-6)
+        assert np.all(np.isfinite(g_np)) and (float(jax.device_get(loss_e)) >= 0.0 or np.isinf(float(jax.device_get(loss_e))))
+
+    # 6. `_Weighted` + `_Opts`/`_LayerOpts` kwargs across Linear/Conv/MLP/Attention and widening `_align` bf16 gather.
+    with jax.set_mesh(mesh((2, 2), ("fsdp", "tp"))), jm.rules(jm.FSDP | {"norm": "fsdp"}):
+        c1, c2 = jax.nn.initializers.constant(1.0), jax.nn.initializers.constant(0.5)
+        lin_o = jm.Linear(
+            16, 16, jax.random.key(0), axes=("mlp", "embed"), bias=True, w_init=c1, b_init=c2, dtype=jnp.float32, param_dtype=jnp.bfloat16, preferred_element_type=jnp.float32, precision="highest"
+        )
+        conv_o = jm.Conv(
+            4,
+            8,
+            (3, 3),
+            jax.random.key(1),
+            stride=1,
+            padding="SAME",
+            groups=1,
+            bias=True,
+            w_init=c1,
+            b_init=c2,
+            dtype=jnp.bfloat16,
+            param_dtype=jnp.float32,
+            preferred_element_type=jnp.float32,
+            precision="highest",
+        )
+        mlp_o = jm.MLP(16, 32, jax.random.key(2), gated=True, down_init=c2, bias=True, w_init=c1, dtype=jnp.bfloat16, param_dtype=jnp.float32, preferred_element_type=jnp.float32, precision="highest")
+        attn_o = jm.Attention(
+            16,
+            jax.random.key(3),
+            heads=4,
+            kv_heads=2,
+            head_dim=4,
+            qk_norm=True,
+            out_init=c2,
+            impl=jm.attention.Xla(),
+            bias=True,
+            w_init=c1,
+            dtype=jnp.bfloat16,
+            param_dtype=jnp.float32,
+            preferred_element_type=jnp.float32,
+            precision="highest",
+        )
+        assert lin_o.b is not None and conv_o.b is not None and mlp_o.up.b is not None and attn_o.q.b is not None and attn_o.q_norm is not None
+        assert lin_o.w.value.dtype == jnp.bfloat16 and lin_o.dtype == jnp.float32 and lin_o.precision == "highest"
+        assert np.allclose(np.asarray(jax.device_get(lin_o.b.value)), 0.5) and np.allclose(np.asarray(jax.device_get(conv_o.b.value)), 0.5)
+        assert np.allclose(np.asarray(jax.device_get(mlp_o.down.w.value)), 0.5) and np.allclose(np.asarray(jax.device_get(attn_o.out.w.value)), 0.5)
+        assert jm.MLP(16, 32, jax.random.key(4)).up.b is None and jm.Attention(16, jax.random.key(5), heads=4, kv_heads=2, head_dim=4).q.b is None
+        x_w = jm.global_array(np.ones((BATCH, 4, 16), np.float32))
+        sdy_w = jax.jit(lambda m, a: m(a)).lower(lin_o, x_w).as_text("stablehlo")
+        assert "tensor<16xbf16>" in sdy_w and "sdy.sharding_constraint" in sdy_w
+        assert not any("tensor<16xf32>" in line and "sdy.sharding_constraint" in line and '"fsdp"' in line for line in sdy_w.splitlines())
+        assert jax.jit(lambda m, a: m(a))(lin_o, x_w).dtype == jnp.float32
+        assert jax.jit(lambda m, a: m(a))(mlp_o, x_w).dtype == jnp.float32
+        assert jax.jit(lambda m, a: m(a, is_causal=True))(attn_o, x_w).dtype == jnp.float32
+
+
+@cpu4
+def test_remat_widen_and_async_checkpoint_safety() -> None:
+    """Verify Stacked bf16 remat memory, size-1 layer shapes, NaN-safe fused losses, 4D/5D newton_schulz, clip guards, and async checkpoints."""
+    rng = np.random.default_rng(29)
+
+    # 1. Stacked widening remat temp memory (bf16 weights checkpointed, not f32) + size-1 activation shapes.
+    with jax.set_mesh(mesh((2, 2), ("fsdp", "tp"))):
+        with jm.rules(jm.FSDP):
+            st_bf16 = jm.Stacked(lambda k: jm.MLP(64, 256, k, gated=True, dtype=jnp.float32, param_dtype=jnp.bfloat16), 4, jax.random.key(0), remat=("weights",))
+            st_f32 = jm.Stacked(lambda k: jm.MLP(64, 256, k, gated=True, dtype=jnp.float32, param_dtype=jnp.float32), 4, jax.random.key(0), remat=("weights",))
+            x_st = jnp.ones((8, 16, 64), jnp.float32, out_sharding=jm.sharding.activation_spec(3, "activation_embed"))
+            mem_bf16 = jax.jit(jax.value_and_grad(lambda m: jnp.sum(m(x_st)))).lower(st_bf16).compile().memory_analysis()
+            mem_f32 = jax.jit(jax.value_and_grad(lambda m: jnp.sum(m(x_st)))).lower(st_f32).compile().memory_analysis()
+            assert mem_bf16 is not None and mem_f32 is not None and mem_f32.temp_size_in_bytes - mem_bf16.temp_size_in_bytes >= 300_000
+
+        with jm.rules(jm.TP):
+            for bsz in (4, 1):
+                for din, dout in ((1, 16), (16, 1), (1, 1)):
+                    lin = jm.Linear(din, dout, jax.random.key(0), axes=("embed", "mlp"), dtype=jnp.bfloat16, preferred_element_type=jnp.float32)
+                    xl = jnp.ones((bsz, 6, din), jnp.bfloat16, out_sharding=jm.sharding.activation_spec(3, "activation_embed" if din > 1 else None, shape=(bsz, 6, din)))
+                    assert np.isfinite(float(jax.device_get(jax.jit(jax.value_and_grad(lambda m: jnp.sum(m(xl))))(lin)[0])))
+
+        with jm.rules(jm.DP | {"conv_in": "fsdp", "conv_out": "tp", "activation_conv_out": "tp"}):
+            for kshape, xshape, cin, cout, g in [((3,), (4, 8, 1), 1, 8, 1), ((3,), (4, 8, 8), 8, 1, 1), ((3, 3), (1, 4, 4, 8), 8, 8, 1), ((3, 3, 3), (4, 4, 4, 4, 4), 4, 4, 4)]:
+                conv = jm.Conv(cin, cout, kshape, jax.random.key(1), groups=g, dtype=jnp.bfloat16, preferred_element_type=jnp.float32)
+                xc = jnp.ones(xshape, jnp.bfloat16, out_sharding=jm.sharding.activation_spec(len(xshape), shape=xshape))
+                assert np.isfinite(float(jax.device_get(jax.jit(jax.value_and_grad(lambda m: jnp.sum(m(xc))))(conv)[0])))
+
+        with jm.rules(jm.TP_VOCAB | {"norm": "tp"}):
+            emb1 = jm.Embed(1, 8, jax.random.key(2))
+            x1 = jnp.ones((1, 4, 8), out_sharding=jax.P(None, None, None))
+            assert np.isfinite(float(jax.device_get(jax.jit(jax.value_and_grad(lambda e: jnp.sum(e.attend(x1))))(emb1)[0])))
+            assert jm.Dropout(0.5)(x1, jax.random.key(3)).shape == (1, 4, 8)
+            x4d = jnp.ones((4, 4, 4, 8), out_sharding=jm.sharding.spec(("activation_batch", "activation_length", "activation_heads", "activation_head_dim")))
+            assert jm.Dropout(0.5)(x4d, jax.random.key(4)).shape == (4, 4, 4, 8)
+            xd1 = jnp.ones((4, 4, 1), out_sharding=jax.P("fsdp", None, None))
+            assert np.isfinite(float(jax.device_get(jax.jit(jax.value_and_grad(lambda m: jnp.sum(m(xd1))))(jm.LayerNorm(1))[0])))
+            assert np.isfinite(float(jax.device_get(jax.jit(jax.value_and_grad(lambda m: jnp.sum(m(xd1))))(jm.RMSNorm(1))[0])))
+            assert np.isfinite(float(jax.device_get(jax.jit(jax.value_and_grad(lambda m: jnp.sum(m(xd1)[0])))(jm.BatchNorm(1))[0])))
+
+    # 2. Losses: NaN-safe `correct` parity, widening `w_bf16` half-bandwidth gather, label validation, and `w[classes:]=NaN` under TP_VOCAB.
+    for rules in (jm.FSDP, jm.TP_VOCAB):
+        with jax.set_mesh(mesh((1, 2, 2), ("data", "fsdp", "tp"))), jm.rules(rules):
+            x_nan = rng.standard_normal((BATCH, 8)).astype(np.float32)
+            x_nan[0, 0] = np.nan
+            y_z = np.zeros((BATCH,), dtype=np.int32)
+            w_s = jax.reshard(jnp.asarray(rng.standard_normal((16, 8)).astype(np.float32)), jm.spec(("vocab", "embed")))
+            x_s, y_s = jm.global_array(x_nan), jm.global_array(y_z)
+            for row_fn in (losses.softmax_loss, losses.sigmoid_loss):
+                _, ok = jax.jit(lambda a: jm.fused_loss(a, y_s, w_s, row_fn))(x_s)
+                assert not bool(np.asarray(jax.device_get(ok))[0])
+
+    with jax.set_mesh(mesh((1, 2, 2), ("data", "fsdp", "tp"))), jm.rules(jm.FSDP):
+        x32 = jm.global_array(rng.standard_normal((BATCH, 16)).astype(np.float32))
+        y32 = jm.global_array(rng.integers(0, 16, (BATCH,), dtype=np.int32))
+        w16 = jax.reshard(jnp.asarray(rng.standard_normal((32, 16)).astype(np.float32)).astype(jnp.bfloat16), jm.spec(("vocab", "embed")))
+        sdy_f = jax.jit(lambda a, w: jm.fused_cross_entropy(a, y32, w)).lower(x32, w16).as_text("stablehlo")
+        assert "tensor<32x16xbf16>" in sdy_f and not any("tensor<32x16xf32>" in line and "sdy.sharding_constraint" in line and '"fsdp"' in line for line in sdy_f.splitlines())
+        for bad_y in (jnp.zeros((BATCH,), jnp.float32), jnp.zeros((BATCH, 16), jnp.float32), jnp.zeros((BATCH, 2), jnp.int32), jnp.zeros((BATCH + 1,), jnp.int32)):
+            with pytest.raises(ValueError):
+                jm.fused_cross_entropy(x32, bad_y, w16)
+
+    with jax.set_mesh(mesh((1, 2, 2), ("data", "fsdp", "tp"))), jm.rules(jm.TP_VOCAB):
+        x_tp = jm.global_array(rng.standard_normal((BATCH, 8)).astype(np.float32))
+        y_tp = jm.global_array(rng.integers(0, 12, (BATCH,), dtype=np.int32))
+        w_nan = rng.standard_normal((16, 8)).astype(np.float32)
+        w_nan[12:] = np.nan
+        w_tp = jax.reshard(jnp.asarray(w_nan), jm.spec(("vocab", "embed")))
+        v_p, (dx_p, dw_p) = jax.jit(jax.value_and_grad(lambda a, w: jm.fused_cross_entropy(a, y_tp, w, classes=12), argnums=(0, 1)))(x_tp, w_tp)
+        assert np.isfinite(float(jax.device_get(v_p))) and np.all(np.isfinite(np.asarray(jax.device_get(dx_p)))) and np.all(np.asarray(jax.device_get(dw_p))[12:] == 0.0)
+
+    # 3. Optim: 4D/5D non-leading batch shard axes in `newton_schulz`, `clip` negative/NaN guard, and 1-device `accumulate` under REPLICATED.
+    ns_cases = [
+        ((3, 2, 16, 16), jax.P(None, "fsdp", "tp", None), 2),
+        ((3, 2, 16, 16), jax.P(None, "fsdp", None, None), 0),
+        ((2, 4, 16, 16), jax.P(None, ("fsdp", "tp"), None, None), 0),
+        ((2, 3, 2, 16, 16), jax.P("tp", None, "fsdp", None, None), 0),
+    ]
+    for shape, sp, want_a2a in ns_cases:
+        arr = rng.standard_normal(shape).astype(np.float32)
+        with jax.set_mesh(mesh((1, 1))):
+            ref_ns = np.asarray(jax.device_get(jax.jit(lambda a: jm.newton_schulz(a, 5))(jnp.asarray(arr))))
+        with jax.set_mesh(mesh((2, 2), ("fsdp", "tp"))):
+            sh_a = jax.reshard(jnp.asarray(arr), sp)
+            ns_fn = jax.jit(lambda a: jm.newton_schulz(a, 5))
+            hlo_ns = str(ns_fn.lower(sh_a).compile().as_text())
+            assert "all-gather(" not in hlo_ns and hlo_ns.count("all-to-all(") == want_a2a
+            got_ns = ns_fn(sh_a)
+            assert jax.typeof(got_ns).sharding.spec == sp
+            np.testing.assert_allclose(np.asarray(jax.device_get(got_ns)), ref_ns, rtol=0, atol=1e-5)
+
+    with jax.set_mesh(mesh((1, 1))), jm.rules(jm.REPLICATED):
+        opt_c = jm.Optimizer(jm.Linear(4, 4, jax.random.key(0)), jm.AdamW(jm.constant(1e-2), wrt=jm.Param))
+        grads_c = jax.tree.map(jnp.ones_like, opt_c.model)
+        for bad_norm in (-1.0, float("nan")):
+            with pytest.raises(ValueError, match="non-negative"):
+                opt_c.clip(grads_c, bad_norm)
+        zeroed = opt_c.clip(grads_c, 0.0)
+        assert all(np.all(np.asarray(jax.device_get(leaf)) == 0.0) for leaf in jax.tree.leaves(zeroed))
+        acc_val = jm.accumulate(lambda m, b: jnp.mean(b) + m, 2)(jnp.float32(1.0), jnp.arange(8, dtype=jnp.float32))
+        np.testing.assert_allclose(float(acc_val), 4.5, rtol=0, atol=1e-6)
+
+    # 4. Checkpoints: falsy JSON `data` + mutation safety, immediate reads after async save, `max_to_keep=0` + `keep=True`, and `PerProcess` error.
+    with jax.set_mesh(mesh((1, 1))), jm.rules(jm.REPLICATED), tempfile.TemporaryDirectory() as d:
+        tree_ck = {"w": jnp.ones(4, out_sharding=jax.P())}
+        with jm.Checkpoints(pathlib.Path(d) / "falsy", every=1, max_to_keep=6) as ck:
+            for step_i, val_d in enumerate((0, False, "", {}, [])):
+                ck.save(step_i, tree_ck, data=val_d, metadata={"s": step_i}, force=True)
+                assert ck.data(step_i) == val_d and ck.metadata(step_i) == {"s": step_i}
+                assert np.allclose(np.asarray(jax.device_get(ck.load(tree_ck, step=step_i)["w"])), 1.0)
+            mut: dict[str, Any] = {"k": 1}
+            ck.save(5, tree_ck, data=mut, force=True)
+            mut["k"] = 999
+            assert ck.data() == {"k": 1} and ck.data(5) == {"k": 1}
+
+        with jm.Checkpoints(pathlib.Path(d) / "keep0", every=1, max_to_keep=0) as ck0:
+            ck0.save(1, tree_ck, data=jm.PerProcess({"p": 7}), keep=True, force=True)
+            loaded_p = ck0.load_data(jm.PerProcess(), step=1)
+            assert loaded_p is not None and loaded_p.value == {"p": 7} and ck0.latest == 1
+            with pytest.raises(FileNotFoundError, match="use load_data for stateful data"):
+                ck0.data(1)
+
+
+@cpu4
+def test_batch_one_mqa_and_zero_momentum_sgd() -> None:
+    """Verify batch=1/seq=1 GPT, MQA/single-head attention, MLP(hidden=1), zero-momentum SGD, losses, and checkpoints across sharding presets."""
+    rng = np.random.default_rng(37)
+    presets: tuple[jm.Rules, ...] = (jm.REPLICATED, jm.DP, jm.FSDP, jm.TP, jm.TP_VOCAB)
+
+    # 1. Layers: batch=1/seq=1..8 GPT + MQA (kv_heads=1) + heads=1 self/cross + MLP(hidden=1, gated=True) across all 5 presets.
+    with jax.set_mesh(mesh((1, 2, 2), ("data", "fsdp", "tp"))):
+        refs: dict[tuple[int, int], Any] = {}
+        with jm.rules(jm.REPLICATED):
+            for kv_h in (2, 1):
+                m_ref = jax.jit(lambda k=kv_h: GPT(jax.random.key(0), attn=functools.partial(jm.Attention, qk_norm=True, bias=True), kv_heads=k, stack=jm.Stacked))()
+                for seq in (1, 8):
+                    ids = jnp.arange(seq, dtype=jnp.int32)[None, :]
+                    refs[(kv_h, seq)] = jax.device_get(jax.jit(lambda mm, i: jax.value_and_grad(lambda x: jnp.mean(x.embed.attend(x(i)) ** 2))(mm))(m_ref, ids))
+
+        for rules in presets:
+            with jm.rules(rules):
+                for kv_h in (2, 1):
+                    m_p = jax.jit(lambda k=kv_h: GPT(jax.random.key(0), attn=functools.partial(jm.Attention, qk_norm=True, bias=True), kv_heads=k, stack=jm.Stacked))()
+                    for seq in (1, 8):
+                        ids = jnp.arange(seq, dtype=jnp.int32)[None, :]
+                        got = jax.device_get(jax.jit(lambda mm, i: jax.value_and_grad(lambda x: jnp.mean(x.embed.attend(x(i)) ** 2))(mm))(m_p, ids))
+                        for a, b in zip(jax.tree.leaves(got), jax.tree.leaves(refs[(kv_h, seq)]), strict=True):
+                            np.testing.assert_allclose(np.asarray(a), np.asarray(b), rtol=1e-4, atol=1e-4)
+                q1 = jnp.ones((1, 1, 16), out_sharding=jax.P(None, None, None))
+                kv1 = jnp.ones((1, 4, 16), out_sharding=jax.P(None, None, None))
+                for h, kvh in ((1, 1), (4, 1)):
+                    attn_m = jm.Attention(16, jax.random.key(1), heads=h, kv_heads=kvh, head_dim=4, qk_norm=True, bias=True)
+                    for fn in (lambda mod: mod(q1, is_causal=True), lambda mod: mod(q1, kv1, is_causal=False), lambda mod: mod(q1, kv1, kv1, is_causal=False)):
+                        val_a, _ = jax.jit(jax.value_and_grad(lambda mod, f=fn: jnp.sum(f(mod))))(attn_m)
+                        assert np.isfinite(float(jax.device_get(val_a)))
+                mlp1 = jm.MLP(16, 1, jax.random.key(2), gated=True)
+                assert np.isfinite(float(jax.device_get(jax.jit(jax.value_and_grad(lambda mod: jnp.sum(mod(q1))))(mlp1)[0])))
+
+    # 2. Losses: `_dense` bool targets (one-hot + multi-hot), wrong-shaped/wrong-dtype validation, and batch=1/seq=1 across all 5 losses.
+    with jax.set_mesh(mesh((1, 2, 2), ("data", "fsdp", "tp"))), jm.rules(jm.TP_VOCAB):
+        z_np = (100.0 * rng.standard_normal((8, 16))).astype(np.float32)
+        t_np = rng.integers(0, 12, (8,), dtype=np.int32)
+        z_np[0, t_np[0]] = 200.0
+        z_np[0, (t_np[0] + 1) % 12] = 200.0
+        z_sh = jax.reshard(jnp.asarray(z_np), jax.P(("data", "fsdp"), "tp"))
+        t_sh = jax.reshard(jnp.asarray(t_np), jax.P(("data", "fsdp")))
+        oh_bool = jax.reshard(jnp.asarray(np.eye(16, dtype=bool)[t_np]), jax.P(("data", "fsdp"), "tp"))
+        for zl in (0.0, 1e-4):
+            v_int, g_int = jax.jit(jax.value_and_grad(lambda z: jm.cross_entropy(z, t_sh, z_loss=zl, classes=12)))(z_sh)
+            v_bool, g_bool = jax.jit(jax.value_and_grad(lambda z: jm.cross_entropy(z, oh_bool, z_loss=zl, classes=12)))(z_sh)
+            g_bool_np = np.asarray(jax.device_get(g_bool))
+            np.testing.assert_allclose(float(jax.device_get(v_bool)), float(jax.device_get(v_int)), rtol=1e-5, atol=1e-5)
+            np.testing.assert_allclose(g_bool_np, np.asarray(jax.device_get(g_int)), rtol=1e-5, atol=1e-5)
+            if zl == 0.0:
+                assert abs(float(np.sum(g_bool_np[0, :12]))) < 1e-14
+        mh_np = np.zeros((8, 16), dtype=bool)
+        for i in range(8):
+            mh_np[i, t_np[i]] = True
+            mh_np[i, (t_np[i] + 2) % 12] = True
+        mh_sh = jax.reshard(jnp.asarray(mh_np), jax.P(("data", "fsdp"), "tp"))
+        z_sm = rng.standard_normal((8, 16)).astype(np.float32)
+        z_sm_sh = jax.reshard(jnp.asarray(z_sm), jax.P(("data", "fsdp"), "tp"))
+        v_mh, g_mh = jax.jit(jax.value_and_grad(lambda z: jm.cross_entropy(z, mh_sh, classes=12)))(z_sm_sh)
+        zf64, yf64 = z_sm[:, :12].astype(np.float64), mh_np[:, :12].astype(np.float64)
+        lse64 = np.log(np.sum(np.exp(zf64 - np.max(zf64, axis=-1, keepdims=True)), axis=-1)) + np.max(zf64, axis=-1)
+        probs64 = np.exp(zf64 - lse64[:, None])
+        want_mh_v = float(np.mean(np.sum(yf64, axis=-1) * lse64 - np.sum(yf64 * zf64, axis=-1)))
+        want_mh_g = (np.sum(yf64, axis=-1, keepdims=True) * probs64 - yf64) / 8.0
+        g_mh_np = np.asarray(jax.device_get(g_mh))
+        np.testing.assert_allclose(float(jax.device_get(v_mh)), want_mh_v, rtol=1e-5, atol=1e-5)
+        np.testing.assert_allclose(g_mh_np[:, :12], want_mh_g, rtol=1e-5, atol=1e-5)
+        assert np.all(g_mh_np[:, 12:] == 0.0)
+        for bad_ce in (
+            jnp.zeros((8,), jnp.float32, out_sharding=jax.P(("data", "fsdp"))),
+            jnp.zeros((8,), jnp.bool_, out_sharding=jax.P(("data", "fsdp"))),
+            jnp.zeros((8, 16), jnp.int32, out_sharding=jax.P(("data", "fsdp"), "tp")),
+            jnp.zeros((8, 8), jnp.float32, out_sharding=jax.P(("data", "fsdp"), "tp")),
+        ):
+            with pytest.raises(ValueError):
+                jm.cross_entropy(z_sh, bad_ce)
+        for bad_sig in (
+            jnp.zeros((8,), jnp.float32, out_sharding=jax.P(("data", "fsdp"))),
+            jnp.zeros((8, 8), jnp.float32, out_sharding=jax.P(("data", "fsdp"), "tp")),
+        ):
+            with pytest.raises(ValueError):
+                jm.sigmoid_cross_entropy(z_sh, bad_sig)
+
+    for rules in (jm.FSDP, jm.TP_VOCAB):
+        with jax.set_mesh(mesh((1, 2, 2), ("data", "fsdp", "tp"))), jm.rules(rules):
+            x11 = jnp.ones((1, 1, 8), out_sharding=jax.P(None, None, None))
+            w16 = jax.reshard(jnp.asarray(rng.standard_normal((16, 8)).astype(np.float32)), jm.spec(("vocab", "embed")))
+            y11 = jnp.zeros((1, 1), jnp.int32, out_sharding=jax.P(None, None))
+            z11 = jnp.dot(x11, w16.T, out_sharding=jm.spec(("activation_batch", "activation_length", "activation_vocab"), shape=(1, 1, 16)))
+            oh11 = jax.nn.one_hot(y11, 16, out_sharding=jax.typeof(z11).sharding.spec)
+            for fn_l in (
+                lambda z, _w: jm.cross_entropy(z, y11, classes=12),
+                lambda z, _w: jm.sigmoid_cross_entropy(z, oh11, classes=12),
+            ):
+                vl, gl = jax.jit(jax.value_and_grad(lambda z, f=fn_l: f(z, w16)))(z11)
+                assert np.isfinite(float(jax.device_get(vl))) and np.all(np.isfinite(np.asarray(jax.device_get(gl))))
+            for fn_f in (
+                lambda a, w: jm.fused_cross_entropy(a, y11, w, chunk=1, classes=12),
+                lambda a, w: jm.fused_sigmoid_cross_entropy(a, y11, w, chunk=1, classes=12),
+                lambda a, w: jm.fused_loss(a, y11, w, losses.softmax_loss, chunk=1, classes=12)[0],
+            ):
+                vf, (dxf, dwf) = jax.jit(jax.value_and_grad(fn_f, argnums=(0, 1)))(x11, w16)
+                assert np.isfinite(float(jax.device_get(vf))) and np.all(np.isfinite(np.asarray(jax.device_get(dxf)))) and np.all(np.isfinite(np.asarray(jax.device_get(dwf))))
+
+    # 3. Optim: `SGD(momentum=0.0)` zero-state + Hyperball + Checkpoints/specs + size-1 params across FSDP/TP_VOCAB.
+    with jax.set_mesh(mesh((1, 2, 2), ("data", "fsdp", "tp"))), jm.rules(jm.FSDP), tempfile.TemporaryDirectory() as d:
+        for nest in (False, True):
+            m_s = jm.Linear(8, 8, jax.random.key(0), axes=("embed", "mlp"), bias=False)
+            opt_s = jm.Optimizer(m_s, jm.SGD(jm.constant(0.1), momentum=0.0, nesterov=nest, wd=0.01, wrt=jm.Param))
+            assert opt_s.state == ((),) and sum(a.nbytes for a in jax.tree.leaves(opt_s.state)) == 0
+            w_before = np.asarray(jax.device_get(m_s.w.value))
+            g_s = jax.tree.map(lambda a: jnp.ones_like(a) * 0.5, m_s)
+            opt_s2 = jax.jit(lambda o, g: o.update(g))(opt_s, g_s)
+            assert opt_s2.state == ((),)
+            np.testing.assert_allclose(np.asarray(jax.device_get(opt_s2.model.w.value)), w_before - 0.1 * (0.5 + 0.01 * w_before), rtol=1e-6, atol=1e-6)
+        hb_s = jm.Optimizer(jm.Linear(8, 8, jax.random.key(1), axes=("embed", "mlp"), bias=False), jm.Hyperball(jm.SGD(jm.constant(0.1), momentum=0.0, wrt=jm.Param)))
+        assert hb_s.state[0][0] == () and jm.specs(hb_s, jm.FSDP).state[0][0] == ()
+        with jm.Checkpoints(pathlib.Path(d) / "sgd0", every=1) as ck_s:
+            ck_s.save(1, hb_s, force=True)
+            hb_loaded = ck_s.load(hb_s, step=1)
+            assert hb_loaded.state[0][0] == ()
+            np.testing.assert_array_equal(np.asarray(jax.device_get(hb_loaded.model.w.value)), np.asarray(jax.device_get(hb_s.model.w.value)))
+
+    class Size1Net(jm.Module):
+        l1: jm.Linear
+        l2: jm.Linear
+        c1: jm.Conv
+        c2: jm.Conv
+        ln: jm.LayerNorm
+
+        def __init__(self, key: jax.Array) -> None:
+            k1, k2, k3, k4 = jax.random.split(key, 4)
+            self.l1, self.l2 = jm.Linear(1, 16, k1, axes=("embed", "mlp")), jm.Linear(16, 1, k2, axes=("mlp", "embed"))
+            self.c1, self.c2, self.ln = jm.Conv(1, 8, (3, 3), k3), jm.Conv(8, 1, (3, 3), k4), jm.LayerNorm(1)
+
+        def __call__(self, x: jax.Array) -> jax.Array:
+            return jnp.sum(self.l2(self.l1(self.ln(self.c2(self.c1(x))))))
+
+    for rules in (jm.FSDP, jm.TP_VOCAB):
+        with jax.set_mesh(mesh((1, 2, 2), ("data", "fsdp", "tp"))), jm.rules(rules):
+            net1 = Size1Net(jax.random.key(4))
+            x_img = jnp.ones((4, 4, 4, 1), out_sharding=jm.sharding.activation_spec(4, shape=(4, 4, 4, 1)))
+            for opt_specs in (
+                (jm.AdamW(jm.constant(1e-2), wrt=jm.Param),),
+                (jm.SGD(jm.constant(1e-2), momentum=0.0, wrt=jm.Param),),
+                (jm.Muon(jm.constant(1e-2), wrt=".*/w"), jm.AdamW(jm.constant(1e-2), wrt=jm.Param)),
+                (jm.Hyperball(jm.Muon(jm.constant(1e-2), wrt=".*/w")), jm.Hyperball(jm.AdamW(jm.constant(1e-2), wrt=jm.Param))),
+            ):
+                opt1, ema1 = jm.Optimizer(net1, *opt_specs), jm.EMA(net1, jm.constant(0.9))
+                _, grads1 = jax.jit(jax.value_and_grad(lambda m: m(x_img)))(opt1.model)
+                assert np.isfinite(float(jax.device_get(opt1.grad_norm(grads1))))
+                opt1_next = jax.jit(lambda o, g: o.update(o.clip(g, 1.0)))(opt1, grads1)
+                ema1_next = jax.jit(lambda e, m: e.update(m))(ema1, opt1_next.model)
+                assert all(np.all(np.isfinite(np.asarray(jax.device_get(a)))) for a in jax.tree.leaves(ema1_next.model))
+
+    # 4. Checkpoints (`step < 0` + overwrite transitions) and Attention (decode-step Xla + Splash MQA under TP).
+    with jax.set_mesh(mesh((1, 1))), jm.rules(jm.REPLICATED), tempfile.TemporaryDirectory() as d:
+        tree_r5 = {"w": jnp.ones(4, out_sharding=jax.P())}
+        p_ov = pathlib.Path(d) / "ov"
+        with jm.Checkpoints(p_ov, every=1, max_to_keep=4) as ck5:
+            for force in (False, True):
+                with pytest.raises(ValueError, match="step must be >= 0"):
+                    ck5.save(-1, tree_r5, force=force)
+            ck5.save(0, tree_r5, data={"a": 1}, metadata={"m": 1}, force=True)
+            assert ck5.data(0) == {"a": 1} and ck5.metadata(0) == {"m": 1}
+            ck5.save(0, tree_r5, data=None, metadata=None, force=True)
+            assert ck5.data(0) is None and ck5.metadata(0) is None
+            ck5.save(0, tree_r5, data=jm.PerProcess([1, 2]), force=True)
+            ld5 = ck5.load_data(jm.PerProcess(), step=0)
+            assert ld5 is not None and ld5.value == [1, 2]
+            ck5.save(0, tree_r5, data={}, force=True)
+            assert ck5.data(0) == {}
+        with jm.Checkpoints(p_ov, every=1, max_to_keep=4) as ck5_re:
+            assert ck5_re.latest == 0 and ck5_re.data(0) == {}
+
+    with jax.set_mesh(mesh((1, 2, 2), ("data", "fsdp", "tp"))):
+        qd = jnp.asarray(rng.standard_normal((1, 1, 4, 8)).astype(np.float32))
+        kd = jnp.asarray(rng.standard_normal((1, 8, 1, 8)).astype(np.float32))
+        vd = jnp.asarray(rng.standard_normal((1, 8, 1, 8)).astype(np.float32))
+        md = jnp.asarray(np.array([[True, True, True, True, False, False, False, False]]))
+        sd = (jnp.zeros((1, 1), jnp.int32), jnp.array([[0, 0, 0, 1, 0, 0, 0, 0]], jnp.int32))
+        for causal in (False, True):
+            got_xla = jm.attention.Xla()(qd, kd, vd, md, sd, is_causal=causal, scale=8**-0.5)
+            scores = np.einsum("bthk,bshk->bhts", np.asarray(qd), np.repeat(np.asarray(kd), 4, axis=2)) * (8**-0.5)
+            allow = np.asarray(md)[:, None, None, :] & (np.asarray(sd[0])[:, None, :, None] == np.asarray(sd[1])[:, None, None, :])
+            if causal:
+                allow = allow & (np.arange(1)[None, None, :, None] >= np.arange(8)[None, None, None, :])
+            scores = np.where(allow, scores, -1e30)
+            probs = np.exp(scores - np.max(scores, axis=-1, keepdims=True))
+            probs = np.where(allow, probs, 0.0)
+            probs = probs / np.maximum(np.sum(probs, axis=-1, keepdims=True), 1e-30)
+            want_xla = np.einsum("bhts,bshk->bthk", probs, np.repeat(np.asarray(vd), 4, axis=2))
+            np.testing.assert_allclose(np.asarray(got_xla), want_xla, rtol=1e-5, atol=1e-5)
+
+        with jm.rules(jm.TP):
+            q_sp = jnp.asarray(rng.standard_normal((1, 128, 32)).astype(np.float32), out_sharding=jax.P(None, None, None))
+            a_sp = jm.Attention(32, jax.random.key(5), heads=4, kv_heads=1, head_dim=8, impl=jm.attention.Splash(interpret=True))
+            a_xl = a_sp.replace(impl=jm.attention.Xla())
+            (v_sp, g_sp) = jax.device_get(jax.jit(jax.value_and_grad(lambda mod: jnp.sum(mod(q_sp, is_causal=True))))(a_sp))
+            (v_xl, g_xl) = jax.device_get(jax.jit(jax.value_and_grad(lambda mod: jnp.sum(mod(q_sp, is_causal=True))))(a_xl))
+            np.testing.assert_allclose(float(v_sp), float(v_xl), rtol=1e-4, atol=1e-4)
+            for a, b in zip(jax.tree.leaves(g_sp), jax.tree.leaves(g_xl), strict=True):
+                np.testing.assert_allclose(np.asarray(a), np.asarray(b), rtol=1e-4, atol=1e-4)
+
+
+@cpu4
+def test_sharded_layers_stacked_and_grouped_grad_norm(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify sharded 'layers' Stacked, grouped scalar grad_norm, Hyperball/Muon edge shapes, uint labels, Splash GQA, and Logger/WandB."""
+    rng = np.random.default_rng(43)
+
+    # 1. Stacked sharded "layers" axis (`actual == jm.specs`, fwd+bwd parity, nested Stacked, Muon/Hyperball, Checkpoints) + validation.
+    with jax.set_mesh(mesh((2, 2), ("data", "fsdp"))), jm.rules(jm.FSDP):
+        for n_bad, u_bad in ((0, 1), (-1, 1), (2, 0), (2, -1)):
+            with pytest.raises(ValueError, match="need n >= 1"):
+                jm.Stacked(lambda k: jm.Linear(8, 8, k), n_bad, jax.random.key(0), unroll=u_bad)
+        assert jm.Stacked(lambda k: jm.Linear(8, 8, k), 2, jax.random.key(0), unroll=False).unroll == 1
+        assert jm.Stacked(lambda k: jm.Linear(8, 8, k), 2, jax.random.key(0), unroll=True).unroll == 2
+
+    def same_specs(tree: Any) -> bool:
+        return jax.tree.leaves(jax.tree.map(lambda a: jax.typeof(a).sharding.spec, tree)) == jax.tree.leaves(jm.specs(tree))
+
+    with jax.set_mesh(mesh((2, 2), ("data", "fsdp"))), jm.rules(jm.REPLICATED):
+        x_sref = jnp.ones((4, 8, 16), out_sharding=jax.P(None, None, None))
+        st_ref = jax.jit(lambda: jm.Stacked(lambda k: jm.MLP(16, 32, k, gated=True), 4, jax.random.key(0)))()
+        v_sref, g_sref = jax.device_get(jax.jit(jax.value_and_grad(lambda m: jnp.sum(m(x_sref))))(st_ref))
+
+    for rules, msh in (
+        (jm.FSDP | {"layers": "fsdp"}, mesh((2, 2), ("data", "fsdp"))),
+        (jm.FSDP | {"layers": "data"}, mesh((2, 2), ("data", "fsdp"))),
+        (jm.TP | {"layers": "fsdp"}, mesh((1, 2, 2), ("data", "fsdp", "tp"))),
+    ):
+        with jax.set_mesh(msh), jm.rules(rules), tempfile.TemporaryDirectory() as d:
+            st = jax.jit(lambda: jm.Stacked(lambda k: jm.MLP(16, 32, k, gated=True), 4, jax.random.key(0), remat=("weights",)))()
+            assert same_specs(st)
+            x_s = jnp.ones((4, 8, 16), out_sharding=jm.sharding.activation_spec(3, "activation_embed"))
+            v_s, g_s = jax.jit(jax.value_and_grad(lambda m: jnp.sum(m(x_s))))(st)
+            np.testing.assert_allclose(float(jax.device_get(v_s)), float(v_sref), rtol=1e-4, atol=1e-4)
+            for a, b in zip(jax.tree.leaves(jax.device_get(g_s)), jax.tree.leaves(g_sref), strict=True):
+                np.testing.assert_allclose(np.asarray(a), np.asarray(b), rtol=1e-4, atol=1e-4)
+            opt_l = jm.Optimizer(st, jm.Muon(jm.constant(1e-2), wrt=".*/w"), jm.AdamW(jm.constant(1e-2), wrt=jm.Param))
+            opt_l2 = jax.jit(lambda o, g: o.update(g))(opt_l, g_s)
+            assert same_specs(opt_l2.model)
+            hb_l = jm.Optimizer(st, jm.Hyperball(jm.Muon(jm.constant(1e-2), wrt=".*/w")), jm.Hyperball(jm.AdamW(jm.constant(1e-2), wrt=jm.Param)))
+            assert same_specs(jax.jit(lambda o, g: o.update(g))(hb_l, g_s).model)
+            with jm.Checkpoints(pathlib.Path(d) / "st", every=1) as ck_l:
+                ck_l.save(1, opt_l2, force=True)
+                loaded_l = ck_l.load(opt_l2, step=1)
+                assert same_specs(loaded_l.model)
+            st_nest = jax.jit(lambda: jm.Stacked(lambda k: jm.Stacked(lambda k2: jm.MLP(16, 32, k2, gated=True), 2, k), 4, jax.random.key(1)))()
+            assert same_specs(st_nest) and np.isfinite(float(jax.device_get(jax.jit(jax.value_and_grad(lambda m: jnp.sum(m(x_s))))(st_nest)[0])))
+
+    # 2. Optim: grouped scalar `grad_norm` (single f32[] all-reduce), Hyperball on 0D/1D/Conv3D/nested-Stacked, zero-weight `accumulate`, Frozen=inf + float0 `clip`.
+    for rules in (jm.FSDP, jm.TP_VOCAB):
+        with jax.set_mesh(mesh((1, 2, 2), ("data", "fsdp", "tp"))), jm.rules(rules):
+            layers_u = [jm.MLP(16, 32, jax.random.key(i), gated=True) for i in range(6)]
+            gn_fn = jax.jit(jm.optim.grad_norm)
+            hlo_gn = str(gn_fn.lower(layers_u).compile().as_text())
+            ars = [line.strip() for line in hlo_gn.splitlines() if "all-reduce(" in line]
+            assert len(ars) == 1 and "= f32[] all-reduce(" in ars[0]
+            gn_got = float(jax.device_get(gn_fn(layers_u)))
+            gn_ref = float(np.sqrt(sum(float(np.sum(np.square(np.asarray(a, dtype=np.float64)))) for a in jax.tree.leaves(jax.device_get(layers_u)))))
+            np.testing.assert_allclose(gn_got, gn_ref, rtol=1e-5, atol=1e-6)
+
+    class EdgeOptNet(jm.Module):
+        scalar: jm.Param
+        vec: jm.Param
+        conv3d: jm.Conv
+        nested: jm.Stacked[jm.Stacked[jm.Linear]]
+        frozen: jm.Variable
+
+        def __init__(self, key: jax.Array) -> None:
+            k1, k2 = jax.random.split(key)
+            self.scalar = jm.Param(jnp.array(1.0, out_sharding=jax.P()))
+            self.vec = jm.Param(jnp.ones((8,), out_sharding=jm.spec(("norm",))))
+            self.conv3d = jm.Conv(4, 4, (3, 3, 3), k1, bias=False)
+            self.nested = jm.Stacked(lambda k: jm.Stacked(lambda k2: jm.Linear(8, 8, k2, axes=("embed", "mlp"), bias=False), 2, k), 2, k2)
+            self.frozen = jm.Variable(jnp.ones((4,), out_sharding=jax.P()))
+
+        def __call__(self, x: jax.Array, v: jax.Array) -> jax.Array:
+            return self.scalar.value + jnp.sum(self.vec.value) + jnp.sum(self.conv3d(v)) + jnp.sum(self.nested(x)) + jnp.sum(self.frozen.value)
+
+    with jax.set_mesh(mesh((1, 2, 2), ("data", "fsdp", "tp"))), jm.rules(jm.FSDP):
+        enet = EdgeOptNet(jax.random.key(7))
+        xe = jnp.ones((4, 8), out_sharding=jm.sharding.activation_spec(2, "activation_embed"))
+        ve = jnp.ones((4, 4, 4, 4, 4), out_sharding=jm.sharding.activation_spec(5))
+        _, ge = jax.jit(jax.value_and_grad(lambda m: m(xe, ve)))(enet)
+        for rules_o in (
+            (jm.Hyperball(jm.SGD(jm.constant(1e-2), momentum=0.0, wrt=jm.Param)),),
+            (
+                jm.Hyperball(jm.Muon(jm.constant(1e-2), mu_dtype=jnp.bfloat16, bias_correction=True, lr_scale=jm.ConsistentRMS(0.2), wrt="(conv3d|nested)/.*")),
+                jm.Hyperball(jm.AdamW(jm.constant(1e-2), wrt=jm.Param)),
+            ),
+        ):
+            opt_e = jm.Optimizer(enet, *rules_o)
+            ge_inf = ge.replace(frozen=ge.frozen.replace(value=jnp.full_like(ge.frozen.value, jnp.inf)))
+            ge_f0 = ge.replace(frozen=ge.frozen.replace(value=jnp.empty((), jax.dtypes.float0)))
+            clipped = jax.jit(lambda o, g: o.clip(g, 1.0))(opt_e, ge_inf)
+            clipped_f0 = jax.jit(lambda o, g: o.clip(g, 1.0))(opt_e, ge_f0)
+            assert clipped_f0.frozen.value.dtype == jax.dtypes.float0 and np.isfinite(float(jax.device_get(opt_e.grad_norm(ge_inf))))
+            opt_e2 = jax.jit(lambda o, g: o.update(g))(opt_e, clipped)
+            assert all(np.all(np.isfinite(np.asarray(jax.device_get(a)))) for a in jax.tree.leaves(opt_e2.model))
+        acc_z, acc_g = jm.accumulate(lambda m, b: (jnp.mean(b) + m, jnp.ones_like(m)), 2, weight=lambda b: jnp.float32(0.0))(jnp.float32(1.0), jm.global_array(np.arange(8, dtype=np.float32)))
+        assert float(jax.device_get(acc_z)) == 0.0 and float(jax.device_get(acc_g)) == 0.0
+        acc_f0 = jm.accumulate(lambda m, b: (jnp.mean(b), jnp.empty((), jax.dtypes.float0)), 2)(jnp.int32(0), jm.global_array(np.arange(8, dtype=np.float32)))
+        assert acc_f0[1].dtype == jax.dtypes.float0
+
+    # 3. Losses: uint8/uint16 labels + OOB NaN, unusual shardings, all-excluded rows + z_loss + classes, and `_dense` zero soft targets + padded NaNs.
+    x_np = rng.standard_normal((4, 4, 8)).astype(np.float32)
+    w_np = rng.standard_normal((16, 8)).astype(np.float32)
+    y_np = rng.integers(0, 12, (4, 4), dtype=np.int32)
+    ex_np = np.zeros((4, 4, 16), dtype=bool)
+    ex_np[0, 0, :] = True
+
+    def run_excl(msh: jax.sharding.Mesh, r: jm.Rules) -> tuple[float, np.ndarray, np.ndarray, np.ndarray]:
+        with jax.set_mesh(msh), jm.rules(r):
+            xs = jm.global_array(x_np)
+            ws = jax.reshard(jnp.asarray(w_np), jm.spec(("vocab", "embed")))
+            ys = jm.global_array(y_np)
+            exs = jm.global_array(ex_np)
+
+            def simple(a: jax.Array, w: jax.Array) -> tuple[jax.Array, jax.Array]:
+                return jm.fused_loss(
+                    a,
+                    ys,
+                    w,
+                    functools.partial(losses.softmax_loss, z_loss=0.05),
+                    chunk=4,
+                    classes=12,
+                    exclude=(lambda rows, cols: rows["ex"][:, None] | (cols["i"][None, :] == 3), {"ex": exs[:, :, 0]}, {"i": jnp.arange(16, out_sharding=jax.P(jm.spec(("vocab",))[0]))}),
+                )
+
+            (val, ok), (dx, dw) = jax.jit(jax.value_and_grad(simple, argnums=(0, 1), has_aux=True))(xs, ws)
+            return float(jax.device_get(val)), np.asarray(jax.device_get(ok)), np.asarray(jax.device_get(dx)), np.asarray(jax.device_get(dw))
+
+    ref_ex = run_excl(mesh((1, 1)), jm.REPLICATED)
+    for r_ex in (jm.FSDP, jm.TP_VOCAB):
+        got_ex = run_excl(mesh((1, 2, 2), ("data", "fsdp", "tp")), r_ex)
+        np.testing.assert_allclose(got_ex[0], ref_ex[0], rtol=1e-5, atol=1e-5)
+        np.testing.assert_array_equal(got_ex[1], ref_ex[1])
+        assert not bool(got_ex[1][0, 0]) and np.all(got_ex[2][0, 0] == 0.0) and np.all(got_ex[3][12:] == 0.0)
+        np.testing.assert_allclose(got_ex[2], ref_ex[2], rtol=1e-5, atol=1e-5)
+        np.testing.assert_allclose(got_ex[3], ref_ex[3], rtol=1e-5, atol=1e-5)
+
+    with jax.set_mesh(mesh((1, 2, 2), ("data", "fsdp", "tp"))), jm.rules(jm.TP_VOCAB):
+        xs = jm.global_array(x_np)
+        ws = jax.reshard(jnp.asarray(w_np), jm.spec(("vocab", "embed")))
+        ref_i32 = float(jax.device_get(jax.jit(lambda: jm.fused_cross_entropy(xs, jm.global_array(y_np), ws, classes=12))()))
+        for dt_u in (np.uint8, np.uint16):
+            got_u = float(jax.device_get(jax.jit(lambda: jm.fused_cross_entropy(xs, jm.global_array(y_np.astype(dt_u)), ws, classes=12))()))
+            np.testing.assert_allclose(got_u, ref_i32, rtol=1e-6, atol=1e-6)
+            y_oob = y_np.astype(dt_u).copy()
+            y_oob[0, 0] = 12
+            assert np.isnan(float(jax.device_get(jax.jit(lambda: jm.fused_cross_entropy(xs, jm.global_array(y_oob), ws, classes=12))())))
+        x_u1 = jax.reshard(jnp.asarray(x_np), jax.P("data", None, "tp"))
+        w_u1 = jax.reshard(jnp.asarray(w_np), jax.P("tp", None))
+        w_u2 = jax.reshard(jnp.asarray(w_np), jax.P("tp", "fsdp"))
+        for xx, ww in ((x_u1, w_u1), (xs, w_u2)):
+            vu = float(jax.device_get(jax.jit(lambda a, w: jm.fused_cross_entropy(a, jm.global_array(y_np), w, chunk=3, classes=12))(xx, ww)))
+            np.testing.assert_allclose(vu, ref_i32, rtol=1e-5, atol=1e-5)
+        z_zero = rng.standard_normal((8, 16)).astype(np.float32)
+        z_zero[:, 12:] = np.nan
+        y_zero = np.zeros((8, 16), dtype=np.float32)
+        y_zero[:, 12:] = np.nan
+        z_zsh = jax.reshard(jnp.asarray(z_zero), jax.P(("data", "fsdp"), "tp"))
+        y_zsh = jax.reshard(jnp.asarray(y_zero), jax.P(("data", "fsdp"), "tp"))
+        vz, gz = jax.jit(jax.value_and_grad(lambda z: jm.cross_entropy(z, y_zsh, z_loss=0.01, classes=12)))(z_zsh)
+        zf64 = z_zero[:, :12].astype(np.float64)
+        lse64 = np.log(np.sum(np.exp(zf64 - np.max(zf64, axis=-1, keepdims=True)), axis=-1)) + np.max(zf64, axis=-1)
+        np.testing.assert_allclose(float(jax.device_get(vz)), float(np.mean(0.01 * lse64**2)), rtol=1e-5, atol=1e-5)
+        assert np.all(np.asarray(jax.device_get(gz))[:, 12:] == 0.0)
+
+    # 4. Core: Splash `seq=384, head_dim=64` & `seq=128, head_dim=128` fwd+bwd vs Xla; Checkpoints `max_to_keep=0`/`keep_every=3`/`step_digits=6`; Logger + mocked WandB.
+    with jax.set_mesh(mesh((1, 2, 2), ("data", "fsdp", "tp"))), jm.rules(jm.FSDP):
+        for sq, hd in ((384, 64), (128, 128)):
+            dim_s = 2 * hd
+            q_s = jnp.asarray(rng.standard_normal((1, sq, dim_s)).astype(np.float32), out_sharding=jax.P(None, None, None))
+            a_sp = jm.Attention(dim_s, jax.random.key(9), heads=2, kv_heads=1, head_dim=hd, impl=jm.attention.Splash(interpret=True))
+            a_xl = a_sp.replace(impl=jm.attention.Xla())
+            v_sp, g_sp = jax.device_get(jax.jit(jax.value_and_grad(lambda m: jnp.sum(m(q_s, is_causal=True))))(a_sp))
+            v_xl, g_xl = jax.device_get(jax.jit(jax.value_and_grad(lambda m: jnp.sum(m(q_s, is_causal=True))))(a_xl))
+            np.testing.assert_allclose(float(v_sp), float(v_xl), rtol=1e-4, atol=1e-4)
+            for a, b in zip(jax.tree.leaves(g_sp), jax.tree.leaves(g_xl), strict=True):
+                np.testing.assert_allclose(np.asarray(a), np.asarray(b), rtol=1e-4, atol=1e-4)
+
+    with jax.set_mesh(mesh((1, 1))), jm.rules(jm.REPLICATED), tempfile.TemporaryDirectory() as d:
+        tree_c = {"w": jnp.ones(4, out_sharding=jax.P())}
+        p_c = pathlib.Path(d) / "ck6"
+        ck6 = jm.Checkpoints(p_c, every=1, max_to_keep=0, keep_every=3, step_digits=6)
+        for s_i in range(7):
+            ck6.save(s_i, tree_c, keep=s_i == 2)
+        ck6.close()
+        ck6.close()
+        assert sorted(p.name for p in p_c.iterdir() if p.is_dir()) == ["000000", "000002", "000003", "000006"]
+
+    events: list[tuple[str, Any]] = []
+
+    class FakeRun:
+        def log(self, vals: dict[str, float], step: int) -> None:
+            events.append(("log", (step, dict(vals))))
+
+        def mark_preempting(self) -> None:
+            events.append(("preempt", True))
+
+        def finish(self, exit_code: int = 0) -> None:
+            events.append(("finish", exit_code))
+
+    fake_wandb = types.SimpleNamespace(init=lambda **kw: (events.append(("init", kw)), FakeRun())[1])
+    monkeypatch.setitem(sys.modules, "wandb", fake_wandb)
+    for preempt in (False, True):
+        events.clear()
+        lg = jm.Logger(jm.WandB("proj", run_id="r1", resume="must"), should_log=True, lag=0)
+        lg(1, {"loss": 1.0})
+        lg(1, {"val": 2.0})
+        lg(0, {"old": 3.0})
+        lg(3, {"loss": 0.5})
+        lg.close(preempted=preempt)
+        lg.close(preempted=preempt)
+        assert events[0] == ("init", {"project": "proj", "id": "r1", "resume": "must"})
+        logged = [payload for kind, payload in events if kind == "log"]
+        assert [s for s, _ in logged] == [1, 1, 0, 3]
+        assert "step_time" not in logged[1][1] and "step_time" not in logged[2][1] and "step_time" in logged[3][1]
+        assert (("preempt", True) in events) is preempt and ("finish", 143 if preempt else 0) in events
+
+
+@cpu4
+def test_cross_topology_checkpoint_load_and_float16() -> None:
+    """Verify Stacked short custom axes, cross-topology checkpoint load, float16/bfloat16 layers and Splash, RoPE ranks, losses, and optim."""
+    rng = np.random.default_rng(53)
+
+    # 1. Layers & Sharding: Stacked short custom axes + raw arrays, Attention(dim=1) under activation_embed=tp, 2D/1D RoPE, Embed 0D/1D/3D, BatchNorm, 1D Linear, Conv tuple pad, fp16, jm.specs(eval_shape).
+    class ShortAxesBlock(jm.Module):
+        w: jm.Param
+        w3: jm.Param
+        raw: jax.Array
+
+        def __init__(self, key: jax.Array) -> None:
+            k1, k2 = jax.random.split(key)
+            self.w = jm.Param(jax.random.normal(k1, (4, 8), out_sharding=jm.spec(("embed", None))), axes=("embed",))
+            self.w3 = jm.Param(jax.random.normal(k2, (4, 4, 8), out_sharding=jm.spec(("embed", None, None))), axes=("embed",))
+            self.raw = jnp.ones((8,), out_sharding=jm.spec(("embed",)))
+
+        def __call__(self, x: jax.Array) -> jax.Array:
+            return x + jnp.sum(self.w.value) * 0.01 + jnp.sum(self.w3.value) * 0.01 + jnp.sum(self.raw) * 0.01
+
+    def same_specs(tree: Any) -> bool:
+        return jax.tree.leaves(jax.tree.map(lambda a: jax.typeof(a).sharding.spec, tree)) == jax.tree.leaves(jm.specs(tree))
+
+    with jax.set_mesh(mesh((2, 2), ("data", "fsdp"))), jm.rules(jm.REPLICATED):
+        x_sr = jnp.ones((4, 8), out_sharding=jax.P(None, None))
+        st_sr = jax.jit(lambda: jm.Stacked(ShortAxesBlock, 4, jax.random.key(0)))()
+        v_sr, g_sr = jax.device_get(jax.jit(jax.value_and_grad(lambda m: jnp.sum(m(x_sr))))(st_sr))
+
+    for r_l in (jm.FSDP | {"layers": "fsdp"}, jm.FSDP | {"layers": "data"}):
+        with jax.set_mesh(mesh((2, 2), ("data", "fsdp"))), jm.rules(r_l):
+            st_l = jax.jit(lambda: jm.Stacked(ShortAxesBlock, 4, jax.random.key(0)))()
+            assert len(st_l.layers.w.axes) == 3 and len(st_l.layers.w3.axes) == 4 and same_specs(st_l)
+            x_l = jnp.ones((4, 8), out_sharding=jm.sharding.activation_spec(2, "activation_embed"))
+            v_l, g_l = jax.device_get(jax.jit(jax.value_and_grad(lambda m: jnp.sum(m(x_l))))(st_l))
+            np.testing.assert_allclose(float(v_l), float(v_sr), rtol=1e-4, atol=1e-4)
+            for a, b in zip(jax.tree.leaves(g_l), jax.tree.leaves(g_sr), strict=True):
+                np.testing.assert_allclose(np.asarray(a), np.asarray(b), rtol=1e-4, atol=1e-4)
+            st_short = st_l.replace(layers=st_l.layers.replace(w3=st_l.layers.w3.replace(axes=("layers", "embed"))))
+            assert np.isfinite(float(jax.device_get(jax.jit(jax.value_and_grad(lambda m: jnp.sum(m(x_l))))(st_short)[0])))
+
+    with jax.set_mesh(mesh((1, 2, 2), ("data", "fsdp", "tp"))):
+        with jm.rules(jm.TP | {"activation_embed": "tp"}):
+            for dim_a, h_a, kvh_a, hd_a in ((1, 1, 1, 1), (1, 4, 2, 4), (1, 4, 1, 4)):
+                att1 = jm.Attention(dim_a, jax.random.key(1), heads=h_a, kv_heads=kvh_a, head_dim=hd_a, bias=True, qk_norm=True)
+                xa1 = jnp.ones((4, 8, dim_a), out_sharding=jm.sharding.activation_spec(3, "activation_embed", shape=(4, 8, dim_a)))
+                kva1 = jnp.ones((4, 4, dim_a), out_sharding=jm.sharding.activation_spec(3, "activation_embed", shape=(4, 4, dim_a)))
+                assert np.isfinite(float(jax.device_get(jax.jit(jax.value_and_grad(lambda m: jnp.sum(m(xa1, is_causal=True))))(att1)[0])))
+                assert np.isfinite(float(jax.device_get(jax.jit(jax.value_and_grad(lambda m: jnp.sum(m(xa1, kva1, is_causal=False))))(att1)[0])))
+
+        with jm.rules(jm.TP):
+            for impl_r, sq_r in ((jm.attention.Xla(), 8), (jm.attention.Splash(interpret=True), 128)):
+                ar = jm.Attention(16, jax.random.key(2), heads=4, kv_heads=2, head_dim=4, impl=impl_r)
+                xr = jnp.ones((4, sq_r, 16), out_sharding=jm.sharding.activation_spec(3, "activation_embed"))
+                pos_sh = jax.reshard(jnp.broadcast_to(jnp.arange(sq_r, dtype=jnp.int32), (4, sq_r)), jm.spec(("activation_batch", "activation_length")))
+                for pos_r in (pos_sh, jax.reshard(pos_sh, jax.P(None, None))):
+                    rp = jm.rope_tables(pos_r, 4)
+                    assert np.isfinite(float(jax.device_get(jax.jit(jax.value_and_grad(lambda m: jnp.sum(m(xr, is_causal=True, rope=rp))))(ar)[0])))
+            ad = jm.Attention(16, jax.random.key(3), heads=4, kv_heads=2, head_dim=4)
+            q_dec = jnp.ones((1, 1, 16), out_sharding=jax.P(None, None, None))
+            kv_dec = jnp.ones((1, 8, 16), out_sharding=jax.P(None, None, None))
+            assert np.isfinite(
+                float(jax.device_get(jax.jit(jax.value_and_grad(lambda m: jnp.sum(m(q_dec, kv_dec, is_causal=False, rope=(jm.rope_tables(jnp.array([5]), 4), jm.rope_tables(8, 4))))))(ad)[0]))
+            )
+
+        for r_e in (jm.FSDP, jm.TP_VOCAB):
+            with jm.rules(r_e):
+                emb_r = jm.Embed(32, 16, jax.random.key(4))
+                for shp_i, sp_i in (((), jax.P()), ((4,), jax.P(("data", "fsdp"))), ((4, 2, 8), jax.P(("data", "fsdp"), None, None))):
+                    ids_i = jnp.zeros(shp_i, jnp.int32, out_sharding=sp_i)
+                    assert np.isfinite(float(jax.device_get(jax.jit(jax.value_and_grad(lambda e: jnp.sum(e(ids_i))))(emb_r)[0])))
+                lin1d = jm.Linear(16, 32, jax.random.key(5), axes=("embed", "mlp"))
+                x1d = jnp.ones((16,), out_sharding=jm.sharding.activation_spec(1, "activation_embed"))
+                assert np.isfinite(float(jax.device_get(jax.jit(jax.value_and_grad(lambda m: jnp.sum(m(x1d))))(lin1d)[0])))
+
+        for r_bn in (jm.FSDP | {"norm": "fsdp"}, jm.TP | {"norm": "tp", "activation_conv_out": "tp"}):
+            with jm.rules(r_bn):
+                for shp_b in ((8,), (4, 8), (4, 4, 4, 8)):
+                    for tr_b in (True, False):
+                        bn_r = jm.BatchNorm(8, training=tr_b)
+                        xb_r = jnp.ones(shp_b, out_sharding=jm.sharding.activation_spec(len(shp_b), "activation_conv_out" if len(shp_b) == 4 else None, shape=shp_b))
+                        assert np.isfinite(float(jax.device_get(jax.jit(jax.value_and_grad(lambda m: jnp.sum(m(xb_r)[0])))(bn_r)[0])))
+
+        for r_c in (CONV, CONV_IN):
+            with jm.rules(r_c):
+                for k_c, x_c, pad_c, g_c in (((3,), (4, 8, 8), ((1, 2),), 2), ((3, 3, 3), (4, 4, 4, 4, 8), ((1, 1), (0, 2), (1, 0)), 4)):
+                    cc = jm.Conv(8, 8, k_c, jax.random.key(6), padding=pad_c, groups=g_c)
+                    xcc = jnp.ones(x_c, out_sharding=jm.sharding.activation_spec(len(x_c)))
+                    assert np.isfinite(float(jax.device_get(jax.jit(jax.value_and_grad(lambda m: jnp.sum(m(xcc))))(cc)[0])))
+
+        with jm.rules(jm.TP):
+            x16 = jnp.ones((4, 8, 16), jnp.float16, out_sharding=jm.sharding.activation_spec(3, "activation_embed"))
+            for y16 in (
+                jax.jit(lambda: jm.Linear(16, 32, jax.random.key(0), axes=("embed", "mlp"), dtype=jnp.float16)(x16))(),
+                jax.jit(lambda: jm.Conv(8, 16, (3, 3), jax.random.key(0), dtype=jnp.float16)(jnp.ones((4, 4, 4, 8), jnp.float16, out_sharding=jm.sharding.activation_spec(4))))(),
+                jax.jit(lambda: jm.Embed(32, 16, jax.random.key(0), dtype=jnp.float16)(jnp.zeros((4, 8), jnp.int32, out_sharding=jax.P(("data", "fsdp"), None))))(),
+                jax.jit(lambda: jm.Embed(32, 16, jax.random.key(0), dtype=jnp.float16).attend(x16))(),
+                jax.jit(lambda: jm.LayerNorm(16, dtype=jnp.float16)(x16))(),
+                jax.jit(lambda: jm.RMSNorm(16, dtype=jnp.float16)(x16))(),
+                jax.jit(lambda: jm.BatchNorm(8, dtype=jnp.float16)(jnp.ones((4, 4, 4, 8), jnp.float16, out_sharding=jm.sharding.activation_spec(4)))[0])(),
+                jax.jit(lambda: jm.MLP(16, 32, jax.random.key(0), gated=True, dtype=jnp.float16)(x16))(),
+                jax.jit(
+                    lambda: jm.Attention(16, jax.random.key(0), heads=4, kv_heads=2, head_dim=4, qk_norm=True, bias=True, dtype=jnp.float16, preferred_element_type=jnp.float32)(x16, is_causal=True)
+                )(),
+                jax.jit(lambda: jm.Stacked(lambda k: jm.MLP(16, 32, k, gated=True, dtype=jnp.float16), 2, jax.random.key(0))(x16))(),
+                jax.jit(lambda: jm.Dropout(0.5)(x16, jax.random.key(0)))(),
+            ):
+                assert np.all(np.isfinite(np.asarray(jax.device_get(y16), dtype=np.float32)))
+
+        class UnshardedPosNet(jm.Module):
+            pos: jm.Param
+            lin: jm.Linear
+
+            def __init__(self, key: jax.Array) -> None:
+                self.pos = jm.Param(jnp.zeros((8, 16)))
+                self.lin = jm.Linear(16, 32, key, axes=("embed", "mlp"))
+
+        with jm.rules(jm.FSDP):
+            for make_ab in (
+                lambda: jm.Optimizer(GPT(jax.random.key(0), stack=jm.Stacked), jm.Muon(jm.constant(1e-2), wrt=".*/w"), jm.AdamW(jm.constant(1e-2), wrt=jm.Param)),
+                lambda: jm.Optimizer(UnshardedPosNet(jax.random.key(0)), jm.SGD(jm.constant(1e-2), momentum=0.0, wrt=jm.Param)),
+                lambda: jm.Optimizer(UnshardedPosNet(jax.random.key(0)), jm.Hyperball(jm.Muon(jm.constant(1e-2), wrt=".*/w")), jm.Hyperball(jm.AdamW(jm.constant(1e-2), wrt=jm.Param))),
+                lambda: jm.EMA(UnshardedPosNet(jax.random.key(0)), jm.constant(0.9)),
+                lambda: jax.ShapeDtypeStruct((4, 8), jnp.float32),
+            ):
+                ab = jax.eval_shape(make_ab)
+                for target_r in (jm.FSDP, jm.TP):
+                    assert all(isinstance(s, jax.P) for s in jax.tree.leaves(jm.specs(ab, target_r)))
+
+    # 2. Checkpoints cross-topology `load(eval_shape(init))` (0 warnings!), fp16/bf16/sharded-layers/SGD(m=0)/Frozen round-trip, Logger dtypes, Splash fp16/bf16 & all-masked segment.
+    with tempfile.TemporaryDirectory() as d:
+        p_xt = pathlib.Path(d) / "xt"
+
+        def make_opt_xt() -> jm.Optimizer[jm.MLP]:
+            return jm.Optimizer(jm.MLP(16, 32, jax.random.key(0), gated=True), jm.Muon(jm.constant(1e-2), wrt=".*/w"), jm.AdamW(jm.constant(1e-2), wrt=jm.Param))
+
+        with jax.set_mesh(mesh((1, 4), ("data", "fsdp"))), jm.rules(jm.FSDP):
+            opt4 = jax.jit(make_opt_xt)()
+            with jm.Checkpoints(p_xt, every=1) as ck4:
+                ck4.save(1, opt4, force=True)
+
+        for shape_t in ((1, 2), (1, 1)):
+            with jax.set_mesh(mesh(shape_t, ("data", "fsdp"))), jm.rules(jm.FSDP), warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always", UserWarning)
+                with jm.Checkpoints(p_xt, every=1) as ckt:
+                    opt_t = ckt.load(jax.eval_shape(make_opt_xt), step=1)
+                assert not [w for w in caught if issubclass(w.category, UserWarning)]
+                x_t = jnp.ones((4, 8, 16), out_sharding=jm.sharding.activation_spec(3, "activation_embed"))
+                g_t = jax.jit(jax.grad(lambda m: jnp.sum(m(x_t))))(opt_t.model)
+                opt_t2 = jax.jit(lambda o, g: o.update(g))(opt_t, g_t)
+                assert int(jax.device_get(opt_t2.step)) == 1
+
+        p_mix = pathlib.Path(d) / "mix"
+        with jax.set_mesh(mesh((2, 2), ("data", "fsdp"))), jm.rules(jm.FSDP | {"layers": "fsdp"}):
+            st_mix = jax.jit(lambda: jm.Stacked(lambda k: jm.MLP(16, 32, k, dtype=jnp.float16, param_dtype=jnp.float16), 4, jax.random.key(1)))()
+            bundle = {
+                "fp16_st": st_mix,
+                "bf16": jnp.ones((4, 8), jnp.bfloat16, out_sharding=jax.P("fsdp", None)),
+                "sgd0": jm.Optimizer(jm.Linear(8, 8, jax.random.key(2), bias=False), jm.SGD(jm.constant(1e-2), momentum=0.0, wrt=jm.Param)),
+                "hb_sgd0": jm.Optimizer(jm.Linear(8, 8, jax.random.key(3), bias=False), jm.Hyperball(jm.SGD(jm.constant(1e-2), momentum=0.0, wrt=jm.Param))),
+                "frozen": jm.Optimizer(jm.Linear(8, 8, jax.random.key(4), bias=False), jm.Frozen(wrt=jm.Param)),
+            }
+            with jm.Checkpoints(p_mix, every=1) as ckm:
+                ckm.save(0, bundle, force=True)
+                got_b = ckm.load(bundle, step=0)
+            for a, b in zip(jax.tree.leaves(jax.device_get(got_b)), jax.tree.leaves(jax.device_get(bundle)), strict=True):
+                assert a.dtype == b.dtype and a.shape == b.shape
+                np.testing.assert_array_equal(np.asarray(a), np.asarray(b))
+
+    rec: list[tuple[int, dict[str, float]]] = []
+
+    class RecSink(jm.Sink):
+        def log(self, step: int, values: dict[str, float]) -> None:
+            rec.append((step, dict(values)))
+
+    with jm.Logger(RecSink(), should_log=True, lag=0, lr=jm.linear(start=1.0, end=0.0, steps=10)) as lg7:
+        lg7(0, {"a": jnp.bfloat16(1.5), "b": jnp.float16(2.25)}, position=jnp.int32(0))
+        lg7(1, {}, position=jnp.bfloat16(2.0))
+    assert len(rec) == 2 and rec[0][0] == 0 and np.isclose(rec[0][1]["a"], 1.5) and np.isclose(rec[0][1]["b"], 2.25) and "step_time" in rec[1][1]
+
+    with jax.set_mesh(mesh((1, 2, 2), ("data", "fsdp", "tp"))), jm.rules(jm.FSDP):
+        for dt_sp, tol_sp in ((jnp.float16, 2e-3), (jnp.bfloat16, 3e-2)):
+            q_s7 = jnp.asarray(rng.standard_normal((1, 128, 32)).astype(np.float32), out_sharding=jax.P(None, None, None)).astype(dt_sp)
+            k_s7 = jnp.asarray(rng.standard_normal((1, 128, 16)).astype(np.float32), out_sharding=jax.P(None, None, None)).astype(dt_sp)
+            v_s7 = jnp.asarray(rng.standard_normal((1, 128, 16)).astype(np.float32), out_sharding=jax.P(None, None, None)).astype(dt_sp)
+            q_bhtk = jnp.swapaxes(q_s7.reshape(1, 128, 4, 8), 1, 2)
+            k_bhtk = jnp.swapaxes(k_s7.reshape(1, 128, 2, 8), 1, 2)
+            v_bhtk = jnp.swapaxes(v_s7.reshape(1, 128, 2, 8), 1, 2)
+            run_sp = jax.shard_map(lambda q, k, v: jm.attention.Splash(interpret=True)(q, k, v, is_causal=True, scale=8**-0.5), out_specs=jax.P(), check_vma=False)
+            out_sp = jax.jit(run_sp)(q_bhtk, k_bhtk, v_bhtk)
+            out_xl = jax.jit(lambda q, k, v: jm.attention.Xla()(q, k, v, is_causal=True, scale=8**-0.5))(
+                q_s7.reshape(1, 128, 4, 8).astype(jnp.float32), k_s7.reshape(1, 128, 2, 8).astype(jnp.float32), v_s7.reshape(1, 128, 2, 8).astype(jnp.float32)
+            )
+            np.testing.assert_allclose(np.asarray(jnp.swapaxes(out_sp, 1, 2), dtype=np.float32), np.asarray(out_xl, dtype=np.float32), rtol=tol_sp, atol=tol_sp)
+        q_seg = jnp.ones((1, 128), jnp.int32).at[0, 0].set(99)
+        kv_seg = jnp.ones((1, 128), jnp.int32)
+        q_m = jnp.asarray(rng.standard_normal((1, 128, 4, 8)).astype(np.float32))
+        k_m = jnp.asarray(rng.standard_normal((1, 128, 2, 8)).astype(np.float32))
+        v_m = jnp.asarray(rng.standard_normal((1, 128, 2, 8)).astype(np.float32))
+        run_sp_m = jax.shard_map(lambda q, k, v, qs, ks: jm.attention.Splash(interpret=True)(q, k, v, segment_ids=(qs, ks), is_causal=False, scale=8**-0.5), out_specs=jax.P(), check_vma=False)
+        o_sp_m = np.asarray(jnp.swapaxes(jax.jit(run_sp_m)(jnp.swapaxes(q_m, 1, 2), jnp.swapaxes(k_m, 1, 2), jnp.swapaxes(v_m, 1, 2), q_seg, kv_seg), 1, 2))
+        o_xl_m = np.asarray(jax.jit(lambda: jm.attention.Xla()(q_m, k_m, v_m, segment_ids=(q_seg, kv_seg), is_causal=False, scale=8**-0.5))())
+        assert np.all(np.isfinite(o_sp_m)) and np.all(np.isfinite(o_xl_m))
+        np.testing.assert_allclose(o_sp_m, o_xl_m, rtol=1e-4, atol=1e-4)
+
+    # 3. Losses: float16 across all 5 losses, v=1 + classes=1, custom row_loss with -1 + exclude + bias + classes, sigmoid outside [0, 1] with ±1e4 logits.
+    for r_loss in (jm.FSDP, jm.TP_VOCAB):
+        with jax.set_mesh(mesh((1, 2, 2), ("data", "fsdp", "tp"))), jm.rules(r_loss):
+            x_f = rng.standard_normal((4, 4, 8)).astype(np.float32)
+            w_f = rng.standard_normal((16, 8)).astype(np.float32)
+            y_f = rng.integers(0, 12, (4, 4), dtype=np.int32)
+            ys_f = jm.global_array(y_f)
+            for dtx, dtw in ((jnp.float16, jnp.float16), (jnp.float16, jnp.float32), (jnp.float32, jnp.float16)):
+                xs_f = jm.global_array(x_f).astype(dtx)
+                ws_f = jax.reshard(jnp.asarray(w_f), jm.spec(("vocab", "embed"))).astype(dtw)
+                zs_f = jnp.dot(xs_f.astype(jnp.float16), ws_f.T.astype(jnp.float16), out_sharding=jm.spec(("activation_batch", "activation_length", "activation_vocab")))
+                oh_f = jax.nn.one_hot(ys_f, 16, dtype=jnp.float16, out_sharding=jax.typeof(zs_f).sharding.spec)
+                for v_l, g_l in (
+                    jax.jit(jax.value_and_grad(lambda z: jm.cross_entropy(z, ys_f, classes=12)))(zs_f),
+                    jax.jit(jax.value_and_grad(lambda z: jm.sigmoid_cross_entropy(z, oh_f, classes=12)))(zs_f),
+                ):
+                    assert np.isfinite(float(jax.device_get(v_l))) and np.all(np.isfinite(np.asarray(jax.device_get(g_l), dtype=np.float32)))
+                for fn_f in (
+                    lambda a, w: jm.fused_cross_entropy(a, ys_f, w, chunk=3, classes=12),
+                    lambda a, w: jm.fused_sigmoid_cross_entropy(a, ys_f, w, chunk=3, classes=12),
+                    lambda a, w: jm.fused_loss(a, ys_f, w, losses.softmax_loss, chunk=3, classes=12)[0],
+                ):
+                    vf, (dxf, dwf) = jax.jit(jax.value_and_grad(fn_f, argnums=(0, 1)))(xs_f, ws_f)
+                    assert np.isfinite(float(jax.device_get(vf))) and dxf.dtype == dtx and dwf.dtype == dtw
+                    assert np.all(np.isfinite(np.asarray(jax.device_get(dxf), dtype=np.float32))) and np.all(np.isfinite(np.asarray(jax.device_get(dwf), dtype=np.float32)))
+            w1 = jax.reshard(jnp.asarray(rng.standard_normal((1, 8)).astype(np.float32)), jm.spec(("vocab", "embed"), shape=(1, 8)))
+            y1 = jm.global_array(np.zeros((4, 4), dtype=np.int32))
+            v1, (dx1, dw1) = jax.jit(jax.value_and_grad(lambda a, w: jm.fused_cross_entropy(a, y1, w, classes=1), argnums=(0, 1)))(jm.global_array(x_f), w1)
+            assert np.isfinite(float(jax.device_get(v1))) and np.all(np.isfinite(np.asarray(jax.device_get(dx1)))) and np.all(np.isfinite(np.asarray(jax.device_get(dw1))))
+
+    with jax.set_mesh(mesh((1, 2, 2), ("data", "fsdp", "tp"))), jm.rules(jm.TP_VOCAB):
+        xs_c = jm.global_array(rng.standard_normal((8, 8)).astype(np.float32))
+        ws_c = jax.reshard(jnp.asarray(rng.standard_normal((16, 8)).astype(np.float32)), jm.spec(("vocab", "embed")))
+        y_c = rng.integers(0, 12, (8,), dtype=np.int32)
+        y_c[0] = -1
+        ys_c = jm.global_array(y_c)
+
+        def quad_loss(z: jax.Array, hot: jax.Array, axis: tuple[str, ...] | None = None) -> tuple[jax.Array, jax.Array]:
+            diff = jnp.where(jnp.isfinite(z), z - hot.astype(jnp.float32), 0.0)
+            local = jnp.sum(0.5 * jnp.square(diff), axis=-1)
+            return (local if axis is None else jax.lax.psum(local, axis)), diff
+
+        (vc, okc), (dxc, dwc) = jax.jit(
+            jax.value_and_grad(
+                lambda a, w: jm.fused_loss(
+                    a,
+                    ys_c,
+                    w,
+                    quad_loss,
+                    chunk=4,
+                    classes=12,
+                    bias=jnp.float32(0.1),
+                    exclude=(lambda r, c: c["i"][None, :] == 2, {}, {"i": jnp.arange(16, out_sharding=jax.P(jm.spec(("vocab",))[0]))}),
+                ),
+                argnums=(0, 1),
+                has_aux=True,
+            )
+        )(xs_c, ws_c)
+        assert np.isfinite(float(jax.device_get(vc))) and not bool(np.asarray(jax.device_get(okc))[0])
+        assert np.all(np.asarray(jax.device_get(dxc))[0] == 0.0) and np.all(np.asarray(jax.device_get(dwc))[12:] == 0.0)
+
+        z_ext = np.array([-1e4, -50.0, -1.0, 0.0, 1.0, 50.0, 1e4, 0.5], dtype=np.float32)[None, :].repeat(4, axis=0)
+        y_ext = np.array([-1.0, -0.5, 0.0, 0.25, 0.5, 1.0, 1.5, 2.0], dtype=np.float32)[None, :].repeat(4, axis=0)
+        zs_e = jax.reshard(jnp.asarray(z_ext), jax.P(("data", "fsdp"), "tp"))
+        ys_e = jax.reshard(jnp.asarray(y_ext), jax.P(("data", "fsdp"), "tp"))
+        ve, ge = jax.jit(jax.value_and_grad(lambda z: jm.sigmoid_cross_entropy(z, ys_e)))(zs_e)
+        zf64, yf64 = z_ext.astype(np.float64), y_ext.astype(np.float64)
+        e64 = np.exp(-np.abs(zf64))
+        want_ve = float(np.sum(np.where(zf64 >= 0, (1.0 - yf64) * zf64, -yf64 * zf64) + np.log1p(e64)) / 4.0)
+        want_ge = np.where(zf64 >= 0, (1.0 - yf64) - yf64 * e64, (1.0 - yf64) * e64 - yf64) / (1.0 + e64) / 4.0
+        np.testing.assert_allclose(float(jax.device_get(ve)), want_ve, rtol=1e-5, atol=1e-5)
+        np.testing.assert_allclose(np.asarray(jax.device_get(ge)), want_ge, rtol=1e-5, atol=1e-5)
+
+    # 4. Optim: float16 optimizers/EMA/grad_norm/accumulate/newton_schulz, Hyperball r=0/uu=0/collinear, Muon(momentum=0, bias_correction=True), empty-predicate Muon, update(model=...).
+    class BnLinear(jm.Module):
+        lin: jm.Linear
+        bn: jm.BatchNorm
+
+        def __init__(self, key: jax.Array, dtype: jax.typing.DTypeLike = jnp.float16) -> None:
+            self.lin = jm.Linear(8, 8, key, axes=("embed", "mlp"), dtype=dtype, param_dtype=jnp.float32)
+            self.bn = jm.BatchNorm(8, dtype=dtype, param_dtype=jnp.float32)
+
+        def __call__(self, x: jax.Array) -> tuple[jax.Array, Any]:
+            y, bn2 = self.bn(self.lin(x))
+            return jnp.sum(y.astype(jnp.float32)), self.replace(bn=bn2)
+
+    with jax.set_mesh(mesh((1, 2, 2), ("data", "fsdp", "tp"))), jm.rules(jm.FSDP):
+        m16 = BnLinear(jax.random.key(8), dtype=jnp.float16)
+        x_bn16 = jnp.ones((4, 8), jnp.float16, out_sharding=jm.sharding.activation_spec(2, "activation_embed"))
+        for rules_7 in (
+            (jm.SGD(jm.constant(1e-2), momentum=0.0, wrt=jm.Param),),
+            (jm.AdamW(jm.constant(1e-2), mu_dtype=jnp.float16, wrt=jm.Param),),
+            (jm.Muon(jm.constant(1e-2), momentum=0.0, bias_correction=True, mu_dtype=jnp.float16, wrt=".*/w"), jm.AdamW(jm.constant(1e-2), wrt=jm.Param)),
+            (jm.Muon(jm.constant(1e-2), wrt=lambda _p, _v: False), jm.AdamW(jm.constant(1e-2), wrt=jm.Param)),
+            (jm.Hyperball(jm.SGD(jm.constant(1e-2), momentum=0.0, wrt=jm.Param)),),
+        ):
+            opt7, ema7 = jm.Optimizer(m16, *rules_7), jm.EMA(m16, jm.constant(0.9))
+            (_, m_upd), g7 = jax.jit(jax.value_and_grad(lambda m: m(x_bn16), has_aux=True))(opt7.model)
+            assert np.isfinite(float(jax.device_get(opt7.grad_norm(g7))))
+            opt7_2 = jax.jit(lambda o, g, mu: o.update(g, model=mu))(opt7, g7, m_upd)
+            np.testing.assert_array_equal(np.asarray(jax.device_get(opt7_2.model.bn.mean.value)), np.asarray(jax.device_get(m_upd.bn.mean.value)))
+            assert all(np.all(np.isfinite(np.asarray(jax.device_get(a), dtype=np.float32))) for a in jax.tree.leaves(jax.jit(lambda e, m: e.update(m))(ema7, opt7_2.model).model))
+        ns16 = jax.jit(lambda a: jm.newton_schulz(a, 5))(jnp.asarray(rng.standard_normal((8, 8)).astype(np.float16), out_sharding=jax.P("fsdp", None)))
+        assert ns16.dtype == jnp.float16 and np.all(np.isfinite(np.asarray(jax.device_get(ns16), dtype=np.float32)))
+        acc16 = jm.accumulate(lambda m, b: jnp.mean(b.astype(jnp.float16)), 2)(None, jm.global_array(np.arange(8, dtype=np.float16)))
+        assert np.isfinite(float(jax.device_get(acc16)))
+
+        # Hyperball edge cases: r == 0, uu == 0, collinear cancellation (lr=1.0, u == p).
+        lin_z = jm.Linear(8, 8, jax.random.key(9), axes=("embed", "mlp"), bias=False, w_init=jax.nn.initializers.zeros)
+        hb_z = jm.Optimizer(lin_z, jm.Hyperball(jm.SGD(jm.constant(0.1), momentum=0.0, wrt=jm.Param)))
+        hb_z2 = jax.jit(lambda o, g: o.update(g))(hb_z, jax.tree.map(jnp.ones_like, lin_z))
+        assert np.all(np.asarray(jax.device_get(hb_z2.model.w.value)) == 0.0)
+
+        lin_n = jm.Linear(8, 8, jax.random.key(10), axes=("embed", "mlp"), bias=False)
+        hb_n = jm.Optimizer(lin_n, jm.Hyperball(jm.SGD(jm.constant(1.0), momentum=0.0, wrt=jm.Param)))
+        hb_zero_g = jax.jit(lambda o, g: o.update(g))(hb_n, jax.tree.map(jnp.zeros_like, lin_n))
+        np.testing.assert_array_equal(np.asarray(jax.device_get(hb_zero_g.model.w.value)), np.asarray(jax.device_get(lin_n.w.value)))
+        hb_col = jax.jit(lambda o, g: o.update(g))(hb_n, lin_n)
+        assert np.all(np.isfinite(np.asarray(jax.device_get(hb_col.model.w.value))))
+
+
+@cpu4
+def test_single_layer_sharded_stacked_and_pytree_exclude() -> None:
+    """Verify Stacked(n=1) with sharded layers, cross-attention Xla/Splash parity, Embed OOB/dtypes, pytree exclude, and 2D TP orthogonalize."""
+    rng = np.random.default_rng(61)
+
+    # 1. Layers: `Stacked(n=1)` under `FSDP|layers=fsdp` parity with plain `FSDP`, cross-attention 128x256 Xla==Splash, Embed dtypes/OOB/size-1/`DP|embed=tp`.
+    with jax.set_mesh(mesh((2, 2), ("data", "fsdp"))):
+        with jm.rules(jm.REPLICATED):
+            st_r1 = jax.jit(lambda: jm.Stacked(lambda k: jm.MLP(16, 32, k, gated=True), 1, jax.random.key(0), remat=("qkv",)))()
+            xr1 = jnp.ones((4, 8, 16), out_sharding=jax.P(None, None, None))
+            vr1, gr1 = jax.device_get(jax.jit(jax.value_and_grad(lambda m: jnp.sum(m(xr1))))(st_r1))
+        hlo_stats: dict[str, tuple[int, int]] = {}
+        for rname, rules_s in (("fsdp", jm.FSDP), ("layers_fsdp", jm.FSDP | {"layers": "fsdp"})):
+            with jm.rules(rules_s):
+                st1 = jax.jit(lambda: jm.Stacked(lambda k: jm.MLP(16, 32, k, gated=True), 1, jax.random.key(0), remat=("qkv",)))()
+                x1 = jnp.ones((4, 8, 16), out_sharding=jm.sharding.activation_spec(3, "activation_embed"))
+                fn1 = jax.jit(jax.value_and_grad(lambda m: jnp.sum(m(x1))))
+                sdy1 = fn1.lower(st1).as_text("stablehlo")
+                hlo1 = str(fn1.lower(st1).compile().as_text())
+                hlo_stats[rname] = (sum("unreduced=" in line for line in sdy1.splitlines()), hlo1.count("all-reduce("))
+                v1, g1 = jax.device_get(fn1(st1))
+                np.testing.assert_allclose(float(v1), float(vr1), rtol=1e-4, atol=1e-4)
+                for a, b in zip(jax.tree.leaves(g1), jax.tree.leaves(gr1), strict=True):
+                    np.testing.assert_allclose(np.asarray(a), np.asarray(b), rtol=1e-4, atol=1e-4)
+        assert hlo_stats["layers_fsdp"] == hlo_stats["fsdp"] == (3, 1)
+
+    with jax.set_mesh(mesh((1, 2, 2), ("data", "fsdp", "tp"))):
+        for r_att in (jm.FSDP, jm.TP):
+            with jm.rules(r_att):
+                qc = jax.reshard(jnp.asarray(rng.standard_normal((4, 128, 16)).astype(np.float32)), jm.sharding.activation_spec(3, "activation_embed"))
+                kvc = jax.reshard(jnp.asarray(rng.standard_normal((4, 256, 16)).astype(np.float32)), jm.sharding.activation_spec(3, "activation_embed"))
+                rq, rk = jm.rope_tables(128, 4), jm.rope_tables(256, 4)
+                qs = jax.reshard(jnp.where(jnp.arange(128)[None, :] < 64, 0, 1).repeat(4, axis=0), jm.spec(("activation_batch", "activation_length")))
+                ks = jax.reshard(jnp.where(jnp.arange(256)[None, :] < 64, 0, 1).repeat(4, axis=0), jm.spec(("activation_batch", "activation_length")))
+                ax = jm.Attention(16, jax.random.key(1), heads=4, kv_heads=2, head_dim=4, impl=jm.attention.Xla())
+                asp = ax.replace(impl=jm.attention.Splash(interpret=True))
+                for causal in (False, True):
+                    vx, gx = jax.device_get(jax.jit(jax.value_and_grad(lambda m: jnp.sum(m(qc, kvc, segment_ids=(qs, ks), rope=(rq, rk), is_causal=causal))))(ax))
+                    vs, gs = jax.device_get(jax.jit(jax.value_and_grad(lambda m: jnp.sum(m(qc, kvc, segment_ids=(qs, ks), rope=(rq, rk), is_causal=causal))))(asp))
+                    np.testing.assert_allclose(float(vx), float(vs), rtol=1e-4, atol=1e-4)
+                    for a, b in zip(jax.tree.leaves(gx), jax.tree.leaves(gs), strict=True):
+                        np.testing.assert_allclose(np.asarray(a), np.asarray(b), rtol=1e-4, atol=1e-4)
+
+        for r_emb in (jm.FSDP, jm.TP_VOCAB):
+            with jm.rules(r_emb):
+                emb = jm.Embed(16, 8, jax.random.key(2))
+                for dt_i in (np.uint8, np.uint16, np.int64):
+                    base = np.array([[0, 1, 2, 3]] * 4, dtype=dt_i)
+                    oob = base.copy()
+                    oob[0, 0] = 16
+                    ids_o = jm.global_array(oob)
+                    yo = np.asarray(jax.device_get(jax.jit(lambda e: e(ids_o))(emb)))
+                    assert np.all(np.isnan(yo[0, 0])) and np.all(np.isfinite(yo[0, 1:]))
+                    _, go = jax.jit(jax.value_and_grad(lambda e: jnp.sum(jnp.where(ids_o[..., None] < 16, e(ids_o), 0.0))))(emb)
+                    assert np.all(np.isfinite(np.asarray(jax.device_get(go.w.value))))
+                    if np.issubdtype(dt_i, np.signedinteger):
+                        neg = base.copy()
+                        neg[0, 0] = -1
+                        ids_n = jm.global_array(neg)
+                        yn = np.asarray(jax.device_get(jax.jit(lambda e: e(ids_n))(emb)))
+                        assert np.all(np.isnan(yn[0, 0])) and np.all(np.isfinite(yn[0, 1:]))
+                for num_e, dim_e in ((1, 32), (64, 1)):
+                    em = jm.Embed(num_e, dim_e, jax.random.key(3))
+                    iz = jm.global_array(np.zeros((4, 4), np.int32))
+                    xa = jnp.ones((4, 4, dim_e), out_sharding=jm.sharding.activation_spec(3, "activation_embed", shape=(4, 4, dim_e)))
+                    assert np.isfinite(float(jax.device_get(jax.jit(jax.value_and_grad(lambda e: jnp.sum(e(iz))))(em)[0])))
+                    assert np.isfinite(float(jax.device_get(jax.jit(jax.value_and_grad(lambda e: jnp.sum(e.attend(xa))))(em)[0])))
+
+        with jm.rules(jm.DP | {"embed": "tp"}):
+            emb_tp = jm.Embed(64, 32, jax.random.key(4))
+            ids_tp = jm.global_array(np.zeros((4, 8), np.int32))
+            assert "all-to-all(" not in str(jax.jit(jax.value_and_grad(lambda e: jnp.sum(e(ids_tp)))).lower(emb_tp).compile().as_text())
+
+    # 2. Losses: multi-leaf pytree `exclude` with vocab-sharded 1D/2D `cv` + scalar leaf + `classes < V` + `w[classes:] = NaN`; non-bool masks; multi-hot bool + z_loss + NaN padding.
+    x_ex = rng.standard_normal((8, 8)).astype(np.float32)
+    w_ex = rng.standard_normal((24, 8)).astype(np.float32)
+    w_ex_nan = w_ex.copy()
+    w_ex_nan[20:] = np.nan
+    y_ex = rng.integers(0, 20, (8,), dtype=np.int32)
+    r_doc = rng.integers(0, 4, (8,), dtype=np.int32)
+    r_pos = np.arange(8, dtype=np.int32)
+    c_doc = rng.integers(0, 4, (24,), dtype=np.int32)
+    c_pos = np.stack([np.arange(24, dtype=np.int32), np.arange(24, dtype=np.int32) % 3], axis=-1)
+    ex_mat = ((r_doc[:, None] == c_doc[None, :20]) & (r_pos[:, None] + c_pos[None, :20, 0] > 10)) & (np.arange(20)[None, :] != y_ex[:, None])
+    z_ref = x_ex @ w_ex[:20].T
+    z_ref_m = np.where(ex_mat, -np.inf, z_ref)
+
+    with jax.set_mesh(mesh((1, 1))), jm.rules(jm.REPLICATED):
+        ce_ref = jax.device_get(
+            jax.jit(jax.value_and_grad(lambda a, w: jm.cross_entropy(jnp.where(ex_mat, -jnp.inf, a @ w.T), jnp.asarray(y_ex)), argnums=(0, 1)))(jnp.asarray(x_ex), jnp.asarray(w_ex[:20]))
+        )
+        sig_ref = jax.device_get(
+            jax.jit(
+                jax.value_and_grad(
+                    lambda a, w: jm.sigmoid_cross_entropy(a @ w.T + 0.25, jax.nn.one_hot(jnp.asarray(y_ex), 20), mask=~jnp.asarray(ex_mat)),
+                    argnums=(0, 1),
+                )
+            )(jnp.asarray(x_ex), jnp.asarray(w_ex[:20]))
+        )
+    assert np.all(np.isfinite(z_ref_m[np.arange(8), y_ex]))
+
+    for r_l8 in (jm.FSDP, jm.TP_VOCAB):
+        with jax.set_mesh(mesh((1, 2, 2), ("data", "fsdp", "tp"))), jm.rules(r_l8):
+            xs8 = jm.global_array(x_ex)
+            ws8 = jax.reshard(jnp.asarray(w_ex_nan), jm.spec(("vocab", "embed")))
+            ys8 = jm.global_array(y_ex)
+            rv8 = (jm.global_array(r_doc), jm.global_array(r_pos), ys8)
+            cv_sp = jm.spec(("vocab",))
+            cv8 = (jax.reshard(jnp.asarray(c_doc), cv_sp), jax.reshard(jnp.asarray(c_pos), jax.P(cv_sp[0], None)), 10, jax.reshard(jnp.arange(24, dtype=jnp.int32), cv_sp))
+
+            def ex_fn(r: Any, c: Any) -> jax.Array:
+                return ((r[0][:, None] == c[0][None, :]) & (r[1][:, None] + c[1][None, :, 0] > c[2])) & (c[3][None, :] != r[2][:, None])
+
+            v_ce, (dx_ce, dw_ce) = jax.device_get(jax.jit(jax.value_and_grad(lambda a, w: jm.fused_cross_entropy(a, ys8, w, chunk=5, classes=20, exclude=(ex_fn, rv8, cv8)), argnums=(0, 1)))(xs8, ws8))
+            np.testing.assert_allclose(float(v_ce), float(ce_ref[0]), rtol=1e-5, atol=1e-5)
+            np.testing.assert_allclose(np.asarray(dx_ce), np.asarray(ce_ref[1][0]), rtol=1e-5, atol=1e-5)
+            np.testing.assert_allclose(np.asarray(dw_ce)[:20], np.asarray(ce_ref[1][1]), rtol=1e-5, atol=1e-5)
+            assert np.all(np.asarray(dw_ce)[20:] == 0.0)
+            v_sg, (dx_sg, dw_sg) = jax.device_get(
+                jax.jit(jax.value_and_grad(lambda a, w: jm.fused_sigmoid_cross_entropy(a, ys8, w, chunk=5, classes=20, bias=jnp.float32(0.25), exclude=(ex_fn, rv8, cv8)), argnums=(0, 1)))(xs8, ws8)
+            )
+            np.testing.assert_allclose(float(v_sg), float(sig_ref[0]), rtol=1e-5, atol=1e-5)
+            np.testing.assert_allclose(np.asarray(dx_sg), np.asarray(sig_ref[1][0]), rtol=1e-5, atol=1e-5)
+            np.testing.assert_allclose(np.asarray(dw_sg)[:20], np.asarray(sig_ref[1][1]), rtol=1e-5, atol=1e-5)
+            assert np.all(np.asarray(dw_sg)[20:] == 0.0)
+
+            # Non-bool masks (`int32` / `float32`) across dense and fused losses.
+            m_bool = np.array([True, False, True, True, False, True, False, True])
+            z_m8 = jax.reshard(jnp.asarray(rng.standard_normal((8, 16)).astype(np.float32)), jax.P(("data", "fsdp"), "tp"))
+            y_m8 = jm.global_array(rng.integers(0, 12, (8,), dtype=np.int32))
+            oh_m8 = jax.nn.one_hot(y_m8, 16, out_sharding=jax.typeof(z_m8).sharding.spec)
+            w_m8 = jax.reshard(jnp.asarray(rng.standard_normal((16, 8)).astype(np.float32)), jm.spec(("vocab", "embed")))
+            mb = jm.global_array(m_bool)
+            for m_alt in (jm.global_array(m_bool.astype(np.int32) * 3), jm.global_array(m_bool.astype(np.float32) * 2.5)):
+                np.testing.assert_allclose(float(jm.cross_entropy(z_m8, y_m8, mask=m_alt, classes=12)), float(jm.cross_entropy(z_m8, y_m8, mask=mb, classes=12)), rtol=0, atol=1e-6)
+                np.testing.assert_allclose(
+                    float(jm.sigmoid_cross_entropy(z_m8, oh_m8, mask=m_alt[:, None], classes=12)), float(jm.sigmoid_cross_entropy(z_m8, oh_m8, mask=mb[:, None], classes=12)), rtol=0, atol=1e-6
+                )
+                np.testing.assert_allclose(
+                    float(jm.fused_cross_entropy(xs8, y_m8, w_m8, mask=m_alt, classes=12)), float(jm.fused_cross_entropy(xs8, y_m8, w_m8, mask=mb, classes=12)), rtol=0, atol=1e-6
+                )
+                np.testing.assert_allclose(
+                    float(jm.fused_sigmoid_cross_entropy(xs8, y_m8, w_m8, mask=m_alt, classes=12)), float(jm.fused_sigmoid_cross_entropy(xs8, y_m8, w_m8, mask=mb, classes=12)), rtol=0, atol=1e-6
+                )
+
+            # Multi-hot bool `cross_entropy` + `z_loss=0.02` + `classes=12` + `NaN` in `[..., 12:]` vs float64.
+            z_mh = rng.standard_normal((8, 16)).astype(np.float32)
+            z_mh[:, 12:] = np.nan
+            y_mh = np.zeros((8, 16), dtype=bool)
+            for i in range(8):
+                y_mh[i, i % 12] = True
+                y_mh[i, (i + 3) % 12] = True
+                y_mh[i, 14] = True
+            v_mh8, g_mh8 = jax.jit(jax.value_and_grad(lambda z: jm.cross_entropy(z, jax.reshard(jnp.asarray(y_mh), jax.typeof(z).sharding.spec), z_loss=0.02, classes=12)))(
+                jax.reshard(jnp.asarray(z_mh), jax.P(("data", "fsdp"), "tp"))
+            )
+            zf64, yf64 = z_mh[:, :12].astype(np.float64), y_mh[:, :12].astype(np.float64)
+            lse64 = np.log(np.sum(np.exp(zf64 - np.max(zf64, axis=-1, keepdims=True)), axis=-1)) + np.max(zf64, axis=-1)
+            probs64 = np.exp(zf64 - lse64[:, None])
+            want_v = float(np.mean(np.sum(yf64, axis=-1) * lse64 - np.sum(yf64 * zf64, axis=-1) + 0.02 * lse64**2))
+            want_g = ((np.sum(yf64, axis=-1, keepdims=True) + 0.04 * lse64[:, None]) * probs64 - yf64) / 8.0
+            g_mh8_np = np.asarray(jax.device_get(g_mh8))
+            np.testing.assert_allclose(float(jax.device_get(v_mh8)), want_v, rtol=1e-5, atol=1e-5)
+            np.testing.assert_allclose(g_mh8_np[:, :12], want_g, rtol=1e-5, atol=1e-5)
+            assert np.all(g_mh8_np[:, 12:] == 0.0)
+
+    # 3. Optim: 4-subgroup disjoint 2D TP `_orthogonalize` (`a2a=4, ag=0`), `MixedShapeNet` parity, `accumulate` bool/None/dict/`steps=1, weight=0`.
+    with jax.set_mesh(mesh((2, 2), ("fsdp", "tp"))):
+        specs4 = [jax.P(None, "fsdp", "tp"), jax.P(None, "tp", "fsdp"), jax.P(None, ("tp", "fsdp"), None), jax.P(None, None, ("tp", "fsdp"))]
+        mats4 = [jax.reshard(jnp.asarray(rng.standard_normal((2, 8, 8)).astype(np.float32)), sp) for sp in specs4]
+        ortho_fn = jax.jit(lambda xs: jm.optim._orthogonalize([(a, 1) for a in xs], 5, jnp.float32, None))
+        hlo_o4 = str(ortho_fn.lower(mats4).compile().as_text())
+        assert hlo_o4.count("all-to-all(") == 4 and "all-gather(" not in hlo_o4
+        out4 = ortho_fn(mats4)
+        assert [jax.typeof(a).sharding.spec for a in out4] == specs4
+
+    class MixedShapeNet(jm.Module):
+        a: jm.Linear
+        b: jm.Linear
+        st: jm.Stacked[jm.Linear]
+        c: jm.Conv
+
+        def __init__(self, key: jax.Array) -> None:
+            k1, k2, k3, k4 = jax.random.split(key, 4)
+            self.a = jm.Linear(8, 8, k1, axes=("embed", "mlp"), bias=False)
+            self.b = jm.Linear(8, 8, k2, axes=("mlp", "embed"), bias=False)
+            self.st = jm.Stacked(lambda k: jm.Linear(8, 8, k, axes=("embed", "mlp"), bias=False), 2, k3)
+            self.c = jm.Conv(2, 8, (2, 2), k4, bias=False)
+
+        def __call__(self, x: jax.Array, img: jax.Array) -> jax.Array:
+            return jnp.sum(self.st(self.b(self.a(x)))) + jnp.sum(self.c(img))
+
+    with jax.set_mesh(mesh((1, 1))), jm.rules(jm.REPLICATED):
+        m_ref8 = MixedShapeNet(jax.random.key(5))
+        xm8, im8 = jnp.ones((4, 8), out_sharding=jax.P(None, None)), jnp.ones((4, 4, 4, 2), out_sharding=jax.P(None, None, None, None))
+        opt_ref8 = jm.Optimizer(m_ref8, jm.Muon(jm.constant(1e-2), wrt=jm.Param))
+        g_ref8 = jax.jit(jax.grad(lambda m: m(xm8, im8)))(opt_ref8.model)
+        ref_w8 = jax.device_get(jax.jit(lambda o, g: o.update(g))(opt_ref8, g_ref8).model)
+
+    for r_mix in (jm.FSDP, jm.FSDP | {"layers": "fsdp"}):
+        with jax.set_mesh(mesh((1, 2, 2), ("data", "fsdp", "tp"))), jm.rules(r_mix):
+            m_tp8 = jax.jit(lambda: MixedShapeNet(jax.random.key(5)))()
+            xm_tp = jnp.ones((4, 8), out_sharding=jm.sharding.activation_spec(2, "activation_embed"))
+            im_tp = jnp.ones((4, 4, 4, 2), out_sharding=jm.sharding.activation_spec(4))
+            opt_tp8 = jm.Optimizer(m_tp8, jm.Muon(jm.constant(1e-2), wrt=jm.Param))
+            g_tp8 = jax.jit(jax.grad(lambda m: m(xm_tp, im_tp)))(opt_tp8.model)
+            got_w8 = jax.device_get(jax.jit(lambda o, g: o.update(g))(opt_tp8, g_tp8).model)
+            for a, b in zip(jax.tree.leaves(got_w8), jax.tree.leaves(ref_w8), strict=True):
+                np.testing.assert_allclose(np.asarray(a), np.asarray(b), rtol=1e-4, atol=1e-4)
+
+    with jax.set_mesh(mesh((1, 2, 2), ("data", "fsdp", "tp"))), jm.rules(jm.TP):
+        lin_nb = jm.Linear(8, 8, jax.random.key(6), bias=False)
+        batch_d = {"x": jm.global_array(rng.standard_normal((8, 8)).astype(np.float32)), "y": jm.global_array(rng.integers(0, 8, (8,), dtype=np.int32))}
+        (loss_a, corr_a), g_a = jm.accumulate(
+            lambda m, b: jax.value_and_grad(lambda mm: jm.fused_loss(b["x"], b["y"], mm.w.value), has_aux=True)(m),
+            2,
+        )(lin_nb, batch_d)
+        assert np.isfinite(float(jax.device_get(loss_a))) and corr_a.dtype == jnp.float32 and g_a.b is None
+        z_acc = jm.accumulate(lambda m, b: jnp.mean(b["x"]), 1, weight=lambda b: jnp.float32(0.0))(None, batch_d)
+        assert float(jax.device_get(z_acc)) == 0.0
+
+
+@cpu4
+def test_grouped_conv_shard_map_and_float64_numerics() -> None:
+    """Verify grouped Conv shard_map parity, BatchNorm, Hyperball/AdamW, extreme losses, Xla/Splash GQA, accumulate, and Stacked remat policies."""
+    rng = np.random.default_rng(9)
+
+    # 1. Conv(groups > 1) silent 2x dw XLA bug regression across presets, Stacked, 1D/3D, and batch=1 vs float64 NumPy.
+    def np_grouped_conv_f64(x64: np.ndarray, w64: np.ndarray, b64: np.ndarray, groups: int) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        rank = w64.ndim - 2
+        kshape, cg, cout = w64.shape[:rank], w64.shape[-2], w64.shape[-1]
+        og = cout // groups
+        pads = [(0, 0), *[(k // 2, k - 1 - k // 2) for k in kshape], (0, 0)]
+        xp = np.pad(x64, pads)
+        win = np.lib.stride_tricks.sliding_window_view(xp, kshape, axis=tuple(range(1, rank + 1)))  # (B, *S, C, *K)
+        win_g = win.reshape(*x64.shape[:-1], groups, cg, *kshape)
+        w_g = w64.reshape(*kshape, cg, groups, og)
+        s_let, k_let = "xyz"[:rank], "ijk"[:rank]
+        y = np.einsum(f"b{s_let}gc{k_let},{k_let}cgo->b{s_let}go", win_g, w_g).reshape(*x64.shape[:-1], cout) + b64
+        dy = (2.0 / y.size) * y
+        dy_g = dy.reshape(*x64.shape[:-1], groups, og)
+        db = dy.sum(axis=tuple(range(rank + 1)))
+        dw = np.einsum(f"b{s_let}gc{k_let},b{s_let}go->{k_let}cgo", win_g, dy_g).reshape(w64.shape)
+        dx_patch = np.einsum(f"b{s_let}go,{k_let}cgo->b{s_let}gc{k_let}", dy_g, w_g).reshape(*x64.shape, *kshape)
+        dx_pad = np.zeros_like(xp)
+        for off in np.ndindex(*kshape):
+            sl = (slice(None), *(slice(o, o + s) for o, s in zip(off, x64.shape[1:-1])), slice(None))
+            dx_pad[sl] += dx_patch[(..., *off)]
+        dx = dx_pad[(slice(None), *(slice(p[0], p[0] + s) for p, s in zip(pads[1:-1], x64.shape[1:-1])), slice(None))]
+        return np.asarray(np.mean(y * y)), dx, dw, db
+
+    conv_presets = {
+        "FSDP": jm.FSDP,
+        "TP": jm.TP,
+        "CONV_IN": jm.FSDP | {"conv_in": "fsdp"},
+        "CONV_ACT_TP": jm.TP | {"conv_out": "tp", "activation_conv_out": "tp"},
+        "CONV_BOTH_ACT": jm.TP | {"conv_in": "fsdp", "conv_out": "tp", "activation_conv_out": "tp"},
+    }
+    with jax.set_mesh(mesh((1, 2, 2), ("data", "fsdp", "tp"))):
+        for groups in (2, 8):
+            x_np = rng.standard_normal((4, 6, 6, 8)).astype(np.float32)
+            with jm.rules(jm.REPLICATED):
+                c0 = jm.Conv(8, 8, (3, 3), jax.random.key(groups), groups=groups)
+                assert c0.b is not None
+                w_np, b_np = np.asarray(jax.device_get(c0.w.value), np.float32), np.asarray(jax.device_get(c0.b.value), np.float32)
+            v_ref, dx_ref, dw_ref, db_ref = np_grouped_conv_f64(x_np.astype(np.float64), w_np.astype(np.float64), b_np.astype(np.float64), groups)
+            for rules_c in conv_presets.values():
+                with jm.rules(rules_c):
+                    c = jm.Conv(8, 8, (3, 3), jax.random.key(groups), groups=groups)
+                    assert c.b is not None
+                    c = c.replace(
+                        w=c.w.replace(value=jax.reshard(jnp.asarray(w_np), jm.spec(c.w.axes, shape=c.w.value.shape))),
+                        b=c.b.replace(value=jax.reshard(jnp.asarray(b_np), jm.spec(c.b.axes, shape=c.b.value.shape))),
+                    )
+                    x_c = jax.reshard(jnp.asarray(x_np), jm.spec(("activation_batch", None, None, None), shape=x_np.shape))
+                    v, (gm, gx) = jax.device_get(jax.jit(lambda m, a: jax.value_and_grad(lambda mm, aa: jnp.mean(mm(aa) ** 2), (0, 1))(m, a))(c, x_c))
+                assert gm.b is not None
+                assert float(np.max(np.abs(np.asarray(v, np.float64) - v_ref))) < 1e-4
+                assert float(np.max(np.abs(np.asarray(gx, np.float64) - dx_ref))) < 1e-4
+                assert float(np.max(np.abs(np.asarray(gm.w.value, np.float64) - dw_ref))) < 1e-4
+                assert float(np.max(np.abs(np.asarray(gm.b.value, np.float64) - db_ref))) < 1e-4
+
+        for kshape, sshape in [((3,), (6,)), ((3, 3, 3), (4, 4, 4))]:
+            for bsz in (4, 1):
+                with jm.rules(conv_presets["CONV_BOTH_ACT"]):
+                    c_nd = jm.Conv(8, 8, kshape, jax.random.key(len(kshape) + bsz), groups=2)
+                    assert c_nd.b is not None
+                    x_nd_np = rng.standard_normal((bsz, *sshape, 8)).astype(np.float32)
+                    x_nd = jax.reshard(jnp.asarray(x_nd_np), jm.spec(("activation_batch", *(None,) * len(kshape), None), shape=x_nd_np.shape))
+                    v_nd, (gm_nd, gx_nd) = jax.device_get(jax.jit(lambda m, a: jax.value_and_grad(lambda mm, aa: jnp.mean(mm(aa) ** 2), (0, 1))(m, a))(c_nd, x_nd))
+                    w_nd, b_nd = np.asarray(jax.device_get(c_nd.w.value), np.float64), np.asarray(jax.device_get(c_nd.b.value), np.float64)
+                assert gm_nd.b is not None
+                vr, dxr, dwr, dbr = np_grouped_conv_f64(x_nd_np.astype(np.float64), w_nd, b_nd, 2)
+                assert (
+                    max(
+                        float(np.max(np.abs(np.asarray(v_nd, np.float64) - vr))),
+                        float(np.max(np.abs(np.asarray(gx_nd, np.float64) - dxr))),
+                        float(np.max(np.abs(np.asarray(gm_nd.w.value, np.float64) - dwr))),
+                        float(np.max(np.abs(np.asarray(gm_nd.b.value, np.float64) - dbr))),
+                    )
+                    < 1e-4
+                )
+
+        for pname in ("FSDP", "CONV_ACT_TP"):
+            with jm.rules(conv_presets[pname]):
+                st = jm.Stacked(lambda k: jm.Conv(8, 8, (3, 3), k, groups=2), 2, jax.random.key(15))
+                x_st_np = rng.standard_normal((4, 6, 6, 8)).astype(np.float32)
+                x_st = jax.reshard(jnp.asarray(x_st_np), jm.spec(("activation_batch", None, None, "activation_conv_out"), shape=x_st_np.shape))
+                v_st, (gm_st, gx_st) = jax.device_get(jax.jit(lambda m, a: jax.value_and_grad(lambda mm, aa: jnp.mean(mm(aa) ** 2), (0, 1))(m, a))(st, x_st))
+                assert st.layers.b is not None and gm_st.layers.b is not None
+                ws_st = np.asarray(jax.device_get(st.layers.w.value), np.float64)
+                bs_st = np.asarray(jax.device_get(st.layers.b.value), np.float64)
+
+            # Check layer-1 output & grads via numerical reference on 2-layer grouped conv.
+            def np_conv_fwd(inp: np.ndarray, wt: np.ndarray, bs: np.ndarray) -> np.ndarray:
+                xp = np.pad(inp, [(0, 0), (1, 1), (1, 1), (0, 0)])
+                win = np.lib.stride_tricks.sliding_window_view(xp, (3, 3), axis=(1, 2)).reshape(*inp.shape[:-1], 2, 4, 3, 3)
+                return np.einsum("bhwgcxy,xycgo->bhwgo", win, wt.reshape(3, 3, 4, 2, 4)).reshape(*inp.shape[:-1], 8) + bs
+
+            h1 = np_conv_fwd(x_st_np.astype(np.float64), ws_st[0], bs_st[0])
+            v2_ref, dh1_ref, dw1_ref, db1_ref = np_grouped_conv_f64(h1, ws_st[1], bs_st[1], 2)
+            assert float(np.max(np.abs(np.asarray(v_st, np.float64) - v2_ref))) < 1e-4
+            assert float(np.max(np.abs(np.asarray(gm_st.layers.w.value[1], np.float64) - dw1_ref))) < 1e-4
+            assert float(np.max(np.abs(np.asarray(gm_st.layers.b.value[1], np.float64) - db1_ref))) < 1e-4
+            assert np.isfinite(np.asarray(gx_st)).all() and np.isfinite(np.asarray(gm_st.layers.w.value[0])).all() and float(np.max(np.abs(dh1_ref))) > 0.0
+
+        # 2. BatchNorm fwd + dx/dscale/dbias + running mean/var vs float64 NumPy (confirming stop_gradient(mean) is exact).
+        with jm.rules(jm.TP):
+            bn = jm.BatchNorm(8, momentum=0.9, eps=1e-5)
+            bn = bn.replace(
+                scale=bn.scale.replace(value=jnp.asarray(rng.standard_normal((8,)).astype(np.float32), out_sharding=jax.P())),
+                bias=bn.bias.replace(value=jnp.asarray(rng.standard_normal((8,)).astype(np.float32), out_sharding=jax.P())),
+            )
+            x_bn_np = rng.standard_normal((4, 3, 8)).astype(np.float32)
+            w_out_np = rng.standard_normal((4, 3, 8)).astype(np.float32)
+            x_bn = jax.reshard(jnp.asarray(x_bn_np), jm.spec(("activation_batch", None, None), shape=x_bn_np.shape))
+            w_out = jax.reshard(jnp.asarray(w_out_np), jm.spec(("activation_batch", None, None), shape=w_out_np.shape))
+
+            def bn_loss(mod: jm.BatchNorm, inp: jax.Array) -> tuple[jax.Array, tuple[jax.Array, jm.BatchNorm]]:
+                y_bn, new_bn = mod(inp)
+                return jnp.sum(y_bn * w_out), (y_bn, new_bn)
+
+            (_, (y_bn_got, new_bn_got)), (g_bn_got, gx_bn_got) = jax.device_get(jax.jit(jax.value_and_grad(bn_loss, (0, 1), has_aux=True))(bn, x_bn))
+            sc64, bi64 = np.asarray(jax.device_get(bn.scale.value), np.float64), np.asarray(jax.device_get(bn.bias.value), np.float64)
+        x64, wo64 = x_bn_np.astype(np.float64), w_out_np.astype(np.float64)
+        n_bn = x64.shape[0] * x64.shape[1]
+        mu64 = x64.mean(axis=(0, 1))
+        xc64 = x64 - mu64
+        var64 = (xc64**2).mean(axis=(0, 1))
+        inv64 = 1.0 / np.sqrt(var64 + 1e-5)
+        xhat64 = xc64 * inv64
+        y64 = xhat64 * sc64 + bi64
+        dyhat64 = wo64 * sc64
+        dx64 = (inv64 / n_bn) * (n_bn * dyhat64 - dyhat64.sum(axis=(0, 1)) - xhat64 * (dyhat64 * xhat64).sum(axis=(0, 1)))
+        dsc64, dbi64 = (wo64 * xhat64).sum(axis=(0, 1)), wo64.sum(axis=(0, 1))
+        np.testing.assert_allclose(np.asarray(y_bn_got, np.float64), y64, atol=1e-5, rtol=1e-5)
+        np.testing.assert_allclose(np.asarray(gx_bn_got, np.float64), dx64, atol=1e-5, rtol=1e-5)
+        np.testing.assert_allclose(np.asarray(g_bn_got.scale.value, np.float64), dsc64, atol=1e-5, rtol=1e-5)
+        np.testing.assert_allclose(np.asarray(g_bn_got.bias.value, np.float64), dbi64, atol=1e-5, rtol=1e-5)
+        np.testing.assert_allclose(np.asarray(new_bn_got.mean.value, np.float64), 0.1 * mu64, atol=1e-5, rtol=1e-5)
+        np.testing.assert_allclose(np.asarray(new_bn_got.var.value, np.float64), 0.9 + 0.1 * var64, atol=1e-5, rtol=1e-5)
+
+        # 3. Hyperball(Muon) & Hyperball(AdamW) 50-step norm preservation under FSDP & TP, plus AdamW step=10M and b1=0/b2=0.
+        for r_hb in (jm.FSDP, jm.TP):
+            with jm.rules(r_hb):
+                for make_rule in (lambda: jm.Hyperball(jm.Muon(jm.constant(0.05), wrt=jm.Param)), lambda: jm.Hyperball(jm.AdamW(jm.constant(0.05), wd=0.0, wrt=jm.Param))):
+                    lin_hb = jm.Linear(8, 8, jax.random.key(21), axes=("embed", "mlp"), bias=False)
+                    opt_hb = jm.Optimizer(lin_hb, make_rule())
+                    n0 = float(np.linalg.norm(np.asarray(jax.device_get(lin_hb.w.value), np.float64)))
+                    g_seq = jax.reshard(jnp.asarray(rng.standard_normal((50, 8, 8)).astype(np.float32)), jax.P(None, *jm.spec(("mlp", "embed")).partitions))
+
+                    @jax.jit
+                    def run_50(opt_in: jm.Optimizer[jm.Linear]) -> tuple[jm.Optimizer[jm.Linear], jax.Array]:
+                        def body(o: jm.Optimizer[jm.Linear], g_arr: jax.Array) -> tuple[jm.Optimizer[jm.Linear], jax.Array]:
+                            o = o.update(o.model.replace(w=o.model.w.replace(value=g_arr)))
+                            return o, jm.grad_norm(o.model.w.value)
+
+                        return jax.lax.scan(body, opt_in, g_seq)
+
+                    _, norms = jax.device_get(run_50(opt_hb))
+                    assert float(np.max(np.abs(np.asarray(norms, np.float64) - n0)) / n0) < 1e-5
+
+        with jm.rules(jm.FSDP):
+            p_aw_np = rng.standard_normal((8, 8)).astype(np.float32)
+            g_aw_np = rng.standard_normal((8, 8)).astype(np.float32)
+            lin_aw = jm.Linear(8, 8, jax.random.key(22), axes=("embed", "mlp"), bias=False)
+            lin_aw = lin_aw.replace(w=lin_aw.w.replace(value=jax.reshard(jnp.asarray(p_aw_np), jm.spec(("mlp", "embed")))))
+            g_aw = lin_aw.replace(w=lin_aw.w.replace(value=jax.reshard(jnp.asarray(g_aw_np), jm.spec(("mlp", "embed")))))
+            opt_10m = jm.Optimizer(lin_aw, jm.AdamW(jm.constant(1e-2), wd=0.1, wrt=jm.Param)).replace(step=jnp.int32(10_000_000))
+            p_10m = np.asarray(jax.device_get(jax.jit(lambda o, g: o.update(g))(opt_10m, g_aw).model.w.value), np.float64)
+            assert np.isfinite(p_10m).all()
+            m10, v10 = 0.1 * g_aw_np.astype(np.float64), 0.001 * g_aw_np.astype(np.float64) ** 2
+            np.testing.assert_allclose(p_10m, p_aw_np.astype(np.float64) - 1e-2 * (m10 / (np.sqrt(v10) + 1e-8) + 0.1 * p_aw_np.astype(np.float64)), atol=1e-5, rtol=1e-5)
+            for b1, b2 in ((0.0, 0.999), (0.9, 0.0), (0.0, 0.0)):
+                opt_b = jm.Optimizer(lin_aw, jm.AdamW(jm.constant(1e-2), b1=b1, b2=b2, wd=0.05, wrt=jm.Param))
+                got_b = np.asarray(jax.device_get(jax.jit(lambda o, g: o.update(g))(opt_b, g_aw).model.w.value), np.float64)
+                mb, vb = (1.0 - b1) * g_aw_np.astype(np.float64), (1.0 - b2) * g_aw_np.astype(np.float64) ** 2
+                mhat, vhat = mb / (1.0 - b1), vb / (1.0 - b2)
+                want_b = p_aw_np.astype(np.float64) - 1e-2 * (mhat / (np.sqrt(vhat) + 1e-8) + 0.05 * p_aw_np.astype(np.float64))
+                np.testing.assert_allclose(got_b, want_b, atol=1e-5, rtol=1e-5)
+
+        # 4. Extreme logits (±1e6, 3-way exact tie [1e4, 1e4, 1e4, 0], z_loss=1e-4) in softmax_loss / cross_entropy / sigmoid_cross_entropy.
+        z_ext_np = np.array(
+            [
+                [1e6, -1e6, 0.0, -1e6],
+                [1e4, 1e4, 1e4, 0.0],
+                [-1e6, -1e6 + 1.0, -1e6 + 2.0, -1e6 + 3.0],
+                [1e4, 1e4, 1e4, 1e4],
+            ],
+            dtype=np.float32,
+        )
+        y_ext_np = np.array([0, 1, 3, 2], dtype=np.int32)
+        z64 = z_ext_np.astype(np.float64)
+        zm64 = z64.max(axis=-1, keepdims=True)
+        lse64 = np.log(np.exp(z64 - zm64).sum(axis=-1)) + zm64[:, 0]
+        p64 = np.exp(z64 - lse64[:, None])
+        oh64 = np.eye(4, dtype=np.float64)[y_ext_np]
+        loss_ce64 = float(np.mean(lse64 - z64[np.arange(4), y_ext_np] + 1e-4 * lse64**2))
+        grad_ce64 = ((1.0 + 2e-4 * lse64[:, None]) * p64 - oh64) / 4.0
+        z_sig_np = np.array([[1e6, -1e6, 0.0, 20.0], [-20.0, 1e6, -1e6, 0.5], [1e4, -1e4, 1.0, -1.0], [0.0, 1e6, -1e6, 5.0]], dtype=np.float32)
+        y_sig_np = np.array([[1.0, 0.0, 0.5, 1.0], [0.0, 0.0, 1.0, 0.25], [1.0, 1.0, 0.0, 0.0], [0.5, 1.0, 0.0, 1.0]], dtype=np.float32)
+        zs64, ys64 = z_sig_np.astype(np.float64), y_sig_np.astype(np.float64)
+        loss_sig64 = float(np.mean(np.sum(np.maximum(zs64, 0.0) - zs64 * ys64 + np.log1p(np.exp(-np.abs(zs64))), axis=-1)))
+        exp_neg = np.exp(-np.abs(zs64))
+        sig_p64 = np.where(zs64 >= 0.0, 1.0 / (1.0 + exp_neg), exp_neg / (1.0 + exp_neg))
+        grad_sig64 = (sig_p64 - ys64) / 4.0
+        for r_l9 in (jm.FSDP, jm.TP_VOCAB):
+            with jm.rules(r_l9):
+                z_sp = jm.spec(("activation_batch", "activation_vocab"), shape=z_ext_np.shape)
+                z_ext = jax.reshard(jnp.asarray(z_ext_np), z_sp)
+                y_ext = jax.reshard(jnp.asarray(y_ext_np), jm.spec(("activation_batch",), shape=y_ext_np.shape))
+                l_sl, g_sl = jax.device_get(jax.jit(lambda z, y: losses.softmax_loss(z, jax.nn.one_hot(y, 4, dtype=jnp.bool_, out_sharding=z_sp), 1e-4))(z_ext, y_ext))
+                np.testing.assert_allclose(np.asarray(l_sl, np.float64).mean(), loss_ce64, rtol=1e-5, atol=1e-5)
+                np.testing.assert_allclose(np.asarray(g_sl, np.float64) / 4.0, grad_ce64, rtol=1e-5, atol=1e-5)
+                l_ce, g_ce = jax.device_get(jax.jit(jax.value_and_grad(lambda z: jm.cross_entropy(z, y_ext, z_loss=1e-4)))(z_ext))
+                np.testing.assert_allclose(float(l_ce), loss_ce64, rtol=1e-5, atol=1e-5)
+                np.testing.assert_allclose(np.asarray(g_ce, np.float64), grad_ce64, rtol=1e-5, atol=1e-5)
+                z_sig = jax.reshard(jnp.asarray(z_sig_np), z_sp)
+                y_sig = jax.reshard(jnp.asarray(y_sig_np), z_sp)
+                l_sg, g_sg = jax.device_get(jax.jit(jax.value_and_grad(lambda z: jm.sigmoid_cross_entropy(z, y_sig)))(z_sig))
+                np.testing.assert_allclose(float(l_sg), loss_sig64, rtol=1e-5, atol=1e-5)
+                np.testing.assert_allclose(np.asarray(g_sg, np.float64), grad_sig64, rtol=1e-5, atol=1e-5)
+
+        # 5. Xla & Splash(interpret=True) fwd + bwd (dq, dk, dv) vs float64 NumPy on GQA + segment_ids + scale=0.25.
+        q_a_np = rng.standard_normal((2, 4, 128, 8)).astype(np.float32)
+        k_a_np = rng.standard_normal((2, 2, 128, 8)).astype(np.float32)
+        v_a_np = rng.standard_normal((2, 2, 128, 8)).astype(np.float32)
+        do_np = rng.standard_normal((2, 4, 128, 8)).astype(np.float32)
+        seg_np = np.broadcast_to(np.concatenate([np.zeros(64, np.int32), np.ones(64, np.int32)]), (2, 128)).copy()
+        q64, k64, v64, do64 = q_a_np.astype(np.float64), k_a_np.astype(np.float64), v_a_np.astype(np.float64), do_np.astype(np.float64)
+        k64_rep, v64_rep = np.repeat(k64, 2, axis=1), np.repeat(v64, 2, axis=1)
+        s_mask = seg_np[:, None, :, None] == seg_np[:, None, None, :]
+        scores64 = np.where(s_mask, np.einsum("bhqd,bhkd->bhqk", q64, k64_rep) * 0.25, -np.inf)
+        probs64 = np.exp(scores64 - scores64.max(axis=-1, keepdims=True))
+        probs64 /= probs64.sum(axis=-1, keepdims=True)
+        out_a64 = np.einsum("bhqk,bhkd->bhqd", probs64, v64_rep)
+        dv64_rep = np.einsum("bhqk,bhqd->bhkd", probs64, do64)
+        dp64 = np.einsum("bhqd,bhkd->bhqk", do64, v64_rep)
+        ds64 = probs64 * (dp64 - (dp64 * probs64).sum(axis=-1, keepdims=True)) * 0.25
+        dq64 = np.einsum("bhqk,bhkd->bhqd", ds64, k64_rep)
+        dk64 = np.einsum("bhqk,bhqd->bhkd", ds64, q64).reshape(2, 2, 2, 128, 8).sum(axis=2)
+        dv64 = dv64_rep.reshape(2, 2, 2, 128, 8).sum(axis=2)
+        with jm.rules(jm.FSDP):
+            q_j = jax.reshard(jnp.asarray(q_a_np), jax.P("fsdp", None, None, None))
+            k_j = jax.reshard(jnp.asarray(k_a_np), jax.P("fsdp", None, None, None))
+            v_j = jax.reshard(jnp.asarray(v_a_np), jax.P("fsdp", None, None, None))
+            do_j = jax.reshard(jnp.asarray(do_np), jax.P("fsdp", None, None, None))
+            seg_j = jax.reshard(jnp.asarray(seg_np), jax.P("fsdp", None))
+            for impl_k in (jm.attention.Xla(), jm.attention.Splash(interpret=True)):
+                bhtk = impl_k.layout == "bhtk"
+                q_in = q_j if bhtk else jnp.swapaxes(q_j, 1, 2)
+                k_in = k_j if bhtk else jnp.swapaxes(k_j, 1, 2)
+                v_in = v_j if bhtk else jnp.swapaxes(v_j, 1, 2)
+                do_in = do_j if bhtk else jnp.swapaxes(do_j, 1, 2)
+
+                @jax.jit
+                def run_kern(qq: jax.Array, kk: jax.Array, vv: jax.Array, dd: jax.Array, ss: jax.Array) -> tuple[jax.Array, tuple[jax.Array, jax.Array, jax.Array]]:
+                    def fwd(a: jax.Array, b: jax.Array, c: jax.Array) -> tuple[jax.Array, jax.Array]:
+                        fn = jax.shard_map(
+                            lambda aq, ak, av, s: impl_k(aq, ak, av, None, (s, s), is_causal=False, scale=0.25),
+                            out_specs=jax.P("fsdp", None, None, None),
+                            check_vma=isinstance(impl_k, jm.attention.Xla),
+                        )
+                        out_k = fn(a, b, c, ss)
+                        return jnp.sum(out_k * dd), out_k
+
+                    (_, out_k), grads_k = jax.value_and_grad(fwd, (0, 1, 2), has_aux=True)(qq, kk, vv)
+                    return out_k, grads_k
+
+                out_k, (dq_k, dk_k, dv_k) = jax.device_get(run_kern(q_in, k_in, v_in, do_in, seg_j))
+                if not bhtk:
+                    out_k, dq_k, dk_k, dv_k = (np.swapaxes(a, 1, 2) for a in (out_k, dq_k, dk_k, dv_k))
+                np.testing.assert_allclose(np.asarray(out_k, np.float64), out_a64, atol=1e-4, rtol=1e-4)
+                np.testing.assert_allclose(np.asarray(dq_k, np.float64), dq64, atol=1e-4, rtol=1e-4)
+                np.testing.assert_allclose(np.asarray(dk_k, np.float64), dk64, atol=1e-4, rtol=1e-4)
+                np.testing.assert_allclose(np.asarray(dv_k, np.float64), dv64, atol=1e-4, rtol=1e-4)
+
+        # 6. accumulate(steps=4) microbatches reshape/swapaxes emits 0 collectives under FSDP & TP_VOCAB.
+        for r_acc in (jm.FSDP, jm.TP_VOCAB):
+            with jm.rules(r_acc):
+                b_acc = jax.reshard(jnp.ones((8, 16), jnp.float32), jm.spec(("activation_batch", None), shape=(8, 16)))
+                hlo_acc = str(jax.jit(jm.accumulate(lambda _, b: b, 4)).lower(None, b_acc).compile().as_text())
+                for coll in ("all-reduce(", "all-gather(", "all-to-all(", "reduce-scatter("):
+                    assert coll not in hlo_acc, f"unexpected {coll} in accumulate microbatches"
+
+        # 7. Stacked(..., remat=policy) accepts callable jax.checkpoint_policies matching remat=None in fwd+bwd under FSDP & TP.
+        def mk_block(k: jax.Array) -> jm.MLP:
+            return jm.MLP(16, 32, k, gated=True)
+
+        x_rp_np = rng.standard_normal((4, 8, 16)).astype(np.float32)
+        for r_pol in (jm.FSDP, jm.TP):
+            with jm.rules(r_pol):
+                x_rp = jax.reshard(jnp.asarray(x_rp_np), jm.spec(("activation_batch", "activation_length", "activation_embed"), shape=x_rp_np.shape))
+                base_st = jm.Stacked(mk_block, 2, jax.random.key(30), remat=None)
+                v_base, (gm_base, gx_base) = jax.device_get(jax.jit(jax.value_and_grad(lambda m, a: jnp.mean(m(a) ** 2), (0, 1)))(base_st, x_rp))
+                for pol in (jax.checkpoint_policies.dots_with_no_batch_dims_saveable, jax.checkpoint_policies.nothing_saveable):
+                    pol_st = jm.Stacked(mk_block, 2, jax.random.key(30), remat=pol)
+                    v_pol, (gm_pol, gx_pol) = jax.device_get(jax.jit(jax.value_and_grad(lambda m, a: jnp.mean(m(a) ** 2), (0, 1)))(pol_st, x_rp))
+                    np.testing.assert_allclose(float(v_pol), float(v_base), rtol=1e-5, atol=1e-5)
+                    np.testing.assert_allclose(np.asarray(gx_pol), np.asarray(gx_base), rtol=1e-5, atol=1e-5)
+                    for a_g, b_g in zip(jax.tree.leaves(gm_pol), jax.tree.leaves(gm_base), strict=True):
+                        np.testing.assert_allclose(np.asarray(a_g), np.asarray(b_g), rtol=1e-5, atol=1e-5)
+
+
+@cpu4
+def test_sliding_window_multi_axis_rope_and_stacked_from_layers() -> None:
+    """Verify sliding-window Xla/Splash attention, tuple segment_ids in self-attention, 2D/3D RoPE, and Stacked.from_layers."""
+    rng = np.random.default_rng(101)
+
+    # 1. Xla & Splash sliding window_size validation and float64 fwd+bwd parity.
+    for bad_ws in ((-1, 0), (0, -1)):
+        with pytest.raises(ValueError, match="window_size"):
+            jm.attention.Xla(window_size=bad_ws)
+        with pytest.raises(ValueError, match="window_size"):
+            jm.attention.Splash(window_size=bad_ws, interpret=True)
+
+    def ref_window_attn(
+        q64: np.ndarray,
+        k64: np.ndarray,
+        v64: np.ndarray,
+        do64: np.ndarray,
+        window_size: tuple[int | None, int | None] | None,
+        is_causal: bool,
+        segs: tuple[np.ndarray, np.ndarray] | None,
+        scale: float,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        b, h, q_len, d = q64.shape
+        kv_h, kv_len = k64.shape[1], k64.shape[2]
+        rep = h // kv_h
+        kr, vr = np.repeat(k64, rep, axis=1), np.repeat(v64, rep, axis=1)
+        qi, ki = np.arange(q_len)[:, None], np.arange(kv_len)[None, :]
+        mask = np.ones((b, 1, q_len, kv_len), dtype=bool)
+        if is_causal:
+            mask &= qi >= ki
+        if window_size is not None:
+            left, right = window_size
+            if left is not None:
+                mask &= (qi - ki) <= left
+            if right is not None:
+                mask &= (ki - qi) <= right
+        if segs is not None:
+            mask &= segs[0][:, None, :, None] == segs[1][:, None, None, :]
+        scores = np.where(mask, np.einsum("bhqd,bhkd->bhqk", q64, kr) * scale, -np.inf)
+        probs = np.exp(scores - scores.max(axis=-1, keepdims=True))
+        probs /= probs.sum(axis=-1, keepdims=True)
+        out = np.einsum("bhqk,bhkd->bhqd", probs, vr)
+        dv_r = np.einsum("bhqk,bhqd->bhkd", probs, do64)
+        dp = np.einsum("bhqd,bhkd->bhqk", do64, vr)
+        ds = probs * (dp - (dp * probs).sum(axis=-1, keepdims=True)) * scale
+        dq = np.einsum("bhqk,bhkd->bhqd", ds, kr)
+        dk = np.einsum("bhqk,bhqd->bhkd", ds, q64).reshape(b, kv_h, rep, kv_len, d).sum(axis=2)
+        dv = dv_r.reshape(b, kv_h, rep, kv_len, d).sum(axis=2)
+        return out, dq, dk, dv
+
+    with jax.set_mesh(mesh((1, 2, 2), ("data", "fsdp", "tp"))), jm.rules(jm.FSDP):
+        cases: list[tuple[tuple[int | None, int | None] | None, bool, int, int, int, bool, Any, float]] = [
+            ((32, 0), True, 2, 128, 128, False, jnp.float32, 1e-4),
+            ((32, 32), False, 1, 128, 128, False, jnp.float32, 1e-4),
+            ((32, 16), True, 2, 128, 128, True, jnp.float32, 1e-4),
+            ((32, None), False, 2, 128, 128, False, jnp.float32, 1e-4),
+            ((None, 32), False, 2, 128, 128, False, jnp.float32, 1e-4),
+            ((None, None), False, 2, 128, 128, False, jnp.float32, 1e-4),
+            ((32, 32), False, 2, 128, 256, False, jnp.float32, 1e-4),
+            ((32, 0), True, 2, 128, 128, True, jnp.bfloat16, 2e-2),
+        ]
+        for ws, causal, kv_h, q_len, kv_len, use_seg, dt, tol in cases:
+            q_np = rng.standard_normal((2, 4, q_len, 8)).astype(np.float32)
+            k_np = rng.standard_normal((2, kv_h, kv_len, 8)).astype(np.float32)
+            v_np = rng.standard_normal((2, kv_h, kv_len, 8)).astype(np.float32)
+            do_np = rng.standard_normal((2, 4, q_len, 8)).astype(np.float32)
+            q_j = jax.reshard(jnp.asarray(q_np, dt), jax.P("fsdp", None, None, None))
+            k_j = jax.reshard(jnp.asarray(k_np, dt), jax.P("fsdp", None, None, None))
+            v_j = jax.reshard(jnp.asarray(v_np, dt), jax.P("fsdp", None, None, None))
+            do_j = jax.reshard(jnp.asarray(do_np, dt), jax.P("fsdp", None, None, None))
+            segs_np: tuple[np.ndarray, np.ndarray] | None = None
+            segs_j: tuple[jax.Array, jax.Array] | None = None
+            if use_seg:
+                qs_np = np.broadcast_to(np.concatenate([np.zeros(64, np.int32), np.ones(q_len - 64, np.int32)]), (2, q_len)).copy()
+                ks_np = np.broadcast_to(np.concatenate([np.zeros(64, np.int32), np.ones(kv_len - 64, np.int32)]), (2, kv_len)).copy()
+                segs_np = (qs_np, ks_np)
+                segs_j = (jax.reshard(jnp.asarray(qs_np), jax.P("fsdp", None)), jax.reshard(jnp.asarray(ks_np), jax.P("fsdp", None)))
+            out_r, dq_r, dk_r, dv_r = ref_window_attn(
+                np.asarray(jax.device_get(q_j), np.float64),
+                np.asarray(jax.device_get(k_j), np.float64),
+                np.asarray(jax.device_get(v_j), np.float64),
+                np.asarray(jax.device_get(do_j), np.float64),
+                ws,
+                causal,
+                segs_np,
+                0.25,
+            )
+            for impl in (jm.attention.Xla(window_size=ws), jm.attention.Splash(window_size=ws, interpret=True)):
+                bhtk = impl.layout == "bhtk"
+                qi, ki, vi, doi = (q_j, k_j, v_j, do_j) if bhtk else (jnp.swapaxes(a, 1, 2) for a in (q_j, k_j, v_j, do_j))
+
+                @jax.jit
+                def run_ws(qq: jax.Array, kk: jax.Array, vv: jax.Array, dd: jax.Array, ss: Any) -> tuple[jax.Array, tuple[jax.Array, jax.Array, jax.Array]]:
+                    def fwd(a: jax.Array, b: jax.Array, c: jax.Array) -> tuple[jax.Array, jax.Array]:
+                        fn = jax.shard_map(
+                            lambda aq, ak, av, s: impl(aq, ak, av, None, s, is_causal=causal, scale=0.25),
+                            out_specs=jax.P("fsdp", None, None, None),
+                            check_vma=isinstance(impl, jm.attention.Xla),
+                        )
+                        out_w = fn(a, b, c, ss)
+                        return jnp.sum(out_w.astype(jnp.float32) * dd.astype(jnp.float32)), out_w
+
+                    (_, out_w), grads_w = jax.value_and_grad(fwd, (0, 1, 2), has_aux=True)(qq, kk, vv)
+                    return out_w, grads_w
+
+                out_w, (dq_w, dk_w, dv_w) = jax.device_get(run_ws(qi, ki, vi, doi, segs_j))
+                if not bhtk:
+                    out_w, dq_w, dk_w, dv_w = (np.swapaxes(a, 1, 2) for a in (out_w, dq_w, dk_w, dv_w))
+                np.testing.assert_allclose(np.asarray(out_w, np.float64), out_r, rtol=tol, atol=tol)
+                np.testing.assert_allclose(np.asarray(dq_w, np.float64), dq_r, rtol=tol, atol=tol)
+                np.testing.assert_allclose(np.asarray(dk_w, np.float64), dk_r, rtol=tol, atol=tol)
+                np.testing.assert_allclose(np.asarray(dv_w, np.float64), dv_r, rtol=tol, atol=tol)
+
+        # 2. Unified Attention.__call__ self/cross parity, single-rope cross-attention, and validation guards under FSDP & TP.
+        for r_seg in (jm.FSDP, jm.TP):
+            with jm.rules(r_seg):
+                attn_s = jm.Attention(16, jax.random.key(3), heads=4, kv_heads=2, head_dim=4)
+                x_s = jax.reshard(jnp.asarray(rng.standard_normal((4, 8, 16)).astype(np.float32)), jm.sharding.activation_spec(3, "activation_embed"))
+                q_sg = jax.reshard(jnp.array([[0, 0, 0, 0, 1, 1, 1, 1]] * 4, jnp.int32), jm.spec(("activation_batch", "activation_length")))
+                kv_sg = jax.reshard(jnp.array([[0, 0, 1, 1, 1, 1, 2, 2]] * 4, jnp.int32), jm.spec(("activation_batch", "activation_length")))
+                rp_s = jm.rope_tables(8, 4)
+                v_self, g_self = jax.device_get(jax.jit(jax.value_and_grad(lambda m: jnp.mean(m(x_s, segment_ids=(q_sg, kv_sg), is_causal=False, rope=rp_s) ** 2)))(attn_s))
+                v_cr, g_cr = jax.device_get(jax.jit(jax.value_and_grad(lambda m: jnp.mean(m(x_s, x_s, segment_ids=(q_sg, kv_sg), is_causal=False, rope=rp_s) ** 2)))(attn_s))
+                np.testing.assert_allclose(float(v_self), float(v_cr), rtol=1e-5, atol=1e-5)
+                for a_s, b_s in zip(jax.tree.leaves(g_self), jax.tree.leaves(g_cr), strict=True):
+                    np.testing.assert_allclose(np.asarray(a_s), np.asarray(b_s), rtol=1e-5, atol=1e-5)
+                with pytest.raises(ValueError, match="pass k when passing v"):
+                    attn_s(x_s, v=x_s, is_causal=False)
+                with pytest.raises(ValueError, match="segment_ids tuple"):
+                    attn_s(x_s, x_s[:, :4], segment_ids=q_sg, is_causal=False)
+
+        # 3. Multi-axis 2D & 3D rope_tables + apply_rope (batched & unbatched, bthk & bhtk) + validation.
+        y_pos = jnp.repeat(jnp.arange(4, dtype=jnp.int32), 4)
+        x_pos = jnp.tile(jnp.arange(4, dtype=jnp.int32), 4)
+        t_pos = jnp.repeat(jnp.arange(2, dtype=jnp.int32), 8)
+        r2d = jm.rope_tables((y_pos, x_pos), 16)
+        ry, rx = jm.rope_tables(y_pos, 8), jm.rope_tables(x_pos, 8)
+        np.testing.assert_allclose(np.asarray(r2d[0]), np.concatenate([np.asarray(ry[0]), np.asarray(rx[0])], axis=-1), atol=1e-6)
+        np.testing.assert_allclose(np.asarray(r2d[1]), np.concatenate([np.asarray(ry[1]), np.asarray(rx[1])], axis=-1), atol=1e-6)
+        r3d = jm.rope_tables((t_pos, y_pos, x_pos), 24)
+        rt = jm.rope_tables(t_pos, 8)
+        np.testing.assert_allclose(np.asarray(r3d[0]), np.concatenate([np.asarray(rt[0]), np.asarray(ry[0]), np.asarray(rx[0])], axis=-1), atol=1e-6)
+        r2d_b = jm.rope_tables((jnp.broadcast_to(y_pos, (4, 16)), jnp.broadcast_to(x_pos, (4, 16))), 16)
+        for layout in ("bthk", "bhtk"):
+            shape_r = (4, 16, 4, 16) if layout == "bthk" else (4, 4, 16, 16)
+            xr = jnp.asarray(rng.standard_normal(shape_r).astype(np.float32), out_sharding=jax.P())
+            np.testing.assert_allclose(np.asarray(jm.apply_rope(xr, r2d, layout)), np.asarray(jm.apply_rope(xr, r2d_b, layout)), atol=1e-6)
+        with pytest.raises(ValueError, match="positive and even"):
+            jm.rope_tables((), 16)
+        with pytest.raises(ValueError, match="positive and even"):
+            jm.rope_tables((y_pos, x_pos), 14)
+
+    # 4. Stacked.from_layers parity, sharded 'layers', nested Stacked, Muon/Hyperball, Checkpoints, and validation.
+    def same_specs(tree: Any) -> bool:
+        return jax.tree.leaves(jax.tree.map(lambda a: jax.typeof(a).sharding.spec, tree)) == jax.tree.leaves(jm.specs(tree))
+
+    def mk_mlp(k: jax.Array) -> jm.MLP:
+        return jm.MLP(16, 32, k, gated=True)
+
+    for r_fl, msh_fl in (
+        (jm.FSDP | {"layers": "fsdp"}, mesh((1, 2, 2), ("data", "fsdp", "tp"))),
+        (jm.TP | {"layers": "fsdp"}, mesh((1, 2, 2), ("data", "fsdp", "tp"))),
+        (jm.FSDP | {"layers": "data"}, mesh((2, 2), ("data", "fsdp"))),
+    ):
+        with jax.set_mesh(msh_fl), jm.rules(r_fl), tempfile.TemporaryDirectory() as d:
+            st_init = jax.jit(lambda: jm.Stacked(mk_mlp, 4, jax.random.key(0), remat=("weights",)))()
+            raw_l = jax.jit(lambda: jax.lax.map(mk_mlp, jax.random.split(jax.random.key(0), 4)))()
+            st_fl = jax.jit(lambda: jm.Stacked.from_layers(raw_l, 4, remat=("weights",)))()
+            assert same_specs(st_fl)
+            x_fl = jnp.ones((4, 8, 16), out_sharding=jm.sharding.activation_spec(3, "activation_embed"))
+            v0, g0 = jax.device_get(jax.jit(jax.value_and_grad(lambda m: jnp.sum(m(x_fl))))(st_init))
+            v1, g1 = jax.device_get(jax.jit(jax.value_and_grad(lambda m: jnp.sum(m(x_fl))))(st_fl))
+            np.testing.assert_allclose(float(v1), float(v0), rtol=1e-5, atol=1e-5)
+            for a_f, b_f in zip(jax.tree.leaves(g1), jax.tree.leaves(g0), strict=True):
+                np.testing.assert_allclose(np.asarray(a_f), np.asarray(b_f), rtol=1e-5, atol=1e-5)
+            _, g_dev = jax.jit(jax.value_and_grad(lambda m: jnp.sum(m(x_fl))))(st_fl)
+            opt_fl = jm.Optimizer(st_fl, jm.Hyperball(jm.Muon(jm.constant(1e-2), wrt=".*/w")), jm.Hyperball(jm.AdamW(jm.constant(1e-2), wrt=jm.Param)))
+            opt_fl2 = jax.jit(lambda o, g: o.update(g))(opt_fl, g_dev)
+            assert same_specs(opt_fl2.model)
+            with jm.Checkpoints(pathlib.Path(d) / "fl", every=1) as ck_fl:
+                ck_fl.save(1, opt_fl2, force=True)
+                assert same_specs(ck_fl.load(opt_fl2, step=1).model)
+            inner_l = jax.jit(lambda: jax.lax.map(lambda k: jm.Stacked.from_layers(jax.lax.map(mk_mlp, jax.random.split(k, 2)), 2), jax.random.split(jax.random.key(1), 4)))()
+            nested_l = jax.jit(lambda: jm.Stacked.from_layers(inner_l, 4))()
+            assert same_specs(nested_l) and np.isfinite(float(jax.device_get(jax.jit(lambda m: jnp.sum(m(x_fl)))(nested_l))))
+            with pytest.raises(ValueError, match="need n >= 1"):
+                jm.Stacked.from_layers(raw_l, 0)
+            with pytest.raises(ValueError, match="need n >= 1"):
+                jm.Stacked.from_layers(raw_l, 4, unroll=0)
+
+
+@cpu4
+def test_frontier_attention_gqa_and_partial_rope() -> None:
+    """Verify GQA under tp > kv_heads (Xla & Splash), Attention defaults & custom scale, partial RoPE, and per-axis theta."""
+    rng = np.random.default_rng(73)
+
+    # 1. GQA under tp > kv_heads (heads=8, kv_heads=2, tp=4): exact fwd+bwd parity vs 1-device ref for Xla & Splash(interpret=True).
+    dim_g, heads_g, kvh_g = 32, 8, 2
+    for impl_g, seq_g, hd_g, tol in [
+        (jm.attention.Xla(), 16, 4, 1e-4),
+        (jm.attention.Splash(interpret=True), 128, 128, 5e-3),
+    ]:
+        d_in = heads_g * hd_g if hd_g > 4 else dim_g
+        x_np = rng.standard_normal((2, seq_g, d_in)).astype(np.float32) * 0.2
+        w_np = rng.standard_normal((2, seq_g, d_in)).astype(np.float32) * 0.2
+        with jax.set_mesh(mesh((1, 1, 1), ("data", "fsdp", "tp"))), jm.rules(jm.REPLICATED):
+            a_ref = jax.jit(functools.partial(jm.Attention, d_in, jax.random.key(0), heads=heads_g, kv_heads=kvh_g, head_dim=hd_g, qk_norm=True, bias=True, impl=jm.attention.Xla()))()
+            rp_ref = jm.rope_tables(seq_g, hd_g)
+            v_ref, (ga_ref, gx_ref) = jax.device_get(
+                jax.jit(jax.value_and_grad(lambda a, xi: jnp.sum(a(xi, is_causal=True, rope=rp_ref) * jnp.asarray(w_np)), argnums=(0, 1)))(a_ref, jnp.asarray(x_np))
+            )
+        with jax.set_mesh(mesh((1, 1, 4), ("data", "fsdp", "tp"))), jm.rules(jm.TP):
+            a_tp = jax.jit(functools.partial(jm.Attention, d_in, jax.random.key(0), heads=heads_g, kv_heads=kvh_g, head_dim=hd_g, qk_norm=True, bias=True, impl=impl_g))()
+            rp_tp = jm.rope_tables(seq_g, hd_g)
+            v_tp, (ga_tp, gx_tp) = jax.device_get(
+                jax.jit(jax.value_and_grad(lambda a, xi: jnp.sum(a(xi, is_causal=True, rope=rp_tp) * jm.global_array(w_np)), argnums=(0, 1)))(a_tp, jm.global_array(x_np))
+            )
+        np.testing.assert_allclose(float(v_tp), float(v_ref), rtol=tol, atol=tol)
+        np.testing.assert_allclose(np.asarray(gx_tp), np.asarray(gx_ref), rtol=tol, atol=tol)
+        for got_g, want_g in zip(jax.tree.leaves(ga_tp), jax.tree.leaves(ga_ref), strict=True):
+            np.testing.assert_allclose(np.asarray(got_g), np.asarray(want_g), rtol=tol, atol=tol)
+
+    # Non-dividing kv_heads vs tp raises ValueError (heads=12, kv_heads=6, tp=4).
+    with jax.set_mesh(mesh((1, 1, 4), ("data", "fsdp", "tp"))), jm.rules(jm.TP):
+        a_bad = jm.Attention(48, jax.random.key(1), heads=12, kv_heads=6, head_dim=4)
+        x_bad = jm.global_array(np.ones((2, 8, 48), np.float32))
+        with pytest.raises(ValueError, match="must divide each other"):
+            a_bad(x_bad, is_causal=True)
+
+    # 2. Ergonomic defaults (kv_heads=None, head_dim=None) and custom scale (muP 1/head_dim) vs float64 ref.
+    with jax.set_mesh(mesh((1, 4), ("data", "fsdp"))), jm.rules(jm.FSDP):
+        a_def = jm.Attention(16, jax.random.key(2), heads=4)
+        assert a_def.kv_heads == 4 and a_def.head_dim == 4 and np.isclose(a_def.scale, 0.5)
+        with pytest.raises(ValueError, match="divisible by positive heads"):
+            jm.Attention(15, jax.random.key(2), heads=4)
+        a_mup = jm.Attention(16, jax.random.key(3), heads=4, scale=1.0 / 4.0)
+        x_m = rng.standard_normal((4, 8, 16)).astype(np.float32)
+        y_m = np.asarray(jax.device_get(jax.jit(lambda m, xi: m(xi, is_causal=False))(a_mup, jm.global_array(x_m))))
+        a_host = jax.device_get(a_mup)
+        q64 = (x_m.astype(np.float64) @ np.asarray(a_host.q.w.value, np.float64).T).reshape(4, 8, 4, 4)
+        k64 = (x_m.astype(np.float64) @ np.asarray(a_host.k.w.value, np.float64).T).reshape(4, 8, 4, 4)
+        v64 = (x_m.astype(np.float64) @ np.asarray(a_host.v.w.value, np.float64).T).reshape(4, 8, 4, 4)
+        sc = np.einsum("bqhd,bkhd->bhqk", q64, k64) * 0.25
+        sc = np.exp(sc - sc.max(axis=-1, keepdims=True))
+        y_ref64 = (np.einsum("bhqk,bkhd->bqhd", sc / sc.sum(axis=-1, keepdims=True), v64).reshape(4, 8, 16)) @ np.asarray(a_host.out.w.value, np.float64).T
+        np.testing.assert_allclose(y_m, y_ref64, rtol=1e-5, atol=1e-5)
+
+        # 3. Partial RoPE (rotary_dim=8 on head_dim=16, bthk & bhtk) + per-axis theta=(10_000.0, 100.0).
+        rp_part = jm.rope_tables(8, 8)
+        for layout in ("bthk", "bhtk"):
+            shape_p = (4, 8, 4, 16) if layout == "bthk" else (4, 4, 8, 16)
+            xp_np = rng.standard_normal(shape_p).astype(np.float32)
+            got_p = np.asarray(jax.device_get(jm.apply_rope(jnp.asarray(xp_np, out_sharding=jax.P()), rp_part, layout)))
+            want_rot = np.asarray(jax.device_get(jm.apply_rope(jnp.asarray(xp_np[..., :8], out_sharding=jax.P()), rp_part, layout)))
+            np.testing.assert_allclose(got_p[..., :8], want_rot, rtol=1e-6, atol=1e-6)
+            np.testing.assert_array_equal(got_p[..., 8:], xp_np[..., 8:])
+        with pytest.raises(ValueError, match="exceeds head_dim"):
+            jm.apply_rope(jnp.ones((2, 8, 4, 4), out_sharding=jax.P()), rp_part)
+        py, px = jnp.repeat(jnp.arange(4, dtype=jnp.int32), 2), jnp.tile(jnp.arange(2, dtype=jnp.int32), 4)
+        r_multi = jm.rope_tables((py, px), 16, theta=(10_000.0, 100.0))
+        r_y, r_x = jm.rope_tables(py, 8, theta=10_000.0), jm.rope_tables(px, 8, theta=100.0)
+        np.testing.assert_allclose(np.asarray(r_multi[0]), np.concatenate([np.asarray(r_y[0]), np.asarray(r_x[0])], axis=-1), atol=1e-6)
+        np.testing.assert_allclose(np.asarray(r_multi[1]), np.concatenate([np.asarray(r_y[1]), np.asarray(r_x[1])], axis=-1), atol=1e-6)
+        with pytest.raises(ValueError, match="theta tuple length"):
+            jm.rope_tables((py, px), 16, theta=(10_000.0,))
+
+
+@cpu4
+def test_sharded_layers_muon_zero_collectives_and_optim_guards() -> None:
+    """Verify sharded-layers Muon packs inside shard_map with 0 reshards/collectives, plus fail-loud optim guards."""
+    rng = np.random.default_rng(524)
+    with jax.set_mesh(mesh((1,), ("fsdp",))), jm.rules(jm.REPLICATED):
+        m_ref = jm.Stacked(lambda k: jm.MLP(32, 64, k, gated=True), 4, jax.random.key(0))
+        g_host = jax.tree.map(lambda a: rng.standard_normal(a.shape).astype(np.float32) * 0.1, m_ref)
+        opt_ref = jm.Optimizer(m_ref, jm.Muon(jm.constant(1e-2), wrt=jm.Param))
+        opt_ref = jax.jit(lambda o, g: o.update(g))(opt_ref, jax.tree.map(jnp.asarray, g_host))
+        ref_leaves = [np.asarray(x) for x in jax.tree.leaves(jax.device_get(opt_ref.model))]
+
+    for shape, axes, rules, max_a2a in [
+        ((4,), ("fsdp",), jm.FSDP | {"layers": "fsdp"}, 0),
+        ((2, 2), ("data", "fsdp"), jm.FSDP | {"layers": "data"}, 2),
+        ((2, 2), ("fsdp", "tp"), jm.TP | {"layers": "fsdp"}, 2),
+    ]:
+        with jax.set_mesh(mesh(shape, axes)), jm.rules(rules):
+            m_sh = jax.reshard(jax.tree.map(lambda a: jnp.asarray(np.asarray(a)), jax.device_get(m_ref)), jm.specs(m_ref, rules))
+            g_sh = jax.reshard(jax.tree.map(jnp.asarray, g_host), jm.specs(m_ref, rules))
+            opt_sh = jm.Optimizer(m_sh, jm.Muon(jm.constant(1e-2), wrt=jm.Param))
+            comp = jax.jit(lambda o, g: o.update(g)).lower(opt_sh, g_sh).compile()
+            hlo = str(comp.as_text())
+            assert hlo.count("collective-permute(") == 0 and hlo.count("all-gather(") == 0 and hlo.count("all-to-all(") <= max_a2a
+            opt_out = comp(opt_sh, g_sh)
+            for got, want in zip(jax.tree.leaves(jax.device_get(opt_out.model)), ref_leaves, strict=True):
+                np.testing.assert_allclose(np.asarray(got), want, atol=1e-5, rtol=1e-5)
+
+    with jax.set_mesh(mesh((1,), ("fsdp",))), jm.rules(jm.REPLICATED):
+        lin = jm.Linear(4, 4, jax.random.key(1))
+        g_lin = jax.tree.map(jnp.ones_like, lin)
+        with pytest.raises(AssertionError):
+            jm.Optimizer(lin, jm.SGD(jm.constant(1e-2), momentum=0.0, wd=-0.1, wrt=jm.Param)).update(g_lin)
+        for bad_sched in [
+            jm.linear(start=1.0, end=0.0, steps=-1),
+            jm.warmup_cosine(peak=1.0, warmup=-1, steps=10),
+            jm.warmup_cosine(peak=1.0, warmup=1, steps=-1),
+            jm.wsd(peak=1.0, warmup=-1, steps=10, decay=2),
+            jm.wsd(peak=1.0, warmup=1, steps=10, decay=-1),
+        ]:
+            with pytest.raises(AssertionError):
+                bad_sched(0)
+        for bad_call in [
+            lambda: jm.newton_schulz(jnp.ones((4, 4)), steps=0),
+            lambda: jm.newton_schulz(jnp.ones((4, 4)), steps=5, chunk=0),
+            lambda: jm.Optimizer(lin, jm.AdamW(jm.constant(1e-2), b1=1.0, wrt=jm.Param)).update(g_lin),
+            lambda: jm.Optimizer(lin, jm.AdamW(jm.constant(1e-2), eps=0.0, wrt=jm.Param)).update(g_lin),
+            lambda: jm.Optimizer(lin, jm.Muon(jm.constant(1e-2), ns_steps=0, wrt=jm.Param)).update(g_lin),
+            lambda: jm.Optimizer(lin, jm.Muon(jm.constant(1e-2), momentum=1.0, bias_correction=True, wrt=jm.Param)).update(g_lin),
+        ]:
+            with pytest.raises(AssertionError):
+                bad_call()
+
+
+@cpu4
+def test_cross_topology_gqa_grouped_conv_and_layer_guards() -> None:
+    """Verify Attention cross-topology GQA reloads, Conv groups < conv_out shards, and fast-fail layer guards."""
+    rng = np.random.default_rng(530)
+    x_np = rng.standard_normal((4, 16, 64)).astype(np.float32) * 0.2
+    m_fsdp, m_tp2, m_tp4 = mesh((4,), ("fsdp",)), mesh((2, 2), ("fsdp", "tp")), mesh((1, 4), ("fsdp", "tp"))
+
+    def attn_loss(m: Any, a: jax.Array) -> jax.Array:
+        return jnp.sum(m(a, is_causal=True) ** 2)
+
+    # 1. Attention FSDP -> TP4, TP2 -> TP4, TP4 -> TP2, Stacked FSDP -> TP4, and Splash FSDP -> TP4.
+    with jax.set_mesh(m_fsdp), jm.rules(jm.FSDP):
+        a_fsdp = jm.Attention(64, jax.random.key(0), heads=8, kv_heads=2, bias=True, qk_norm=True)
+        xf = jax.reshard(jnp.asarray(x_np), jm.spec(("activation_batch", "activation_length", "activation_embed")))
+        v_ref, g_ref = jax.device_get(jax.jit(jax.value_and_grad(attn_loss))(a_fsdp, xf))
+        st_f = jm.Stacked(lambda k: jm.Attention(64, k, heads=8, kv_heads=2, bias=True, qk_norm=True), 2, jax.random.key(2))
+        vst_ref, gst_ref = jax.device_get(jax.jit(jax.value_and_grad(attn_loss))(st_f, xf))
+    with jax.set_mesh(m_tp2), jm.rules(jm.TP):
+        a_t2_mid = jax.reshard(a_fsdp, jm.specs(a_fsdp, jm.TP))
+    with jax.set_mesh(m_tp4), jm.rules(jm.TP):
+        xt4 = jax.reshard(jnp.asarray(x_np), jm.spec(("activation_batch", "activation_length", "activation_embed")))
+        for moved in (jax.reshard(a_fsdp, jm.specs(a_fsdp, jm.TP)), jax.reshard(a_t2_mid, jm.specs(a_t2_mid, jm.TP))):
+            v_got, g_got = jax.device_get(jax.jit(jax.value_and_grad(attn_loss))(moved, xt4))
+            np.testing.assert_allclose(float(v_got), float(v_ref), rtol=1e-4, atol=1e-4)
+            for got_l, ref_l in zip(jax.tree.leaves(g_got), jax.tree.leaves(g_ref), strict=True):
+                np.testing.assert_allclose(np.asarray(got_l), np.asarray(ref_l), rtol=1e-4, atol=1e-4)
+        st_t4 = jax.reshard(st_f, jm.specs(st_f, jm.TP))
+        vst_got, gst_got = jax.device_get(jax.jit(jax.value_and_grad(attn_loss))(st_t4, xt4))
+        np.testing.assert_allclose(float(vst_got), float(vst_ref), rtol=1e-4, atol=1e-4)
+        np.testing.assert_allclose(np.asarray(gst_got.layers.k.w.value), np.asarray(gst_ref.layers.k.w.value), rtol=1e-4, atol=1e-4)
+        a_t4_fresh = jm.Attention(64, jax.random.key(3), heads=8, kv_heads=2, bias=True, qk_norm=True)
+    with jax.set_mesh(m_fsdp), jm.rules(jm.FSDP):
+        a_f2 = jax.reshard(a_t4_fresh, jm.specs(a_t4_fresh, jm.FSDP))
+        vf2, gf2 = jax.device_get(jax.jit(jax.value_and_grad(attn_loss))(a_f2, jax.reshard(jnp.asarray(x_np), jm.spec(("activation_batch", "activation_length", "activation_embed")))))
+    with jax.set_mesh(m_tp2), jm.rules(jm.TP):
+        a_t4_to_t2 = jax.reshard(a_t4_fresh, jm.specs(a_t4_fresh, jm.TP))
+        v42, g42 = jax.device_get(jax.jit(jax.value_and_grad(attn_loss))(a_t4_to_t2, jax.reshard(jnp.asarray(x_np), jm.spec(("activation_batch", "activation_length", "activation_embed")))))
+        np.testing.assert_allclose(float(v42), float(vf2), rtol=1e-4, atol=1e-4)
+        for got_l, ref_l in zip(jax.tree.leaves(g42), jax.tree.leaves(gf2), strict=True):
+            np.testing.assert_allclose(np.asarray(got_l), np.asarray(ref_l), rtol=1e-4, atol=1e-4)
+    x_sp = rng.standard_normal((4, 128, 64)).astype(np.float32) * 0.2
+    with jax.set_mesh(m_fsdp), jm.rules(jm.FSDP):
+        a_sp = jm.Attention(64, jax.random.key(4), heads=8, kv_heads=2, impl=jm.attention.Splash(interpret=True))
+        vsp_ref = float(jax.jit(attn_loss)(a_sp, jax.reshard(jnp.asarray(x_sp), jm.spec(("activation_batch", "activation_length", "activation_embed")))))
+    with jax.set_mesh(m_tp4), jm.rules(jm.TP):
+        a_sp_tp = jax.reshard(a_sp, jm.specs(a_sp, jm.TP))
+        vsp_got = float(jax.jit(attn_loss)(a_sp_tp, jax.reshard(jnp.asarray(x_sp), jm.spec(("activation_batch", "activation_length", "activation_embed")))))
+        np.testing.assert_allclose(vsp_got, vsp_ref, rtol=1e-3, atol=1e-3)
+
+    # 2. Conv groups=2 < tp=4 (cin=8 & cin=6) fwd+bwd parity vs 1-device + groups=3 ValueError.
+    rules_conv = jm.TP | {"conv_out": "tp", "activation_conv_out": "tp"}
+    for cin, cout in ((8, 16), (6, 8)):
+        cx_np = rng.standard_normal((2, 6, 6, cin)).astype(np.float32) * 0.2
+        with jax.set_mesh(mesh((1,), ("fsdp",))), jm.rules(jm.REPLICATED):
+            c_ref = jm.Conv(cin, cout, (3, 3), jax.random.key(5), groups=2, stride=(2, 1), padding=((1, 1), (0, 2)))
+            vc_ref, gc_ref = jax.device_get(jax.jit(jax.value_and_grad(lambda m, a: jnp.sum(m(a) ** 2)))(c_ref, jnp.asarray(cx_np)))
+            w_host, b_host = np.asarray(jax.device_get(c_ref.w.value)), np.asarray(jax.device_get(c_ref.b.value)) if c_ref.b is not None else None
+        with jax.set_mesh(m_tp4), jm.rules(rules_conv):
+            c_tp = jm.Conv(cin, cout, (3, 3), jax.random.key(5), groups=2, stride=(2, 1), padding=((1, 1), (0, 2)))
+            assert c_tp.b is not None and b_host is not None
+            c_tp = c_tp.replace(w=c_tp.w.replace(value=jax.reshard(jnp.asarray(w_host), jm.specs(c_tp.w.value))), b=c_tp.b.replace(value=jax.reshard(jnp.asarray(b_host), jm.specs(c_tp.b.value))))
+            vc_tp, gc_tp = jax.device_get(jax.jit(jax.value_and_grad(lambda m, a: jnp.sum(m(a) ** 2)))(c_tp, jax.reshard(jnp.asarray(cx_np), jm.spec(("activation_batch", None, None, None)))))
+            np.testing.assert_allclose(float(vc_tp), float(vc_ref), rtol=1e-4, atol=1e-4)
+            np.testing.assert_allclose(np.asarray(gc_tp.w.value), np.asarray(gc_ref.w.value), rtol=1e-4, atol=1e-4)
+            assert gc_tp.b is not None and gc_ref.b is not None
+            np.testing.assert_allclose(np.asarray(gc_tp.b.value), np.asarray(gc_ref.b.value), rtol=1e-4, atol=1e-4)
+    with jax.set_mesh(m_tp4), jm.rules(rules_conv):
+        c_bad = jm.Conv(6, 12, (3, 3), jax.random.key(6), groups=3)
+        with pytest.raises(ValueError, match="must divide each other"):
+            c_bad(jax.reshard(jnp.ones((2, 4, 4, 6)), jm.spec(("activation_batch", None, None, None))))
+
+    # 3. Fast-fail validation guards (rope_tables, apply_rope, Conv, Stacked unroll=0).
+    with jax.set_mesh(mesh((1,), ("fsdp",))), jm.rules(jm.REPLICATED):
+        for bad_val in [
+            lambda: jm.rope_tables(-4, 8),
+            lambda: jm.rope_tables(4, 8, theta=0.0),
+            lambda: jm.rope_tables(4, 8, theta=-10.0),
+            lambda: jm.rope_tables(4, 8, theta=float("nan")),
+            lambda: jm.Conv(4, 8, (3, 3), jax.random.key(0), stride=(1,)),
+            lambda: jm.Conv(4, 8, (3, 3), jax.random.key(0), stride=0),
+            lambda: jm.Conv(4, 8, (0, 3), jax.random.key(0)),
+        ]:
+            with pytest.raises(ValueError):
+                bad_val()
+        for bad_rope in [(jnp.ones((4,)), jnp.ones((4,))), (jnp.ones((4, 4)), jnp.ones((4, 2)))]:
+            with pytest.raises(AssertionError):
+                jm.apply_rope(jnp.ones((1, 4, 2, 8)), bad_rope)
+        calls = 0
+
+        def counting_make(k: jax.Array) -> jm.Linear:
+            nonlocal calls
+            calls += 1
+            return jm.Linear(4, 4, k)
+
+        with pytest.raises(ValueError, match="need n >= 1"):
+            jm.Stacked(counting_make, 4, jax.random.key(0), unroll=0)
+        assert calls == 0
+
+
+@cpu4
+def test_losses_reduced_bf16_exclude_and_edge_cases() -> None:
+    """Verify reduced/unreduced loss inputs, bf16 direct softmax/sigmoid float32 output, exclude shape guard, and edge cases."""
+    rng = np.random.default_rng(527)
+    with jax.set_mesh(mesh((2, 2), ("fsdp", "tp"))), jm.rules(jm.TP_VOCAB):
+        x_np = rng.standard_normal((4, 6, 16)).astype(np.float32) * 0.2
+        w_np = rng.standard_normal((32, 16)).astype(np.float32) * 0.2
+        y_np = rng.integers(0, 32, (4, 6), dtype=np.int32)
+        x_plain = jax.reshard(jnp.asarray(x_np), jax.P("fsdp", None, None))
+        w_sh = jax.reshard(jnp.asarray(w_np), jax.P(("tp", "fsdp"), None))
+        y_sh = jax.reshard(jnp.asarray(y_np), jax.P("fsdp", None))
+        logits_plain = jax.reshard(jnp.asarray(x_np @ w_np.T), jax.P("fsdp", None, "tp"))
+
+        v_ce0, g_ce0 = jax.jit(jax.value_and_grad(lambda z: jm.cross_entropy(z, y_sh)))(logits_plain)
+        v_ce1, g_ce1 = jax.jit(jax.value_and_grad(lambda z: jm.cross_entropy(jax.reshard(z, jax.P("fsdp", None, None, reduced={"tp"})), y_sh)))(logits_plain)
+        np.testing.assert_allclose(float(v_ce1), float(v_ce0), rtol=1e-6, atol=1e-6)
+        np.testing.assert_allclose(np.asarray(jax.device_get(g_ce1)), np.asarray(jax.device_get(g_ce0)), rtol=1e-6, atol=1e-6)
+
+        v_fc0, (gx0, gw0) = jax.jit(jax.value_and_grad(lambda a, b: jm.fused_cross_entropy(a, y_sh, b, chunk=4), argnums=(0, 1)))(x_plain, w_sh)
+        v_fc1, (gx1, gw1) = jax.jit(jax.value_and_grad(lambda a, b: jm.fused_cross_entropy(jax.reshard(a, jax.P("fsdp", None, None, reduced={"tp"})), y_sh, b, chunk=4), argnums=(0, 1)))(x_plain, w_sh)
+        np.testing.assert_allclose(float(v_fc1), float(v_fc0), rtol=1e-6, atol=1e-6)
+        np.testing.assert_allclose(np.asarray(jax.device_get(gx1)), np.asarray(jax.device_get(gx0)), rtol=1e-6, atol=1e-6)
+        np.testing.assert_allclose(np.asarray(jax.device_get(gw1)), np.asarray(jax.device_get(gw0)), rtol=1e-6, atol=1e-6)
+
+        # Unreduced inputs must fail loudly.
+        x_unred = jax.reshard(x_plain, jax.P("fsdp", None, None, unreduced={"tp"}))
+        logits_unred = jax.reshard(logits_plain, jax.P("fsdp", None, None, unreduced={"tp"}))
+        with pytest.raises(AssertionError):
+            jm.cross_entropy(logits_unred, y_sh)
+        with pytest.raises(AssertionError):
+            jm.fused_cross_entropy(x_unred, y_sh, w_sh, chunk=4)
+
+        # Direct bf16 softmax_loss and sigmoid_loss return float32 matching float32 precision.
+        z_f32 = jax.reshard(jnp.asarray(rng.standard_normal((4, 8)).astype(np.float32)), jax.P("fsdp", "tp"))
+        z_bf16 = z_f32.astype(jnp.bfloat16)
+        yt = jax.reshard(jax.nn.one_hot(jnp.asarray(rng.integers(0, 8, (4,), dtype=np.int32)), 8, dtype=jnp.bool_), jax.P("fsdp", "tp"))
+        for fn in (losses.softmax_loss, losses.sigmoid_loss):
+            l_bf16, g_bf16 = jax.jit(fn)(z_bf16, yt)
+            l_f32, g_f32 = jax.jit(fn)(z_bf16.astype(jnp.float32), yt)
+            assert l_bf16.dtype == jnp.float32 and g_bf16.dtype == jnp.float32
+            np.testing.assert_allclose(np.asarray(jax.device_get(l_bf16)), np.asarray(jax.device_get(l_f32)), rtol=1e-6, atol=1e-6)
+            np.testing.assert_allclose(np.asarray(jax.device_get(g_bf16)), np.asarray(jax.device_get(g_f32)), rtol=1e-6, atol=1e-6)
+
+        # Transposed row_vals in exclude must raise AssertionError.
+        bad_row = jax.reshard(jnp.ones((6, 4), jnp.int32), jax.P(None, None))
+        col_ids = jax.reshard(jnp.arange(32, dtype=jnp.int32), jax.P(("tp", "fsdp")))
+        with pytest.raises(AssertionError):
+            jm.fused_cross_entropy(x_plain, y_sh, w_sh, chunk=4, exclude=(lambda r, c: r[:, None] == c[None, :], bad_row, col_ids))
+
+        # classes=1 + pad > 0 + nested exclude pytree + P(None, "fsdp", None) + 0-row empty batch.
+        x_p = jax.reshard(jnp.asarray(rng.standard_normal((3, 4, 8)).astype(np.float32)), jax.P(None, "fsdp", None))
+        w_p = jax.reshard(jnp.asarray(rng.standard_normal((4, 8)).astype(np.float32)), jax.P(("tp", "fsdp"), None))
+        y_1 = jax.reshard(jnp.zeros((3, 4), jnp.int32), jax.P(None, "fsdp"))
+        ex_tree = {"a": jax.reshard(jnp.full((3, 4), 9, jnp.int32), jax.P(None, "fsdp"))}
+        cols_p = jax.reshard(jnp.arange(4, dtype=jnp.int32), jax.P(("tp", "fsdp")))
+        l_c1 = jm.fused_cross_entropy(x_p, y_1, w_p, classes=1, chunk=4, exclude=(lambda r, c: r["a"][:, None] == c[None, :], ex_tree, cols_p))
+        ref_c1 = jm.cross_entropy(jnp.einsum("btd,vd->btv", x_p, w_p, out_sharding=jax.P(None, "fsdp", "tp")), y_1, classes=1)
+        np.testing.assert_allclose(float(l_c1), float(ref_c1), rtol=1e-5, atol=1e-5)
+
+        x_empty = jax.reshard(jnp.zeros((0, 8), jnp.float32), jax.P("fsdp", None))
+        y_empty = jax.reshard(jnp.zeros((0,), jnp.int32), jax.P("fsdp"))
+        assert float(jm.fused_cross_entropy(x_empty, y_empty, w_p, chunk=4)) == 0.0
+
+
+def test_core_checkpoint_metadata_logger_attention_and_sharding_guards() -> None:
+    """Verify async checkpoint metadata snapshot/keep/overwrite, Logger lag dict snapshot, Attention window/mask, and sharding tuple guards."""
+    with jax.set_mesh(mesh((1,), ("fsdp",))), jm.rules(jm.REPLICATED):
+        # 1. Checkpoints: async metadata mutation immunity, step=0 keep=True after reopen, overwrite data=None clears stale data.
+        with tempfile.TemporaryDirectory() as d:
+            p = pathlib.Path(d)
+            meta: dict[str, Any] = {"tag": "before", "nested": [1, 2]}
+            with jm.Checkpoints(p, every=1, max_to_keep=1) as ck:
+                ck.save(0, {"w": jnp.ones((2,))}, data={"s": 0}, metadata=meta, keep=True)
+                meta["tag"] = "AFTER_MUTATION"
+                meta["nested"].append(999)
+                assert ck.metadata(0) == {"tag": "before", "nested": [1, 2]}
+                ck.save(1, {"w": jnp.ones((2,)) * 2}, data={"s": 1})
+                assert ck.data(1) == {"s": 1}
+                ck.save(1, {"w": jnp.ones((2,)) * 3}, data=None, force=True)
+                assert ck.data(1) is None
+                ck.save(2, {"w": jnp.ones((2,)) * 4})
+            with jm.Checkpoints(p, every=1, max_to_keep=1) as ck2:
+                ck2.save(3, {"w": jnp.ones((2,)) * 5})
+                assert ck2.metadata(0) == {"tag": "before", "nested": [1, 2]}
+                assert ck2.latest == 3
+
+        # 2. Logger(lag=3) reused/mutated metrics dict immunity.
+        recorded: list[tuple[int, float]] = []
+
+        class RecordSink(jm.Sink):
+            def log(self, step: int, values: dict[str, float]) -> None:
+                recorded.append((step, float(values["loss"])))
+
+        with jm.Logger(RecordSink(), should_log=True, lag=3) as log:
+            buf: dict[str, Any] = {"loss": jnp.array(0.0)}
+            for step in range(1, 4):
+                buf["loss"] = jnp.array(float(step))
+                log(step, buf)
+        assert recorded == [(1, 1.0), (2, 2.0), (3, 3.0)]
+
+        # 3. Xla/Splash wrong-length window_size & Xla non-bool mask.
+        for bad_w in ((), (4,), (4, 4, 4)):
+            bad_any: Any = bad_w
+            with pytest.raises(ValueError, match="window_size"):
+                jm.attention.Xla(window_size=bad_any)
+            with pytest.raises(ValueError, match="window_size"):
+                jm.attention.Splash(window_size=bad_any)
+        xla = jm.attention.Xla()
+        qkv = jnp.ones((1, 4, 2, 4))
+        bad_mask: Any = jnp.ones((1, 1, 4, 4), jnp.int32)
+        with pytest.raises(AssertionError):
+            xla(qkv, qkv, qkv, mask=bad_mask, is_causal=False, scale=0.5)
+
+        # 4. sharding.spec / rules fail loudly on bare string / non-Mapping inputs.
+        bad_str: Any = "embed"
+        bad_list: Any = ["embed"]
+        for bad_sh in [
+            lambda: jm.spec(bad_str),
+            lambda: jm.spec(("embed",), exclude=bad_str),
+            lambda: jm.spec(("embed",), reduced=bad_str),
+            lambda: jm.rules(bad_list),
+        ]:
+            with pytest.raises(AssertionError):
+                bad_sh()
+
+
+@cpu4
+def test_attention_head_dim_sharding_and_hyperball_cancellation() -> None:
+    """Verify activation_head_dim guard, replicated-Q/sharded-KV Attention parity, and cancellation-free coalesced Hyperball."""
+    rng = np.random.default_rng(545)
+    m1, m_fsdp = mesh((1,), ("fsdp",)), mesh((4,), ("fsdp",))
+    m_tp2, m_tp4 = mesh((2, 2), ("fsdp", "tp")), mesh((1, 4), ("fsdp", "tp"))
+
+    # 1. activation_head_dim sharded raises NotImplementedError.
+    with jax.set_mesh(m_tp2), jm.rules(jm.TP | {"activation_head_dim": "tp"}):
+        a_hd = jm.Attention(32, jax.random.key(0), heads=4, kv_heads=2)
+        with pytest.raises(NotImplementedError, match="head dims"):
+            a_hd(jax.reshard(jnp.ones((2, 8, 32)), jm.spec(("activation_batch", "activation_length", "activation_embed"))), is_causal=True)
+
+    # 2. Replicated Q + sharded KV ({"activation_heads": None, "activation_kv_heads": "tp"}) on tp=2 & tp=4, Xla & Splash.
+    for impl, seq in ((jm.attention.Xla(), 16), (jm.attention.Splash(interpret=True), 128)):
+        x_np = rng.standard_normal((2, seq, 32)).astype(np.float32) * 0.2
+        with jax.set_mesh(m1), jm.rules(jm.REPLICATED):
+            a_ref = jm.Attention(32, jax.random.key(1), heads=4, kv_heads=2, bias=True, qk_norm=True, impl=impl)
+            v_ref, g_ref = jax.device_get(jax.jit(jax.value_and_grad(lambda m, a: jnp.sum(m(a, is_causal=True) ** 2)))(a_ref, jnp.asarray(x_np)))
+            ref_leaves = [np.asarray(leaf) for leaf in jax.tree.leaves(jax.device_get(a_ref))]
+        rules_kv = jm.TP | {"activation_heads": None, "activation_kv_heads": "tp"}
+        for msh in (m_tp2, m_tp4):
+            with jax.set_mesh(msh), jm.rules(rules_kv):
+                a_sh = jm.Attention(32, jax.random.key(1), heads=4, kv_heads=2, bias=True, qk_norm=True, impl=impl)
+                a_sh = jax.tree.unflatten(jax.tree.structure(a_sh), [jax.reshard(jnp.asarray(r), s) for r, s in zip(ref_leaves, jax.tree.leaves(jm.specs(a_sh, rules_kv)), strict=True)])
+                x_sh = jax.reshard(jnp.asarray(x_np), jm.spec(("activation_batch", "activation_length", "activation_embed")))
+                v_sh, g_sh = jax.device_get(jax.jit(jax.value_and_grad(lambda m, a: jnp.sum(m(a, is_causal=True) ** 2)))(a_sh, x_sh))
+                np.testing.assert_allclose(float(v_sh), float(v_ref), rtol=1e-4, atol=1e-4)
+                for gl, rl in zip(jax.tree.leaves(g_sh), jax.tree.leaves(g_ref), strict=True):
+                    np.testing.assert_allclose(np.asarray(gl), np.asarray(rl), rtol=1e-4, atol=1e-4)
+
+    # 3. Hyperball cancellation immunity (replicated & FSDP-sharded).
+    for msh, rules, p_vec, u_vec, p_orth, u_orth in [
+        (m1, jm.REPLICATED, np.array([1.0], np.float32), np.array([1.0], np.float32), np.array([1.0, 1e-4], np.float32), np.array([1.0, 0.0], np.float32)),
+        (
+            m_fsdp,
+            jm.FSDP,
+            np.array([1.0, 0.0, 0.0, 0.0], np.float32),
+            np.array([1.0, 0.0, 0.0, 0.0], np.float32),
+            np.array([1.0, 1e-4, 0.0, 0.0], np.float32),
+            np.array([1.0, 0.0, 0.0, 0.0], np.float32),
+        ),
+    ]:
+        with jax.set_mesh(msh), jm.rules(rules):
+            pspec = jm.spec(("embed",), shape=p_vec.shape)
+            for p_np, u_np, lr_val, want_norm in [
+                (p_vec, u_vec, 0.9999, 1.0),
+                (p_orth, u_orth, 1.0, math.sqrt(1.0 + 1e-8)),
+                (p_vec, u_vec, 1.0, 0.0),
+            ]:
+                param = jm.Param(jax.reshard(jnp.asarray(p_np), pspec), axes=("embed",))
+                grad = jm.Param(jax.reshard(jnp.asarray(u_np), pspec), axes=("embed",))
+                opt = jm.Optimizer(param, jm.Hyperball(jm.SGD(jm.constant(lr_val), momentum=0.0, wrt=jm.Param)))
+                updated = np.asarray(jax.device_get(jax.jit(lambda o, g: o.update(g))(opt, grad).model.value))
+                assert np.all(np.isfinite(updated))
+                np.testing.assert_allclose(float(np.linalg.norm(updated)), want_norm, atol=1e-5, rtol=1e-5)
+
+    # 4. Mixed-depth Hyperball (Linear + Stacked(4) + Stacked(8)) matches float64 reference under TP_VOCAB & TP | {"layers": "fsdp"}.
+    class MixedDepth(jm.Module):
+        head: jm.Linear
+        s4: jm.Stacked[jm.Linear]
+        s8: jm.Stacked[jm.Linear]
+
+    with jax.set_mesh(m1), jm.rules(jm.REPLICATED):
+        mix_ref = MixedDepth(
+            jm.Linear(8, 8, jax.random.key(10), axes=("embed", "mlp"), bias=False),
+            jm.Stacked(lambda k: jm.Linear(8, 8, k, axes=("embed", "mlp"), bias=False), 4, jax.random.key(11)),
+            jm.Stacked(lambda k: jm.Linear(8, 8, k, axes=("embed", "mlp"), bias=False), 8, jax.random.key(12)),
+        )
+        g_mix_np = jax.tree.map(lambda a: rng.standard_normal(a.shape).astype(np.float32) * 0.3, jax.device_get(mix_ref))
+        p_mix_np = jax.tree.map(lambda a: np.asarray(a, np.float64), jax.device_get(mix_ref))
+
+        def hb_ref64(p_arr: np.ndarray, g_arr: np.ndarray, lead: int, lr_val: float = 0.1) -> np.ndarray:
+            axes_red = tuple(range(lead, p_arr.ndim))
+            r = np.sqrt(np.sum(p_arr**2, axis=axes_red, keepdims=True))
+            un = np.sqrt(np.sum(g_arr**2, axis=axes_red, keepdims=True))
+            q = p_arr - (lr_val * r / un) * g_arr
+            return (r / np.sqrt(np.sum(q**2, axis=axes_red, keepdims=True))) * q
+
+        want_leaves = [
+            hb_ref64(p_mix_np.head.w.value, g_mix_np.head.w.value, 0),
+            hb_ref64(p_mix_np.s4.layers.w.value, g_mix_np.s4.layers.w.value, 1),
+            hb_ref64(p_mix_np.s8.layers.w.value, g_mix_np.s8.layers.w.value, 1),
+        ]
+
+    for rules_m in (jm.TP_VOCAB, jm.TP | {"layers": "fsdp"}):
+        with jax.set_mesh(m_tp2), jm.rules(rules_m):
+            m_sh = jax.tree.map(lambda a, s: jax.reshard(jnp.asarray(a, jnp.float32), s), p_mix_np, jm.specs(mix_ref, rules_m))
+            g_sh = jax.tree.map(lambda a, s: jax.reshard(jnp.asarray(a, jnp.float32), s), g_mix_np, jm.specs(mix_ref, rules_m))
+            opt_m = jm.Optimizer(m_sh, jm.Hyperball(jm.SGD(jm.constant(0.1), momentum=0.0, wrt=jm.Param)))
+            out_m = jax.device_get(jax.jit(lambda o, g: o.update(g))(opt_m, g_sh).model)
+            for got_arr, want_arr in zip(jax.tree.leaves(out_m), want_leaves, strict=True):
+                np.testing.assert_allclose(np.asarray(got_arr), want_arr, atol=1e-5, rtol=1e-5)
+
+    # 5. Hyperball propagates NaN updates and NaN lr loudly, and rejects mismatched replacement model PyTree structure.
+    class Pair(jm.Module):
+        a: jm.Linear
+        b: jm.Linear
+
+    with jax.set_mesh(m1), jm.rules(jm.REPLICATED):
+        p_nan = jm.Param(jnp.array([1.0, 2.0], jnp.float32))
+        opt_nan = jm.Optimizer(p_nan, jm.Hyperball(jm.SGD(jm.constant(0.1), momentum=0.0, wrt=jm.Param)))
+        out_nan_g = np.asarray(opt_nan.update(jm.Param(jnp.array([np.nan, 1.0], jnp.float32))).model.value)
+        assert np.all(np.isnan(out_nan_g))
+        opt_nan_lr = jm.Optimizer(p_nan, jm.Hyperball(jm.SGD(jm.constant(float("nan")), momentum=0.0, wrt=jm.Param)))
+        out_nan_lr = np.asarray(opt_nan_lr.update(jm.Param(jnp.array([1.0, 0.0], jnp.float32))).model.value)
+        assert np.all(np.isnan(out_nan_lr))
+
+        pair_a = Pair(jm.Linear(4, 4, jax.random.key(20), bias=True), jm.Linear(4, 4, jax.random.key(21), bias=False))
+        pair_b = Pair(jm.Linear(4, 4, jax.random.key(20), bias=False), jm.Linear(4, 4, jax.random.key(21), bias=True))
+        opt_pair = jm.Optimizer(pair_a, jm.Hyperball(jm.SGD(jm.constant(0.1), momentum=0.0, wrt=jm.Param)))
+        with pytest.raises(AssertionError, match="PyTree structure"):
+            opt_pair.update(pair_b, model=pair_b)

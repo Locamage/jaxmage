@@ -1,7 +1,7 @@
-"""Logical axis rules: `(name, mesh_axes)` pairs that map named array axes to mesh axes."""
+"""Map logical axis names to mesh axes with `{name: mesh_axes}` rules."""
 
-import functools
-import threading
+from collections.abc import Mapping
+import contextvars
 from typing import Any
 
 import jax
@@ -9,85 +9,84 @@ import jaxtyping as jt
 
 from jaxmage import module
 
-type Rules = tuple[tuple[str, str | tuple[str, ...] | None], ...]
+type MeshAxis = str | tuple[str, ...] | None
+type Axis = str | tuple[str | None, ...] | None
+type Axes = tuple[Axis, ...]
+type Rules = Mapping[str, MeshAxis]
 
-REPLICATED: Rules = tuple((name, None) for name in ("vocab", "embed", "mlp", "heads", "conv_in", "conv_out", "layers", "batch", "length", "act_embed", "act_mlp", "act_heads", "act_vocab"))
-DP: Rules = (*REPLICATED, ("batch", ("data", "fsdp")))
-FSDP: Rules = (*DP, ("vocab", "fsdp"), ("embed", "fsdp"), ("mlp", "fsdp"), ("heads", "fsdp"))
-TP: Rules = (*DP, ("vocab", "fsdp"), ("embed", "fsdp"), ("mlp", "tp"), ("heads", "tp"), ("act_mlp", "tp"), ("act_heads", "tp"))
-TP_VOCAB: Rules = (*DP, ("vocab", ("tp", "fsdp")), ("embed", "fsdp"), ("mlp", "tp"), ("heads", "tp"), ("act_mlp", "tp"), ("act_heads", "tp"), ("act_vocab", ("tp", "fsdp")))
+_AXES = "layers vocab embed mlp heads kv_heads norm conv_in conv_out activation_batch activation_length activation_kv_length activation_embed activation_mlp activation_heads activation_kv_heads activation_head_dim activation_vocab activation_conv_out"
+REPLICATED: dict[str, MeshAxis] = {name: None for name in _AXES.split()}
+DP: dict[str, MeshAxis] = REPLICATED | {"activation_batch": ("data", "fsdp")}
+FSDP: dict[str, MeshAxis] = DP | {"vocab": "fsdp", "embed": "fsdp", "mlp": "fsdp", "heads": "fsdp", "kv_heads": "fsdp"}
+TP: dict[str, MeshAxis] = FSDP | {"mlp": "tp", "heads": "tp", "kv_heads": "tp", "activation_mlp": "tp", "activation_heads": "tp", "activation_kv_heads": "tp"}
+TP_VOCAB: dict[str, MeshAxis] = TP | {"vocab": ("tp", "fsdp"), "activation_vocab": ("tp", "fsdp")}
 
-
-class _State(threading.local):
-    rules: Rules = DP
-
-
-_STATE = _State()
+_RULES: contextvars.ContextVar[Rules] = contextvars.ContextVar("rules", default=DP)
 
 
 class rules:
-    """Sets this thread's logical sharding rules as a call or context manager. Use `rules(REPLICATED)` inside `shard_map`."""
+    """Set logical sharding rules for this context as a call or `with` block."""
 
     def __init__(self, rules: Rules) -> None:
-        self._previous, _STATE.rules = _STATE.rules, rules
+        assert isinstance(rules, Mapping)
+        self._token = _RULES.set(rules)
 
-    def __enter__(self) -> None:
-        pass
+    def __enter__(self) -> None: ...
 
     def __exit__(self, *exc: object) -> None:
-        _STATE.rules = self._previous
+        _RULES.reset(self._token)
 
 
-def mesh_axes(spec: jax.P | tuple[Any, ...]) -> tuple[str, ...]:
-    """Returns the mesh axes in `spec`, in order."""
-    return tuple(jax.tree.leaves(tuple(spec)))
+def spec(names: Axes, rules: Rules | None = None, *, reduced: Axes = (), exclude: Axes = (), shape: tuple[int, ...] | None = None) -> jax.P:
+    """Return the PartitionSpec for logical axis `names` under `rules` (default: active `jm.rules`)."""
+    assert isinstance(names, tuple) and isinstance(reduced, tuple) and isinstance(exclude, tuple)
+    active, avail = _RULES.get() if rules is None else rules, jax.sharding.get_abstract_mesh().axis_names
 
+    def lookup(axis: Axis) -> list[str]:
+        resolved = (active.get(name) for name in (axis if isinstance(axis, tuple) else (axis,)) if name)
+        return [ax for raw in resolved for ax in ((raw,) if isinstance(raw, str) else (raw or ())) if ax in avail]
 
-def global_array(rows: jt.PyTree, spec: jax.P | None = None) -> Any:
-    """Builds global arrays from process-local rows using `spec` (default: `logical(('batch',))`)."""
-    out = logical(("batch",)) if spec is None else spec
-    return jax.tree.map(lambda r: jax.make_array_from_process_local_data(out, r), rows)
-
-
-@functools.lru_cache(None)
-def spec(names: tuple[str | None, ...], rules: Rules) -> jax.P:
-    """Returns the PartitionSpec for logical axis `names` under `rules`. Each axis takes the unused mesh axes of its rule."""
-    if missing := [n for n in names if n is not None and n not in dict(rules)]:
-        raise ValueError(f"no rule for the logical axes {missing}: add (name, mesh axes) pairs for them")
-    placed = [n for n, m in rules if m is not None]
-    if twice := [n for n in dict.fromkeys(placed) if placed.count(n) > 1]:
-        raise ValueError(f"more than one placement for the logical axes {twice}: give each name one (name, mesh axes) pair, as jm.TP does")
-    by_name = {n: mesh_axes((m,)) for n, m in rules if m is not None}
-    taken: set[str] = set()
+    blocked, used = {ax for name in exclude for ax in lookup(name)}, set[str]()
     entries: list[tuple[str, ...]] = []
-    for name in names:
-        candidates = () if name is None else by_name.get(name, ())
-        axes = tuple(a for a in candidates if a not in taken)
-        taken.update(axes)
+    offset = 0 if shape is None else max(0, len(names) - len(shape))
+    for idx, name in enumerate(names):
+        axes = () if shape is not None and idx >= offset and shape[idx - offset] == 1 else tuple(dict.fromkeys(ax for ax in lookup(name) if ax not in blocked and ax not in used))
         entries.append(axes)
-    return jax.P(*entries)
+        used.update(axes)
+    return jax.P(*entries[offset:], reduced={ax for name in reduced for ax in lookup(name) if ax not in used})
 
 
-def logical(names: tuple[str | None, ...]) -> jax.P:
-    """Returns `spec(names, rules)` under the active `jm.rules`."""
-    return spec(names, _STATE.rules)
+def activation_spec(ndim: int, last: Axis = None, *, reduced: Axes = (), exclude: Axes = (), shape: tuple[int, ...] | None = None) -> jax.P:
+    """Return the PartitionSpec for an activation of rank `ndim` with trailing logical axis `last`."""
+    assert ndim >= 0 and (shape is None or len(shape) == ndim)
+    if ndim == 0:
+        return spec((), reduced=reduced, exclude=exclude, shape=shape)
+    if ndim == 1:
+        lead: Axes = ()
+    elif ndim == 3:
+        lead = ("activation_batch", "activation_length")
+    else:
+        lead = ("activation_batch", *(None,) * (ndim - 2))
+    return spec((*lead, last), reduced=reduced, exclude=exclude, shape=shape)
 
 
-def row_names(n: int) -> tuple[str | None, ...]:
-    """Returns the logical names for an activation's `n` leading axes: `('batch', 'length', None, ...)`."""
-    return ("batch", "length", *(None,) * n)[:n]
+def reshard[T](tree: T, names: Axes, *, reduced: Axes = (), exclude: Axes = ()) -> T:
+    """Reshard each array leaf in `tree` to the logical PartitionSpec for `names`. Keep size-1 axes unsplit."""
+    return jax.tree.map(lambda x: jax.reshard(x, spec(names, reduced=reduced, exclude=exclude, shape=x.shape)), tree)
 
 
-def specs[T](tree: T, rules: Rules) -> T:
-    """Returns `tree` with each array leaf replaced by its PartitionSpec under `rules`. Size-1 axes stay unsplit."""
+def global_array(rows: jt.PyTree[jt.ArrayLike], partition: jax.P | None = None) -> jt.PyTree[jt.Array]:
+    """Build global arrays from process-local rows with `partition` (default: `spec(('activation_batch',))`)."""
+    part = spec(("activation_batch",)) if partition is None else partition
+    return jax.tree.map(lambda row: jax.make_array_from_process_local_data(part, row), rows)
 
-    def leaf(x: Any) -> Any:
-        if not isinstance(x, module.Variable):
-            return jax.typeof(x).sharding.spec
-        if not x.axes:
-            return x.replace(value=jax.typeof(x.value).sharding.spec)
-        names = x.axes[len(x.axes) - x.value.ndim :]
-        full_spec = spec(names, rules)
-        return x.replace(value=jax.P(*(None if n == 1 else a for a, n in zip(full_spec, x.value.shape))))
 
-    return jax.tree.map(leaf, tree, is_leaf=lambda x: isinstance(x, module.Variable))
+def specs[T](tree: T, rules: Rules | None = None) -> T:
+    """Return `tree` with each array leaf replaced by its PartitionSpec under `rules`. Keep size-1 axes unsplit."""
+
+    def leaf(item: Any) -> Any:
+        if isinstance(item, module.Variable):
+            return item.replace(value=spec(item.axes, rules, shape=item.value.shape) if item.axes else jax.typeof(item.value).sharding.spec)
+        return jax.typeof(item).sharding.spec
+
+    return jax.tree.map(leaf, tree, is_leaf=lambda item: isinstance(item, module.Variable))
