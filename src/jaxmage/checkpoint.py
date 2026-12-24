@@ -99,9 +99,7 @@ class Checkpoints(contextlib.AbstractContextManager):
         self.orbax.wait()
         found = self.orbax.latest if step is None else next((ckpt for ckpt in self.orbax.checkpoints if ckpt.step == step), None)
         target = step if found is None else found.step
-        if target is None or (found is not None and not (found.path / "data").exists()):
-            return None
-        return self.orbax.load_checkpointables(target, {"data": into})["data"]
+        return None if target is None or (found is not None and not (found.path / "data").exists()) else self.orbax.load_checkpointables(target, {"data": into})["data"]
 
     def metadata(self, step: int | None = None) -> dict[str, Json] | None:
         """Return custom metadata at `step` (default: latest) without array loads, or None if none exists."""

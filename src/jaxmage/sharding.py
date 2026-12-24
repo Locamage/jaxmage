@@ -61,13 +61,8 @@ def activation_spec(ndim: int, last: Axis = None, *, reduced: Axes = (), exclude
     assert ndim >= 0 and (shape is None or len(shape) == ndim)
     if ndim == 0:
         return spec((), reduced=reduced, exclude=exclude, shape=shape)
-    if ndim == 1:
-        lead: Axes = ()
-    elif ndim == 3:
-        lead = ("activation_batch", "activation_length")
-    else:
-        lead = ("activation_batch", *(None,) * (ndim - 2))
-    return spec((*lead, last), reduced=reduced, exclude=exclude, shape=shape)
+    lead: Axes = ("activation_batch", "activation_length") if ndim == 3 else ("activation_batch", *(None,) * (ndim - 2))
+    return spec((last,) if ndim == 1 else (*lead, last), reduced=reduced, exclude=exclude, shape=shape)
 
 
 def reshard[T](tree: T, names: Axes, *, reduced: Axes = (), exclude: Axes = ()) -> T:

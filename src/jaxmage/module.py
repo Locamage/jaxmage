@@ -35,9 +35,8 @@ class Module:
 
     def replace(self, **changes: Any) -> Self:
         """Return a copy with the given fields changed."""
-        extra = changes.keys() - self.__dataclass_fields__
-        if extra:
-            raise TypeError(f"{type(self).__name__}.replace() got unexpected keyword arguments: {sorted(extra)}")
+        if changes.keys() - self.__dataclass_fields__:
+            raise TypeError(f"{type(self).__name__}.replace() got unexpected keyword arguments: {sorted(changes.keys() - self.__dataclass_fields__)}")
         obj = object.__new__(type(self))
         obj.__dict__ = self.__dict__ | changes
         return obj
