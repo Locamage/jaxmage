@@ -400,30 +400,53 @@ class Hyperball(module.Module):
         with jax.named_scope(f"Hyperball({type(self.rule).__name__})"):
             lr = self.rule.lr(position)
             updates, inner = self.rule.direction(grads, state[0], step)
+            param_vars, treedef = jax.tree.flatten(params, is_leaf=lambda x: isinstance(x, module.Variable))
+            update_vars = jax.tree.leaves(updates, is_leaf=lambda x: isinstance(x, module.Variable))
+            radius_vars = jax.tree.leaves(state[1], is_leaf=lambda x: isinstance(x, module.Variable))
 
-            def project(param: module.Variable, update: module.Variable, radius: module.Variable) -> module.Variable:
-                assert param.value.shape == update.value.shape, f"param shape {param.value.shape} != update shape {update.value.shape}"
-                lead, r = _layers(param), radius.value
-                p, u = param.value.astype(jnp.float32), update.value.astype(jnp.float32)
-                spec = jax.typeof(p).sharding.spec
-                keep, red = spec.partitions[:lead], frozenset(jax.tree.leaves(spec.partitions[lead:]))
-                axes, out_sharding = tuple(range(lead, p.ndim)), jax.P(*keep, unreduced=set(red))
-                pp = jax.lax.reduce_sum(p * p, axes, out_sharding=out_sharding)
-                uu = jax.lax.reduce_sum(u * u, axes, out_sharding=out_sharding)
-                pu = jax.lax.reduce_sum(p * u, axes, out_sharding=out_sharding)
-                if red:
-                    lead_shape = (*p.shape[:lead], 1)
-                    dots = jax.lax.concatenate([pp.reshape(lead_shape), uu.reshape(lead_shape), pu.reshape(lead_shape)], dimension=lead)
-                    pp, uu, pu = jax.lax.split(jax.reshard(dots, jax.P(*keep, None)), (1, 1, 1), axis=lead)
-                broadcast_shape = (*p.shape[:lead], *(1,) * (p.ndim - lead))
-                pp, uu, pu = pp.reshape(broadcast_shape), uu.reshape(broadcast_shape), pu.reshape(broadcast_shape)
+            def norm_sq_all(arrays: list[jt.Array], leads: list[int]) -> list[jt.Array]:
+                grouped: dict[tuple[tuple[Any, ...], tuple[int, ...], frozenset[str]], list[tuple[int, jt.Array, tuple[int, ...]]]] = {}
+                out: list[Any] = [None] * len(arrays)
+                for idx, (arr, lead) in enumerate(zip(arrays, leads, strict=True)):
+                    spec = jax.typeof(arr).sharding.spec
+                    keep, red = spec.partitions[:lead], frozenset(jax.tree.leaves(spec.partitions[lead:]))
+                    local = jax.lax.reduce_sum(arr * arr, tuple(range(lead, arr.ndim)), out_sharding=jax.P(*keep, unreduced=set(red)))
+                    bcast = (*arr.shape[:lead], *(1,) * (arr.ndim - lead))
+                    if red:
+                        sharded_keep = keep if any(keep) else ()
+                        grouped.setdefault((sharded_keep, local.shape[: len(sharded_keep)], red), []).append((idx, local, bcast))
+                    else:
+                        out[idx] = local.reshape(bcast)
+                for (keep, lead_shape, _), items in grouped.items():
+                    axis = len(keep)
+                    if len(items) == 1:
+                        idx, local, bcast = items[0]
+                        out[idx] = jax.reshard(local, jax.P(*keep)).reshape(bcast)
+                    else:
+                        flats = [local.reshape(*lead_shape, -1) for _, local, _ in items]
+                        reduced = jax.reshard(jax.lax.concatenate(flats, dimension=axis), jax.P(*keep, None))
+                        for (idx, _, bcast), part in zip(items, jax.lax.split(reduced, [flat.shape[axis] for flat in flats], axis=axis), strict=True):
+                            out[idx] = part.reshape(bcast)
+                assert all(item is not None for item in out)
+                return out
+
+            leads = [_layers(var) for var in param_vars]
+            p_vals = [var.value.astype(jnp.float32) for var in param_vars]
+            u_vals = [var.value.astype(jnp.float32) for var in update_vars]
+            for param_var, update_var in zip(param_vars, update_vars, strict=True):
+                assert param_var.value.shape == update_var.value.shape, f"param shape {param_var.value.shape} != update shape {update_var.value.shape}"
+            has_us, q_vals = [], []
+            for p, u, r_var, uu in zip(p_vals, u_vals, radius_vars, norm_sq_all(u_vals, leads), strict=True):
                 has_u = uu > 0.0
-                step_r = jnp.where(has_u, lr * r, 0.0)
-                alpha = step_r / jnp.sqrt(jnp.where(has_u, uu, 1.0))
-                denom = jnp.maximum(jnp.sqrt(jnp.maximum(pp - 2.0 * alpha * pu + step_r * step_r, 0.0)), 1e-30)
-                return param.replace(value=((r / denom) * (p - alpha * u)).astype(param.value.dtype))
-
-            return jax.tree.map(project, params, updates, state[1], is_leaf=lambda x: isinstance(x, module.Variable)), (inner, state[1])
+                alpha = jnp.where(has_u, lr * r_var.value, 0.0) / jnp.sqrt(jnp.where(has_u, uu, 1.0))
+                has_us.append(has_u)
+                q_vals.append(jnp.where(has_u, p - alpha * u, p))
+            next_vars = []
+            for param_var, r_var, p, has_u, q, qq in zip(param_vars, radius_vars, p_vals, has_us, q_vals, norm_sq_all(q_vals, leads), strict=True):
+                has_q = qq > 0.0
+                scaled = jnp.where(has_q, (r_var.value / jnp.sqrt(jnp.where(has_q, qq, 1.0))) * q, 0.0)
+                next_vars.append(param_var.replace(value=jnp.where(has_u, scaled, p).astype(param_var.value.dtype)))
+            return treedef.unflatten(next_vars), (inner, state[1])
 
 
 class Frozen(module.Module):

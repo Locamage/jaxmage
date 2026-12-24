@@ -364,8 +364,8 @@ class Attention(module.Module):
         assert x.ndim == 3 and (k is None or (k.ndim == 3 and k.shape[0] == x.shape[0])) and (v is None or (v.ndim == 3 and k is not None and k.shape[:2] == v.shape[:2])), f"bad inputs: {x.shape}"
         assert self.impl.layout in ("bthk", "bhtk"), f"unsupported attention layout: {self.impl.layout!r}"
         row_axes = ("activation_batch", "activation_length")
-        if sharding.spec(row_axes)[1]:
-            raise NotImplementedError("attention needs whole sequences on each device")
+        if any(sharding.spec(("activation_length", "activation_head_dim"))):
+            raise NotImplementedError("attention needs whole sequences and head dims on each device")
         if k is not None and segment_ids is not None and not isinstance(segment_ids, tuple) and x.shape[1] != k.shape[1]:
             raise ValueError("cross-attention with different sequence lengths needs a (q, kv) segment_ids tuple")
         head_major, q_axis, mesh = self.impl.layout == "bhtk", self.q.out_axis, jax.sharding.get_abstract_mesh().shape
@@ -402,14 +402,13 @@ class Attention(module.Module):
         q_heads, k_heads = (q_heads if self.q_norm is None else self.q_norm(q_heads)), (k_heads if self.k_norm is None else self.k_norm(k_heads))
         q_heads, k_heads = (q_heads if q_rope is None else apply_rope(q_heads, q_rope, self.impl.layout)), (k_heads if kv_rope is None else apply_rope(k_heads, kv_rope, self.impl.layout))
         q_axes = ("activation_batch", q_axis, "activation_length", "activation_head_dim") if head_major else (*row_axes, q_axis, "activation_head_dim")
-        if self.kv_heads > 1 and q_shards > 1:
+        if sharding.spec((k_lin.out_axis,)) != sharding.spec((q_axis,)):
             if self.kv_heads % q_shards == 0:
-                if sharding.spec((k_lin.out_axis,)) != sharding.spec((q_axis,)):
-                    k_heads, v_heads = sharding.reshard((k_heads, v_heads), q_axes)
-            elif q_shards % self.kv_heads == 0:
+                k_heads, v_heads = sharding.reshard((k_heads, v_heads), q_axes)
+            elif self.kv_heads > 1 and q_shards % self.kv_heads == 0:
                 head_axis, rep = (1 if head_major else 2), q_shards // self.kv_heads
                 k_heads, v_heads = sharding.reshard((jnp.repeat(k_heads, rep, axis=head_axis), jnp.repeat(v_heads, rep, axis=head_axis)), q_axes)
-            else:
+            elif self.kv_heads > 1:
                 raise ValueError(f"kv_heads ({self.kv_heads}) and head mesh shards ({q_shards}) must divide each other")
         attn_spec = sharding.spec(q_axes, shape=q_heads.shape)
         mask = sharding.reshard(mask, ("activation_batch", q_axis, "activation_length", "activation_kv_length"))

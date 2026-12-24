@@ -5257,3 +5257,98 @@ def test_core_checkpoint_metadata_logger_attention_and_sharding_guards() -> None
         ]:
             with pytest.raises(AssertionError):
                 bad_sh()
+
+
+@cpu4
+def test_attention_head_dim_sharding_and_hyperball_cancellation() -> None:
+    """Verify activation_head_dim guard, replicated-Q/sharded-KV Attention parity, and cancellation-free coalesced Hyperball."""
+    rng = np.random.default_rng(545)
+    m1, m_fsdp = mesh((1,), ("fsdp",)), mesh((4,), ("fsdp",))
+    m_tp2, m_tp4 = mesh((2, 2), ("fsdp", "tp")), mesh((1, 4), ("fsdp", "tp"))
+
+    # 1. activation_head_dim sharded raises NotImplementedError.
+    with jax.set_mesh(m_tp2), jm.rules(jm.TP | {"activation_head_dim": "tp"}):
+        a_hd = jm.Attention(32, jax.random.key(0), heads=4, kv_heads=2)
+        with pytest.raises(NotImplementedError, match="head dims"):
+            a_hd(jax.reshard(jnp.ones((2, 8, 32)), jm.spec(("activation_batch", "activation_length", "activation_embed"))), is_causal=True)
+
+    # 2. Replicated Q + sharded KV ({"activation_heads": None, "activation_kv_heads": "tp"}) on tp=2 & tp=4, Xla & Splash.
+    for impl, seq in ((jm.attention.Xla(), 16), (jm.attention.Splash(interpret=True), 128)):
+        x_np = rng.standard_normal((2, seq, 32)).astype(np.float32) * 0.2
+        with jax.set_mesh(m1), jm.rules(jm.REPLICATED):
+            a_ref = jm.Attention(32, jax.random.key(1), heads=4, kv_heads=2, bias=True, qk_norm=True, impl=impl)
+            v_ref, g_ref = jax.device_get(jax.jit(jax.value_and_grad(lambda m, a: jnp.sum(m(a, is_causal=True) ** 2)))(a_ref, jnp.asarray(x_np)))
+            ref_leaves = [np.asarray(leaf) for leaf in jax.tree.leaves(jax.device_get(a_ref))]
+        rules_kv = jm.TP | {"activation_heads": None, "activation_kv_heads": "tp"}
+        for msh in (m_tp2, m_tp4):
+            with jax.set_mesh(msh), jm.rules(rules_kv):
+                a_sh = jm.Attention(32, jax.random.key(1), heads=4, kv_heads=2, bias=True, qk_norm=True, impl=impl)
+                a_sh = jax.tree.unflatten(jax.tree.structure(a_sh), [jax.reshard(jnp.asarray(r), s) for r, s in zip(ref_leaves, jax.tree.leaves(jm.specs(a_sh, rules_kv)), strict=True)])
+                x_sh = jax.reshard(jnp.asarray(x_np), jm.spec(("activation_batch", "activation_length", "activation_embed")))
+                v_sh, g_sh = jax.device_get(jax.jit(jax.value_and_grad(lambda m, a: jnp.sum(m(a, is_causal=True) ** 2)))(a_sh, x_sh))
+                np.testing.assert_allclose(float(v_sh), float(v_ref), rtol=1e-4, atol=1e-4)
+                for gl, rl in zip(jax.tree.leaves(g_sh), jax.tree.leaves(g_ref), strict=True):
+                    np.testing.assert_allclose(np.asarray(gl), np.asarray(rl), rtol=1e-4, atol=1e-4)
+
+    # 3. Hyperball cancellation immunity (replicated & FSDP-sharded).
+    for msh, rules, p_vec, u_vec, p_orth, u_orth in [
+        (m1, jm.REPLICATED, np.array([1.0], np.float32), np.array([1.0], np.float32), np.array([1.0, 1e-4], np.float32), np.array([1.0, 0.0], np.float32)),
+        (
+            m_fsdp,
+            jm.FSDP,
+            np.array([1.0, 0.0, 0.0, 0.0], np.float32),
+            np.array([1.0, 0.0, 0.0, 0.0], np.float32),
+            np.array([1.0, 1e-4, 0.0, 0.0], np.float32),
+            np.array([1.0, 0.0, 0.0, 0.0], np.float32),
+        ),
+    ]:
+        with jax.set_mesh(msh), jm.rules(rules):
+            pspec = jm.spec(("embed",), shape=p_vec.shape)
+            for p_np, u_np, lr_val, want_norm in [
+                (p_vec, u_vec, 0.9999, 1.0),
+                (p_orth, u_orth, 1.0, math.sqrt(1.0 + 1e-8)),
+                (p_vec, u_vec, 1.0, 0.0),
+            ]:
+                param = jm.Param(jax.reshard(jnp.asarray(p_np), pspec), axes=("embed",))
+                grad = jm.Param(jax.reshard(jnp.asarray(u_np), pspec), axes=("embed",))
+                opt = jm.Optimizer(param, jm.Hyperball(jm.SGD(jm.constant(lr_val), momentum=0.0, wrt=jm.Param)))
+                updated = np.asarray(jax.device_get(jax.jit(lambda o, g: o.update(g))(opt, grad).model.value))
+                assert np.all(np.isfinite(updated))
+                np.testing.assert_allclose(float(np.linalg.norm(updated)), want_norm, atol=1e-5, rtol=1e-5)
+
+    # 4. Mixed-depth Hyperball (Linear + Stacked(4) + Stacked(8)) matches float64 reference under TP_VOCAB & TP | {"layers": "fsdp"}.
+    class MixedDepth(jm.Module):
+        head: jm.Linear
+        s4: jm.Stacked[jm.Linear]
+        s8: jm.Stacked[jm.Linear]
+
+    with jax.set_mesh(m1), jm.rules(jm.REPLICATED):
+        mix_ref = MixedDepth(
+            jm.Linear(8, 8, jax.random.key(10), axes=("embed", "mlp"), bias=False),
+            jm.Stacked(lambda k: jm.Linear(8, 8, k, axes=("embed", "mlp"), bias=False), 4, jax.random.key(11)),
+            jm.Stacked(lambda k: jm.Linear(8, 8, k, axes=("embed", "mlp"), bias=False), 8, jax.random.key(12)),
+        )
+        g_mix_np = jax.tree.map(lambda a: rng.standard_normal(a.shape).astype(np.float32) * 0.3, jax.device_get(mix_ref))
+        p_mix_np = jax.tree.map(lambda a: np.asarray(a, np.float64), jax.device_get(mix_ref))
+
+        def hb_ref64(p_arr: np.ndarray, g_arr: np.ndarray, lead: int, lr_val: float = 0.1) -> np.ndarray:
+            axes_red = tuple(range(lead, p_arr.ndim))
+            r = np.sqrt(np.sum(p_arr**2, axis=axes_red, keepdims=True))
+            un = np.sqrt(np.sum(g_arr**2, axis=axes_red, keepdims=True))
+            q = p_arr - (lr_val * r / un) * g_arr
+            return (r / np.sqrt(np.sum(q**2, axis=axes_red, keepdims=True))) * q
+
+        want_leaves = [
+            hb_ref64(p_mix_np.head.w.value, g_mix_np.head.w.value, 0),
+            hb_ref64(p_mix_np.s4.layers.w.value, g_mix_np.s4.layers.w.value, 1),
+            hb_ref64(p_mix_np.s8.layers.w.value, g_mix_np.s8.layers.w.value, 1),
+        ]
+
+    for rules_m in (jm.TP_VOCAB, jm.TP | {"layers": "fsdp"}):
+        with jax.set_mesh(m_tp2), jm.rules(rules_m):
+            m_sh = jax.tree.map(lambda a, s: jax.reshard(jnp.asarray(a, jnp.float32), s), p_mix_np, jm.specs(mix_ref, rules_m))
+            g_sh = jax.tree.map(lambda a, s: jax.reshard(jnp.asarray(a, jnp.float32), s), g_mix_np, jm.specs(mix_ref, rules_m))
+            opt_m = jm.Optimizer(m_sh, jm.Hyperball(jm.SGD(jm.constant(0.1), momentum=0.0, wrt=jm.Param)))
+            out_m = jax.device_get(jax.jit(lambda o, g: o.update(g))(opt_m, g_sh).model)
+            for got_arr, want_arr in zip(jax.tree.leaves(out_m), want_leaves, strict=True):
+                np.testing.assert_allclose(np.asarray(got_arr), want_arr, atol=1e-5, rtol=1e-5)

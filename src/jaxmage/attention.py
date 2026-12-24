@@ -37,7 +37,8 @@ class Xla:
     """Wrap `jax.nn.dot_product_attention` as an attention kernel.
 
     Set `implementation` to `"xla"` to build `(q_seq, kv_seq)` scores, or `"cudnn"` for fused GPU attention. Set
-    `window_size` to `(left, right)` (None means unbounded) for local sliding-window attention.
+    `window_size` to `(left, right)` (None means unbounded) for local sliding-window attention. The `"cudnn"`
+    implementation supports causal local windows only.
     """
 
     implementation: Literal["xla", "cudnn"] = "xla"
