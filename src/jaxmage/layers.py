@@ -1,8 +1,8 @@
 """Define neural network layers. Layers with parameters take `dtype` (compute) and `param_dtype` (storage)."""
 
 from collections.abc import Callable, Sequence
+import contextlib
 from functools import partial
-import math
 from typing import Any, Literal, Self, TypedDict, Unpack
 
 import jax
@@ -145,7 +145,7 @@ class Conv(module.Module):
         if self.groups == 1:
             y = conv(x, w, out_sharding=out_spec)
         else:
-            out_shards = math.prod(jax.sharding.get_abstract_mesh().shape[ax] for ax in jax.tree.leaves(out_spec[-1]))
+            out_shards = sharding.axis_size(jax.P(out_spec[-1]))
             if self.groups % out_shards:
                 if out_shards % self.groups:
                     raise ValueError(f"groups ({self.groups}) and conv_out mesh shards ({out_shards}) must divide each other")
@@ -329,11 +329,12 @@ class Attention(module.Module):
             raise ValueError(f"dim ({dim}) must be divisible by positive heads ({heads}), heads divisible by kv_heads ({kv_heads}), and head_dim ({head_dim}) positive")
         assert isinstance(qk_norm, bool) or callable(qk_norm), f"qk_norm must be bool or callable, got {qk_norm!r}"
         q_key, k_key, v_key, out_key = jax.random.split(key, 4)
-        kv_shards = math.prod(jax.sharding.get_abstract_mesh().shape[ax] for ax in jax.tree.leaves(sharding.spec(("activation_kv_heads",)).partitions))
-        q_axis, kv_axis = (None if heads == 1 else "heads"), (None if kv_heads == 1 or kv_heads % kv_shards else "kv_heads")
+        q_axis, kv_axis = (None if heads == 1 else "heads"), (None if kv_heads == 1 else "kv_heads")
         q_dim, kv_dim = heads * head_dim, kv_heads * head_dim
         lin = partial(Linear, **_Opts({"bias": False, **opts}))
-        self.q, self.k, self.v = lin(dim, q_dim, q_key, axes=("embed", q_axis)), lin(dim, kv_dim, k_key, axes=("embed", kv_axis)), lin(dim, kv_dim, v_key, axes=("embed", kv_axis))
+        self.q = lin(dim, q_dim, q_key, axes=("embed", q_axis))
+        with sharding.rules(kv_heads=None, activation_kv_heads=None) if kv_heads % sharding.axis_size("activation_kv_heads") else contextlib.nullcontext():
+            self.k, self.v = lin(dim, kv_dim, k_key, axes=("embed", kv_axis)), lin(dim, kv_dim, v_key, axes=("embed", kv_axis))
         self.out = lin(q_dim, dim, out_key, axes=(q_axis, "embed")) if out_init is None else lin(q_dim, dim, out_key, w_init=out_init, axes=(q_axis, "embed"))
         norm: Callable[..., Act] | bool = RMSNorm if qk_norm is True else qk_norm
         q_dtype, param_dtype = opts.get("preferred_element_type") or opts.get("dtype", jnp.float32), opts.get("param_dtype", jnp.float32)
@@ -352,40 +353,38 @@ class Attention(module.Module):
             raise NotImplementedError("attention needs whole sequences and head dims on each device")
         if k is not None and segment_ids is not None and not isinstance(segment_ids, tuple) and x.shape[1] != k.shape[1]:
             raise ValueError("cross-attention with different sequence lengths needs a (q, kv) segment_ids tuple")
-        head_major, q_axis, mesh = self.impl.layout == "bhtk", self.q.out_axis, jax.sharding.get_abstract_mesh().shape
-        q_shards, kv_shards = (math.prod(mesh[ax] for ax in jax.tree.leaves(sharding.spec((axis,)).partitions)) for axis in (q_axis, self.k.out_axis))
-        k_lin, v_lin = self.k, self.v
-        if self.kv_heads % kv_shards:
-            k_lin, v_lin = (lin.replace(w=lin.w.replace(axes=(None, lin.w.axes[-1])), b=None if lin.b is None else lin.b.replace(axes=()), out_axis=None) for lin in (self.k, self.v))
-        q_spec, kv_spec = (sharding.activation_spec(3, "activation_embed", reduced=(axis,), shape=x.shape) for axis in (q_axis, k_lin.out_axis))
-        in_spec = jax.P(*q_spec.partitions)
-        q_in = jnp.asarray(x, self.q.dtype, out_sharding=in_spec)
-        k_in = q_in if k is None else jnp.asarray(k, k_lin.dtype, out_sharding=in_spec)
-        k_in = jax.reshard(k_in, kv_spec) if v is None and kv_spec.reduced else k_in
-        q_in, v_in = (k_in if k is None and q_spec.reduced == kv_spec.reduced else q_in), (k_in if v is None else jnp.asarray(v, v_lin.dtype, out_sharding=in_spec))
+        head_major, q_axis = self.impl.layout == "bhtk", self.q.out_axis
+        q_shards = sharding.axis_size(q_axis)
+        kv_head_axis = q_axis if self.kv_heads > 1 and self.kv_heads % q_shards == 0 else None
+        with sharding.rules(kv_heads=None, activation_kv_heads=None) if self.kv_heads % sharding.axis_size(self.k.out_axis) else contextlib.nullcontext():
+            q_spec, kv_spec = (sharding.activation_spec(3, "activation_embed", reduced=(axis,), shape=x.shape) for axis in (q_axis, self.k.out_axis))
+            in_spec = jax.P(*q_spec.partitions)
+            q_in = jnp.asarray(x, self.q.dtype, out_sharding=in_spec)
+            k_in = q_in if k is None else jnp.asarray(k, self.k.dtype, out_sharding=in_spec)
+            if v is None and kv_spec.reduced:
+                k_in = jax.reshard(k_in, kv_spec)
+            q_in = k_in if k is None and q_spec.reduced == kv_spec.reduced else q_in
+            v_in = k_in if v is None else jnp.asarray(v, self.v.dtype, out_sharding=in_spec)
 
-        def project(lin: Linear, inp: jt.Float[jt.Array, "batch seq dim"], num_heads: int) -> jt.Float[jt.Array, "batch d1 d2 head_dim"]:
-            out_shape = (inp.shape[0], inp.shape[1], num_heads, self.head_dim)
-            y = jnp.reshape(lin(inp), out_shape, out_sharding=sharding.spec((*row_axes, lin.out_axis, "activation_head_dim"), shape=out_shape))
-            return ad_checkpoint.checkpoint_name(jnp.swapaxes(y, 1, 2) if head_major else y, "qkv")
+            def project(lin: Linear, inp: jt.Float[jt.Array, "batch seq dim"], num_heads: int, head_axis: str | None) -> jt.Float[jt.Array, "batch d1 d2 head_dim"]:
+                out_shape = (inp.shape[0], inp.shape[1], num_heads, self.head_dim)
+                y = jnp.reshape(lin(inp), out_shape, out_sharding=sharding.spec((*row_axes, head_axis, "activation_head_dim"), shape=out_shape))
+                return ad_checkpoint.checkpoint_name(jnp.swapaxes(y, 1, 2) if head_major else y, "qkv")
 
-        q_heads, k_heads, v_heads = project(self.q, q_in, self.heads), project(k_lin, k_in, self.kv_heads), project(v_lin, v_in, self.kv_heads)
-        q_heads, k_heads = (q_heads if self.q_norm is None else self.q_norm(q_heads)), (k_heads if self.k_norm is None else self.k_norm(k_heads))
+            q_heads = project(self.q, q_in, self.heads, q_axis)
+            k_heads = project(self.k, k_in, self.kv_heads, kv_head_axis)
+            v_heads = project(self.v, v_in, self.kv_heads, kv_head_axis)
+        q_heads = q_heads if self.q_norm is None else self.q_norm(q_heads)
+        k_heads = k_heads if self.k_norm is None else self.k_norm(k_heads)
         if rope is not None:
-            r0, r1 = rope
-            assert isinstance(r0, tuple) == isinstance(r1, tuple), "rope must be (cos, sin) or ((q_cos, q_sin), (kv_cos, kv_sin))"
-            if isinstance(r0, tuple) and isinstance(r1, tuple):
-                q_heads, k_heads = apply_rope(q_heads, r0, self.impl.layout), apply_rope(k_heads, r1, self.impl.layout)
-            elif not isinstance(r0, tuple) and not isinstance(r1, tuple):
-                q_heads, k_heads = apply_rope(q_heads, (r0, r1), self.impl.layout), apply_rope(k_heads, (r0, r1), self.impl.layout)
+            q_rope, kv_rope = rope if isinstance(rope[0], tuple) else (rope, rope)
+            assert isinstance(q_rope, tuple) and isinstance(kv_rope, tuple) and not isinstance(q_rope[0], tuple) and not isinstance(kv_rope[0], tuple), "invalid rope"
+            q_heads, k_heads = apply_rope(q_heads, q_rope, self.impl.layout), apply_rope(k_heads, kv_rope, self.impl.layout)
         q_axes = ("activation_batch", q_axis, "activation_length", "activation_head_dim") if head_major else (*row_axes, q_axis, "activation_head_dim")
-        if sharding.spec((k_lin.out_axis,)) != sharding.spec((q_axis,)):
-            if self.kv_heads % q_shards == 0:
-                k_heads, v_heads = sharding.reshard((k_heads, v_heads), q_axes)
-            elif self.kv_heads > 1 and q_shards % self.kv_heads == 0:
-                k_heads, v_heads = sharding.reshard(tuple(jnp.repeat(h, q_shards // self.kv_heads, axis=1 if head_major else 2) for h in (k_heads, v_heads)), q_axes)
-            elif self.kv_heads > 1:
+        if self.kv_heads > 1 and self.kv_heads % q_shards:
+            if q_shards % self.kv_heads:
                 raise ValueError(f"kv_heads ({self.kv_heads}) and head mesh shards ({q_shards}) must divide each other")
+            k_heads, v_heads = sharding.reshard(tuple(jnp.repeat(h, q_shards // self.kv_heads, axis=1 if head_major else 2) for h in (k_heads, v_heads)), q_axes)
         segs = segment_ids if segment_ids is None or isinstance(segment_ids, tuple) else (segment_ids, segment_ids)
         mask = sharding.reshard(mask, ("activation_batch", q_axis, "activation_length", "activation_kv_length"))
         run = jax.shard_map(partial(self.impl, is_causal=is_causal, scale=self.scale), out_specs=sharding.spec(q_axes, shape=q_heads.shape), check_vma=isinstance(self.impl, attention.Xla))

@@ -3225,6 +3225,11 @@ def test_grouped_conv_sharded_norms_and_size_one() -> None:
     with jax.set_mesh(m_tp2):
         assert jm.sharding.spec(("mlp", "embed"), jm.FSDP, shape=(1, 64)) == jax.P(None, "fsdp")
         assert jm.sharding.spec(("layers", "mlp", "embed"), jm.FSDP | {"layers": "fsdp"}, shape=(1, 64)) == jax.P(None, None)
+        with jm.rules(jm.TP):
+            assert jm.sharding.axis_size("activation_heads") == 2 and jm.sharding.axis_size(jax.P("fsdp", "tp")) == 4
+            with jm.rules(kv_heads=None, activation_kv_heads=None):
+                assert jm.spec(("kv_heads", "embed")) == jax.P(None, "fsdp") and jm.sharding.axis_size("activation_kv_heads") == 1
+            assert jm.spec(("kv_heads", "embed")) == jax.P("tp", "fsdp")
         with jm.rules(jm.TP_VOCAB | {"norm": "tp"}):
             x1 = jnp.ones((1, 4, 1), out_sharding=jax.P(None, None, None))
             for fn1 in (

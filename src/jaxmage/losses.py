@@ -8,6 +8,8 @@ import jax
 import jax.numpy as jnp
 import jaxtyping as jt
 
+from jaxmage import sharding
+
 type Scalar = jt.Float32[jt.Array, ""]
 type Bias = jt.Float[jt.ArrayLike, ""] | None
 type Features = jt.Float[jt.Array, "*rows dim"]
@@ -179,7 +181,7 @@ def fused_loss(
             delta = (dw, None if bias_arr is None else jnp.einsum("ij->", grad_logits, out_sharding=all_unreduced), jnp.einsum("i->", _mask(loss, mask_chunk), out_sharding=row_unreduced))
             return (delta if carry is None else jax.tree.map(jnp.add, carry, delta)), (dx, matched)
 
-        row_shards = math.prod(jax.sharding.get_abstract_mesh().shape[axis] for axis in row_axes)
+        row_shards = sharding.axis_size(row_spec)
         assert num_rows % row_shards == 0, f"rows ({num_rows}) must be divisible by row shards ({row_shards})"
         local_rows = num_rows // row_shards
         steps = max(1, math.ceil(local_rows / chunk))

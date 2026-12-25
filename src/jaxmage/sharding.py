@@ -2,6 +2,7 @@
 
 from collections.abc import Mapping
 import contextvars
+import math
 from typing import Any
 
 import jax
@@ -27,9 +28,10 @@ _RULES: contextvars.ContextVar[Rules] = contextvars.ContextVar("rules", default=
 class rules:
     """Set logical sharding rules for this context as a call or `with` block."""
 
-    def __init__(self, rules: Rules) -> None:
-        assert isinstance(rules, Mapping)
-        self._token = _RULES.set(rules)
+    def __init__(self, rules: Rules | None = None, **overrides: MeshAxis) -> None:
+        assert rules is None or isinstance(rules, Mapping)
+        base = _RULES.get() if rules is None else rules
+        self._token = _RULES.set({**base, **overrides} if overrides else base)
 
     def __enter__(self) -> None: ...
 
@@ -54,6 +56,13 @@ def spec(names: Axes, rules: Rules | None = None, *, reduced: Axes = (), exclude
         entries.append(axes)
         used.update(axes)
     return jax.P(*entries[offset:], reduced={ax for name in reduced for ax in lookup(name) if ax not in used})
+
+
+def axis_size(partition: jax.P | Axis) -> int:
+    """Return the product of active mesh axis sizes for a `PartitionSpec` or logical axis."""
+    mesh = jax.sharding.get_abstract_mesh().shape
+    part = partition.partitions if isinstance(partition, jax.P) else spec((partition,)).partitions
+    return math.prod(mesh[ax] for ax in jax.tree.leaves(part))
 
 
 def activation_spec(ndim: int, last: Axis = None, *, reduced: Axes = (), exclude: Axes = (), shape: tuple[int, ...] | None = None) -> jax.P:
