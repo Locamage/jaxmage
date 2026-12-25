@@ -108,8 +108,11 @@ class Embed(module.Module):
         """Return float32 logits `x w^T`."""
         assert x.ndim >= 1 and x.shape[-1] == self.w.value.shape[1], f"expected last dim {self.w.value.shape[1]}, got {x.shape}"
         x = jnp.asarray(x, self.dtype)
-        out_spec = sharding.activation_spec(x.ndim, "activation_vocab", shape=(*x.shape[:-1], self.w.value.shape[0]))
-        return lax.dot_general(x, self.w.value.astype(x.dtype), (((x.ndim - 1,), (1,)), ((), ())), preferred_element_type=jnp.float32, out_sharding=out_spec)
+        w_spec = sharding.spec(self.w.axes, reduced=("activation_batch",) if x.ndim > 1 and x.shape[0] != 1 else (), exclude=("activation_batch",), shape=self.w.value.shape)
+        w = self.w.value.astype(x.dtype) if x.dtype.itemsize < self.w.value.dtype.itemsize else self.w.value
+        w = ad_checkpoint.checkpoint_name(jax.reshard(w, w_spec), "weights").astype(x.dtype)
+        out_spec = sharding.activation_spec(x.ndim, "activation_vocab", shape=(*x.shape[:-1], w.shape[0]))
+        return lax.dot_general(x, w, (((x.ndim - 1,), (1,)), ((), ())), preferred_element_type=jnp.float32, out_sharding=out_spec)
 
 
 class Conv(module.Module):
@@ -126,7 +129,7 @@ class Conv(module.Module):
 
     def __init__(self, cin: int, cout: int, kernel: tuple[int, ...], key: Key, *, stride: int | tuple[int, ...] = 1, padding: Pad = "SAME", groups: int = 1, **opts: Unpack[_Opts]) -> None:
         strides = (stride,) * len(kernel) if isinstance(stride, int) else stride
-        if not kernel or any(k < 1 for k in kernel) or cin < 1 or cout < 1 or groups < 1 or cin % groups or cout % groups or len(strides) != len(kernel) or any(s < 1 for s in strides):
+        if not kernel or any(k < 1 for k in kernel) or cin < 1 or cout < 1 or groups < 1 or cin % groups or cout % groups or len(strides) != len(kernel) or any(stride_i < 1 for stride_i in strides):
             raise ValueError(f"need positive kernel ({kernel}), stride ({stride}), groups ({groups}), and positive cin ({cin})/cout ({cout}) divisible by groups")
         w_key, b_key = jax.random.split(key)
         param_dtype = opts.get("param_dtype", jnp.float32)
@@ -241,10 +244,13 @@ class BatchNorm(module.Module):
         x = x.astype(jnp.float32)
         norm_spec = sharding.spec(("norm",), exclude=_NORM_EXCLUDE, shape=(x.shape[-1],))
         if self.training:
-            count, momentum = x.size // x.shape[-1], self.momentum
+            count = x.size // x.shape[-1]
             mean = jnp.einsum("...c->c", x, out_sharding=norm_spec) / count
             var = jnp.einsum("...c->c", jnp.square(x - lax.stop_gradient(mean)), out_sharding=norm_spec) / count
-            state = self.replace(mean=self.mean.replace(value=momentum * self.mean.value + (1 - momentum) * mean), var=self.var.replace(value=momentum * self.var.value + (1 - momentum) * var))
+            state_spec = sharding.spec(("norm",), shape=(x.shape[-1],))
+            mean_val = self.momentum * self.mean.value + (1 - self.momentum) * jax.reshard(mean, state_spec)
+            var_val = self.momentum * self.var.value + (1 - self.momentum) * jax.reshard(var, state_spec)
+            state = self.replace(mean=self.mean.replace(value=mean_val), var=self.var.replace(value=var_val))
         else:
             mean, var = (jax.reshard(stat.value, norm_spec).astype(jnp.float32) for stat in (self.mean, self.var))
             state = self
@@ -404,13 +410,13 @@ class Attention(module.Module):
         k_heads = k_heads if self.k_norm is None else self.k_norm(k_heads)
         if rope is not None:
             q_rope, kv_rope = rope if isinstance(rope[0], tuple) else (rope, rope)
-            assert isinstance(q_rope, tuple) and isinstance(kv_rope, tuple) and not any(isinstance(t, tuple) for t in (*q_rope, *kv_rope)), "invalid rope"
+            assert isinstance(q_rope, tuple) and isinstance(kv_rope, tuple) and not any(isinstance(table, tuple) for table in (*q_rope, *kv_rope)), "invalid rope"
             q_heads, k_heads = apply_rope(q_heads, q_rope, self.impl.layout), apply_rope(k_heads, kv_rope, self.impl.layout)
         q_axes = ("activation_batch", q_axis, "activation_length", "activation_head_dim") if head_major else (*row_axes, q_axis, "activation_head_dim")
         if self.kv_heads > 1 and self.kv_heads % q_shards:
             if q_shards % self.kv_heads:
                 raise ValueError(f"kv_heads ({self.kv_heads}) and head mesh shards ({q_shards}) must divide each other")
-            k_heads, v_heads = (sharding.reshard(jnp.repeat(h, q_shards // self.kv_heads, axis=1 if head_major else 2), q_axes) for h in (k_heads, v_heads))
+            k_heads, v_heads = (sharding.reshard(jnp.repeat(heads, q_shards // self.kv_heads, axis=1 if head_major else 2), q_axes) for heads in (k_heads, v_heads))
         segs = segment_ids if segment_ids is None or isinstance(segment_ids, tuple) else (segment_ids, segment_ids)
         mask = sharding.reshard(mask, ("activation_batch", q_axis, "activation_length", "activation_kv_length"))
         run = jax.shard_map(partial(self.impl, is_causal=is_causal, scale=self.scale), out_specs=sharding.spec(q_axes, shape=q_heads.shape), check_vma=isinstance(self.impl, attention.Xla))

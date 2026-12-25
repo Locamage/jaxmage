@@ -50,6 +50,8 @@ class Logger(contextlib.AbstractContextManager):
         self._sinks = ()
 
     def __exit__(self, *exc: object) -> None:
+        if exc[0] is not None:
+            self._queue.clear()
         self.close()
 
     def _drain(self, keep: int) -> None:

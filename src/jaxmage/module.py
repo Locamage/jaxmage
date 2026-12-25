@@ -19,7 +19,8 @@ class Module:
     def __init_subclass__(cls: Any) -> None:
         super().__init_subclass__()
         cls._custom_init = "__init__" in cls.__dict__ or getattr(cls, "_custom_init", False)
-        dataclasses.dataclass(cls, init=not cls._custom_init, repr=cls.__repr__ is object.__repr__, eq=False)
+        cls._custom_repr = "__repr__" in cls.__dict__ or getattr(cls, "_custom_repr", False)
+        dataclasses.dataclass(cls, init=not cls._custom_init, repr=not cls._custom_repr, eq=False)
         fields = dataclasses.fields(cls)
         data = tuple(field.name for field in fields if not field.metadata.get("static"))
         meta = tuple(field.name for field in fields if field.metadata.get("static"))

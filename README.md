@@ -28,7 +28,7 @@ class Net(jm.Module):
     def __init__(self, key: jax.Array) -> None:
         k1, k2 = jax.random.split(key)
         self.hidden = jm.Linear(784, 512, k1, axes=("embed", "mlp"))
-        self.out = jm.Linear(512, 10, k2, axes=("embed", None))
+        self.out = jm.Linear(512, 10, k2, axes=("mlp", None))
 
     def __call__(self, x: jax.Array) -> jax.Array:
         return self.out(jax.nn.relu(self.hidden(x)))
@@ -56,7 +56,7 @@ for _ in range(10):
 
 ## Advantages
 
-- **Small codebase.** 1,386 lines of code (excluding docstrings, comments, and blank lines), compared to 6,747 for
+- **Small codebase.** 1,417 lines of code (excluding docstrings, comments, and blank lines), compared to 6,747 for
   Flax Linen, 18,287 for Flax NNX, 9,049 for Equinox, 10,316 for Haliax, and 70,941 for Levanter.
 - **Everything is a pytree.** Modules, `Param`, `BatchStat`, `Optimizer`, optimizer rules, and `EMA` are plain
   dataclass pytrees. `jax.jit`, `jax.grad`, `jax.vmap`, `jax.lax.scan`, `jax.shard_map`, and `jax.tree` work on all

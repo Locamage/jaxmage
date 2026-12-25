@@ -3643,3 +3643,63 @@ def test_input_validation_guards() -> None:
             with jm.Checkpoints(pathlib.Path(d), every=1) as ck:
                 with pytest.raises(ValueError, match="step must be >= 0"):
                     ck.save(-1, {"w": jnp.ones(2)}, force=True)
+
+
+@cpu4
+def test_audit_and_fuzz_regressions() -> None:
+    """Verify subclass repr, Logger exception exit, BatchNorm multi-axis norm, bf16 soft softmax, sigmoid rank guard, linear(steps=0), accumulate size-1/2D, and Embed.attend collectives."""
+    # 1. Multi-level Module subclasses include their own fields in repr while Variable keeps its custom repr.
+    assert "b1=" in repr(jm.AdamW(jm.constant(1e-3), wrt=jm.Param)) and "ns_steps=" in repr(jm.Muon(jm.constant(1e-2), wrt=jm.Param))
+    assert "nesterov=" in repr(jm.SGD(jm.constant(1e-2), wrt=jm.Param))
+
+    # 2. linear(..., steps=0)(0) returns end on both JAX and NumPy.
+    assert float(jm.linear(start=1.0, end=0.0, steps=0)(0)) == 0.0 and float(jm.linear(start=1.0, end=0.0, steps=0).np(0)) == 0.0
+
+    # 3. Logger.__exit__ does not mask exceptions or skip sink.close() when lag > 0.
+    class FailOnNan(jm.Sink):
+        def __init__(self) -> None:
+            self.closed = False
+
+        def log(self, step: int, values: jm.Values) -> None:
+            if not np.isfinite(values["loss"]):
+                raise ValueError(f"nan@{step}")
+
+        def close(self, preempted: bool) -> None:
+            self.closed = True
+
+    sink = FailOnNan()
+    with pytest.raises(ValueError, match="nan@1"), jm.Logger(sink, should_log=True, lag=3) as log:
+        for i in range(5):
+            log(i, {"loss": jnp.nan if i >= 1 else jnp.float32(1.0)})
+    assert sink.closed
+
+    # 4. softmax_loss accumulates bf16 soft targets in float32; sigmoid_cross_entropy rejects ambiguous 1D masks.
+    rng = np.random.default_rng(7)
+    with jax.set_mesh(mesh((1, 4))), jm.rules(jm.FSDP):
+        z = jnp.asarray(rng.standard_normal((4, 16)), jnp.float32, out_sharding=jax.P())
+        t_bf = jnp.asarray(rng.uniform(0.0, 1.0, (4, 16)), jnp.bfloat16, out_sharding=jax.P())
+        loss_bf, grad_bf = jm.losses.softmax_loss(z, t_bf)
+        loss_f32, grad_f32 = jm.losses.softmax_loss(z, t_bf.astype(jnp.float32))
+        np.testing.assert_allclose(np.asarray(loss_bf), np.asarray(loss_f32), rtol=1e-6, atol=1e-6)
+        np.testing.assert_allclose(np.asarray(grad_bf), np.asarray(grad_f32), rtol=1e-6, atol=1e-6)
+        sq_z = jnp.ones((2, 2), jnp.float32, out_sharding=jax.P())
+        bad_sig_mask: Any = jnp.array([True, False], out_sharding=jax.P())
+        with pytest.raises(AssertionError, match="sigmoid mask"):
+            jm.sigmoid_cross_entropy(sq_z, sq_z, mask=bad_sig_mask)
+
+        # 5. accumulate handles per-microbatch dim 0 == 1 under FSDP and preserves trailing sharding axes.
+        b1 = jax.reshard(jnp.ones((1, 8), jnp.float32), jax.P())
+        assert float(jax.jit(jm.accumulate(lambda m, mb: jnp.mean(mb), steps=1, weight=lambda mb: jnp.float32(1.0)))(None, b1)) == 1.0
+
+        # 6. Embed.attend under FSDP uses 1 all-gather (no duplicate backward full-vocab gather).
+        emb = jm.Embed(64, 16, jax.random.key(0), dtype=jnp.bfloat16)
+        x_emb = jm.global_array(rng.standard_normal((8, 4, 16)).astype(np.float32)).astype(jnp.bfloat16)
+        hlo = str(jax.jit(jax.value_and_grad(lambda e, a: jnp.mean(e.attend(a)), argnums=(0, 1))).lower(emb, x_emb).compile().as_text())
+        assert hlo.count("all-gather(") == 1
+
+    # 7. BatchNorm updates running stats cleanly when norm spans >= 2 axes including _NORM_EXCLUDE.
+    with jax.set_mesh(mesh((2, 2), ("fsdp", "tp"))), jm.rules(jm.FSDP | {"norm": ("fsdp", "tp")}):
+        bn = jm.BatchNorm(8)
+        x_bn = jax.reshard(jnp.ones((4, 6, 8), jnp.float32), jax.P("fsdp", None, None))
+        y_bn, bn2 = jax.jit(bn)(x_bn)
+        assert jnp.isfinite(y_bn).all() and jax.typeof(bn2.mean.value).sharding.spec == jax.P(("fsdp", "tp"))

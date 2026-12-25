@@ -60,6 +60,7 @@ def softmax_loss(
         grad = jnp.where(targets, pos_grad[..., None], exp_z * neg_scale[..., None])
         return jnp.where(has_pos, loss, 0.0), jnp.where(has_pos[..., None], grad, 0.0)
 
+    targets = targets.astype(jnp.float32)
     is_max = (shifted == 0.0) & jnp.isfinite(top[..., None])
     max_count = jnp.sum(is_max.astype(jnp.float32), axis=-1)
     exp_z = jnp.where(is_max, 0.0, jnp.exp(shifted))
@@ -107,7 +108,9 @@ def _dense(logits: jt.Float[jt.Array, "*rows cols"], labels: Labels | Targets, m
     limit, row_spec = cols if classes is None else classes, jax.P(*spec[:-1])
     col_mask = None if limit == cols else jnp.arange(cols, out_sharding=jax.P(spec[-1])) < limit
     mask_shape, mask_spec = (logits.shape, spec) if is_sigmoid else (logits.shape[:-1], row_spec)
-    active = None if mask is True else jnp.asarray(jnp.broadcast_to(jnp.asarray(mask, bool), mask_shape), out_sharding=mask_spec)
+    mask_arr = None if mask is True else jnp.asarray(mask, bool)
+    assert mask_arr is None or not is_sigmoid or mask_arr.ndim in (0, logits.ndim), f"sigmoid mask{mask_arr.shape} must be scalar or match logits rank {logits.ndim}"
+    active = None if mask_arr is None else jnp.asarray(jnp.broadcast_to(mask_arr, mask_shape), out_sharding=mask_spec)
 
     if soft:
         if is_sigmoid:
@@ -270,6 +273,6 @@ def cross_entropy(logits: jt.Float[jt.Array, "*rows vocab"], labels: Labels | Ta
 
 
 @jax.named_scope("sigmoid_cross_entropy")
-def sigmoid_cross_entropy(logits: jt.Float[jt.Array, "*rows cols"], labels: Targets, *, mask: Mask | jt.Bool[jt.ArrayLike, "#*rows #cols"] = True, classes: int | None = None) -> Scalar:
+def sigmoid_cross_entropy(logits: jt.Float[jt.Array, "*rows cols"], labels: Targets, *, mask: jt.Bool[jt.ArrayLike, "#*rows #cols"] = True, classes: int | None = None) -> Scalar:
     """Return per-row summed float32 sigmoid cross-entropy averaged over active rows."""
     return _dense(logits, labels, mask, classes, None)
