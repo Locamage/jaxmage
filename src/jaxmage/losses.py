@@ -21,17 +21,6 @@ type Exclude = tuple[Callable[[Any, Any], jt.Bool[jt.Array, "rows cols"]], Any, 
 type RowLoss = Callable[[jt.Float32[jt.Array, "*rows cols"], jt.Bool[jt.Array, "*rows cols"]], tuple[jt.Float32[jt.Array, "..."], jt.Float32[jt.Array, "*rows cols"]]]
 
 
-def _and(lhs: Any, rhs: Any) -> Any:
-    if lhs is None or rhs is None:
-        return rhs if lhs is None else lhs
-    return lhs & rhs
-
-
-def _mask(x: jt.Array, mask: jt.Array | None, fill: float = 0.0) -> jt.Array:
-    return x if mask is None else jnp.where(mask, x, fill)
-
-
-# completely neon generated, but running equivalence tests and fixes based upon the softmax large logits bug: https://arxiv.org/pdf/2610.31642
 def softmax_loss(
     z: jt.Float[jt.Array, "*rows vocab"], targets: jt.Float[jt.Array, "*rows vocab"] | jt.Bool[jt.Array, "*rows vocab"], z_loss: float = 0.0
 ) -> tuple[jt.Float32[jt.Array, "*rows"], jt.Float32[jt.Array, "*rows vocab"]]:
@@ -91,7 +80,10 @@ def sigmoid_loss(
     is_pos, exp_neg = z >= 0.0, jnp.exp(-jnp.abs(z))
     term = jnp.where(is_pos, jnp.where(y == 1.0, 0.0, (1.0 - y) * z), jnp.where(y == 0.0, 0.0, -y * z))
     grad = jnp.where(is_pos, (1.0 - y) - y * exp_neg, (1.0 - y) * exp_neg - y) / (1.0 + exp_neg)
-    return jnp.sum(_mask(jnp.log1p(exp_neg) + term, mask), axis=axis), _mask(grad, mask)
+    loss = jnp.log1p(exp_neg) + term
+    if mask is not None:
+        loss, grad = jnp.where(mask, loss, 0.0), jnp.where(mask, grad, 0.0)
+    return jnp.sum(loss, axis=axis), grad
 
 
 def _dense(logits: jt.Float[jt.Array, "*rows cols"], labels: Labels | Targets, mask: Mask | jt.Bool[jt.ArrayLike, "#*rows #cols"], classes: int | None, z_loss: float | None) -> Scalar:
@@ -113,14 +105,18 @@ def _dense(logits: jt.Float[jt.Array, "*rows cols"], labels: Labels | Targets, m
     active = None if mask_arr is None else jnp.asarray(jnp.broadcast_to(mask_arr, mask_shape), out_sharding=mask_spec)
 
     if soft:
-        if is_sigmoid:
-            active, col_mask = _and(active, col_mask), None
+        if is_sigmoid and col_mask is not None:
+            active = col_mask if active is None else active & col_mask
+            col_mask = None
         full_mask = active if is_sigmoid or active is None else active[..., None]
         valid: jt.Array | float = 1.0
-        targets = _mask(jnp.asarray(labels_arr, jnp.float32, out_sharding=spec), _and(full_mask, col_mask))
+        target_mask = full_mask if col_mask is None else (col_mask if full_mask is None else full_mask & col_mask)
+        targets = jnp.asarray(labels_arr, jnp.float32, out_sharding=spec)
+        if target_mask is not None:
+            targets = jnp.where(target_mask, targets, 0.0)
     else:
         labels_arr = jnp.asarray(labels_arr, jnp.int32, out_sharding=row_spec)
-        active = _and(active, labels_arr >= 0)
+        active = labels_arr >= 0 if active is None else active & (labels_arr >= 0)
         full_mask = active[..., None]
         valid = jnp.where(jnp.sum((active & (labels_arr >= limit)).astype(jnp.float32)) > 0, jnp.nan, 1.0)
         targets = jax.nn.one_hot(jnp.minimum(labels_arr, limit - 1), cols, dtype=bool, out_sharding=spec)
@@ -131,12 +127,16 @@ def _dense(logits: jt.Float[jt.Array, "*rows cols"], labels: Labels | Targets, m
     scale = valid / (jnp.float32(max(math.prod(logits.shape[:-1]), 1)) if row_mask is None else jnp.maximum(jnp.sum(row_mask, dtype=jnp.float32), 1.0))
 
     def fwd(z: jt.Array) -> tuple[Scalar, jt.Float32[jt.Array, "*rows cols"]]:
-        z = _mask(z.astype(jnp.float32), full_mask)
+        z = z.astype(jnp.float32)
+        if full_mask is not None:
+            z = jnp.where(full_mask, z, 0.0)
         if z_loss is None:
             loss, grad_z = sigmoid_loss(z, targets, active, None)
             return loss * scale, grad_z
-        loss, grad_z = softmax_loss(_mask(z, col_mask, -jnp.inf), targets, z_loss)
-        return jnp.sum(_mask(loss, active)) * scale, _mask(grad_z, full_mask)
+        loss, grad_z = softmax_loss(z if col_mask is None else jnp.where(col_mask, z, -jnp.inf), targets, z_loss)
+        if active is not None:
+            loss = jnp.where(active, loss, 0.0)
+        return jnp.sum(loss) * scale, grad_z if full_mask is None else jnp.where(full_mask, grad_z, 0.0)
 
     run: Any = jax.custom_vjp(lambda z: fwd(z)[0])
     run.defvjp(fwd, lambda grad_z, cotangent: (((cotangent * scale) * grad_z).astype(logits.dtype),))
@@ -177,7 +177,8 @@ def fused_loss(
             return jnp.reshape(arr, (num_rows, *arr.shape[len(row_shape) :]), out_sharding=row_spec)
 
         x_flat, y_flat, mask_flat, row_vals_flat = jax.tree.map(flatten_row, (x, y, row_mask, row_vals))
-        mask_flat = mask_flat if row_loss is sigmoid_loss else _and(mask_flat, y_flat >= 0)
+        if row_loss is not sigmoid_loss:
+            mask_flat = y_flat >= 0 if mask_flat is None else mask_flat & (y_flat >= 0)
 
         def align_col(arr: Any) -> jt.Array:
             aligned = jnp.asarray(arr, out_sharding=col_spec if jnp.ndim(arr) else jax.P())
@@ -188,24 +189,36 @@ def fused_loss(
         col_ids = jnp.arange(cols, out_sharding=col_spec)
         col_mask = None if limit == cols else col_ids < limit
         w = w.astype(x.dtype) if w.dtype.itemsize > x.dtype.itemsize else w
-        w_chunk = _mask(jax.reshard(w, col_spec)[:cols].astype(x.dtype), None if col_mask is None else col_mask[:, None])
+        w_chunk = jax.reshard(w, col_spec)[:cols].astype(x.dtype)
+        if col_mask is not None:
+            w_chunk = jnp.where(col_mask[:, None], w_chunk, 0.0)
 
         def one_chunk(carry: Any, x_chunk: jt.Array, y_chunk: jt.Array, mask_chunk: jt.Array | None, row_vals_chunk: Any) -> tuple[Any, Any]:
             if mask_chunk is not None:
                 x_chunk = jax.lax.optimization_barrier(jnp.where(mask_chunk[:, None], x_chunk, 0.0))
             z = jax.lax.dot_general(x_chunk, w_chunk, (((1,), (1,)), ((), ())), preferred_element_type=jnp.float32, out_sharding=jax.P(row_axes, vocab_axes))
-            valid_cols = _and(col_mask, None if exclude_fn is None else ~exclude_fn(row_vals_chunk, col_vals))
-            z = _mask(z if bias_arr is None else z + bias_arr, valid_cols, -jnp.inf)
+            if bias_arr is not None:
+                z = z + bias_arr
+            keep_cols = None if exclude_fn is None else ~exclude_fn(row_vals_chunk, col_vals)
+            valid_cols = keep_cols if col_mask is None else (col_mask if keep_cols is None else col_mask & keep_cols)
+            if valid_cols is not None:
+                z = jnp.where(valid_cols, z, -jnp.inf)
 
-            loss, grad_logits = row_loss(z, _and(y_chunk[:, None] == col_ids, valid_cols))
-            best = jnp.min(jnp.where(_and(z == jnp.max(z, axis=-1, keepdims=True), valid_cols), col_ids, vocab_size), axis=-1)
-            matched = _and(mask_chunk, (best == y_chunk) & (y_chunk < vocab_size))
-
-            grad_logits = _mask(grad_logits, None if mask_chunk is None else mask_chunk[:, None])
+            one_hot = y_chunk[:, None] == col_ids
+            if valid_cols is not None:
+                one_hot = one_hot & valid_cols
+            loss, grad_logits = row_loss(z, one_hot)
+            is_best = z == jnp.max(z, axis=-1, keepdims=True)
+            best = jnp.min(jnp.where(is_best if valid_cols is None else is_best & valid_cols, col_ids, vocab_size), axis=-1)
+            matched = (best == y_chunk) & (y_chunk < vocab_size)
+            if mask_chunk is not None:
+                matched = mask_chunk & matched
+                grad_logits = jnp.where(mask_chunk[:, None], grad_logits, 0.0)
+                loss = jnp.where(mask_chunk, loss, 0.0)
             grad_cast = grad_logits.astype(x.dtype)
             dw = jax.lax.dot_general(grad_cast, x_chunk, (((0,), (0,)), ((), ())), preferred_element_type=jnp.float32, out_sharding=dw_spec)
             dx = jax.lax.dot_general(grad_cast, w_chunk, (((1,), (0,)), ((), ())), preferred_element_type=x.dtype if vocab_axes is None else jnp.float32, out_sharding=row_spec).astype(x.dtype)
-            delta = (dw, None if bias_arr is None else jnp.einsum("ij->", grad_logits, out_sharding=all_unreduced), jnp.einsum("i->", _mask(loss, mask_chunk), out_sharding=row_unreduced))
+            delta = (dw, None if bias_arr is None else jnp.einsum("ij->", grad_logits, out_sharding=all_unreduced), jnp.einsum("i->", loss, out_sharding=row_unreduced))
             return (delta if carry is None else jax.tree.map(jnp.add, carry, delta)), (dx, matched)
 
         row_shards = sharding.axis_size(row_spec)
@@ -238,7 +251,8 @@ def fused_loss(
         dw = jnp.pad(dw, [(0, vocab_size - cols), (0, 0)]) if cols < vocab_size else dw
         total, db = jax.tree.map(lambda arr: jax.reshard(arr, jax.P()), (total, db))
         count = jnp.float32(max(num_rows, 1)) if mask_flat is None else jnp.maximum(jnp.sum(mask_flat.astype(jnp.float32)), 1.0)
-        valid = jnp.where(jnp.sum(_and(y_flat >= limit, mask_flat).astype(jnp.float32)) > 0, jnp.nan, 1.0)
+        bad_labels = y_flat >= limit if mask_flat is None else (y_flat >= limit) & mask_flat
+        valid = jnp.where(jnp.sum(bad_labels.astype(jnp.float32)) > 0, jnp.nan, 1.0)
         grads = (jnp.reshape(dx, x.shape, out_sharding=x_spec), jax.reshard(dw, w_spec), db)
         return (total / count * valid, jnp.reshape(matched, row_shape, out_sharding=jax.P(*x_spec[:-1]))), (grads, count, valid)
 

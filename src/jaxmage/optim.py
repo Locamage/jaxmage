@@ -120,12 +120,15 @@ def _orthogonalize(inputs: list[tuple[jt.Float[jt.Array, "*stack m n"], int]], s
         if up:
             flats = []
             for idx, sub in enumerate(groups):
-                tiled = [arr.reshape(arr.shape[0], -1, *tile) for arr in sub]
-                cat = tiled[0] if len(tiled) == 1 else jnp.concatenate(tiled, axis=0)
                 pad = pads[idx] if pads is not None else (0, 0)
-                if any(pad):
-                    cat = jnp.pad(cat, (pad, *((0, 0),) * (cat.ndim - 1)))
-                flats.append(cat.reshape(shards, -1, *tile))
+                if len(sub) == 1 and not any(pad):
+                    flats.append(sub[0].reshape(shards, -1, *tile))
+                else:
+                    tiled = [arr.reshape(arr.shape[0], -1, *tile) for arr in sub]
+                    cat = tiled[0] if len(tiled) == 1 else jnp.concatenate(tiled, axis=0)
+                    if any(pad):
+                        cat = jnp.pad(cat, (pad, *((0, 0),) * (cat.ndim - 1)))
+                    flats.append(cat.reshape(shards, -1, *tile))
         else:
             flats = [
                 (
@@ -201,9 +204,11 @@ def _orthogonalize(inputs: list[tuple[jt.Float[jt.Array, "*stack m n"], int]], s
                     for part_sub in (plain, flips):
                         if part_sub:
                             rows, cols, flip = part_sub[0][3], part_sub[0][4], part_sub[0][5]
-                            subgroups.append([(entry[0], entry[1], entry[2], False, entry[6], entry[7], entry[8]) for entry in part_sub])
-                            specs.append([jax.P(b_axes or None, rows or None, cols or None)] * len(part_sub))
-                            mat_axes.append((rows, cols, flip))
+                            chunks = [[entry] for entry in part_sub] if all(entry[2].shape[0] % shards_total == 0 for entry in part_sub) else [part_sub]
+                            for chunk_sub in chunks:
+                                subgroups.append([(entry[0], entry[1], entry[2], False, entry[6], entry[7], entry[8]) for entry in chunk_sub])
+                                specs.append([jax.P(b_axes or None, rows or None, cols or None)] * len(chunk_sub))
+                                mat_axes.append((rows, cols, flip))
                 else:
                     subgroups.append([(entry[0], entry[1], entry[2].mT if entry[5] else entry[2], entry[5], entry[6], entry[7], entry[8]) for entry in sub])
                     specs.append([jax.P(b_axes or None, work_rows or None, work_cols or None)] * len(sub))
@@ -428,7 +433,7 @@ class Muon(Rule):
             fan_in, fan_out = (arr.shape[-1], arr.shape[-2]) if arr.ndim - lead == 2 else (math.prod(arr.shape[lead:-1]), arr.shape[-1])
             scales.append(self.lr_scale(fan_in, fan_out))
         ortho = _orthogonalize(items, self.ns_steps, self.dtype, self.chunk)
-        updates = treedef.unflatten(grad_var.replace(value=jnp.float32(ortho_arr) * scale) for grad_var, ortho_arr, scale in zip(grad_vars, ortho, scales, strict=True))
+        updates = treedef.unflatten(grad_var.replace(value=jnp.float32(jax.lax.optimization_barrier(ortho_arr)) * scale) for grad_var, ortho_arr, scale in zip(grad_vars, ortho, scales, strict=True))
         return updates, buf_def.unflatten(next_buffers)
 
 

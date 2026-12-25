@@ -224,29 +224,10 @@ class LayerNorm(module.Module):
     @jax.named_scope("LayerNorm")
     def __call__(self, x: jt.Float[jt.Array, "*batch dim"]) -> jt.Float[jt.Array, "*batch dim"]:
         assert x.ndim >= 1 and (self.scale is None or x.shape[-1] == self.scale.value.shape[0]) and (self.bias is None or x.shape[-1] == self.bias.value.shape[0])
-
-        @jax.custom_vjp
-        def normalize(arr: jt.Array) -> jt.Array:
-            vals = arr.astype(jnp.float32)
-            centered = vals - jnp.mean(vals, axis=-1, keepdims=True)
-            return centered * lax.rsqrt(jnp.mean(jnp.square(centered), axis=-1, keepdims=True) + self.eps)
-
-        def fwd(arr: jt.Array) -> tuple[jt.Array, tuple[jt.Array, jt.Array, jt.Array]]:
-            vals = arr.astype(jnp.float32)
-            mean = jnp.mean(vals, axis=-1, keepdims=True)
-            centered = vals - mean
-            rstd = lax.rsqrt(jnp.mean(jnp.square(centered), axis=-1, keepdims=True) + self.eps)
-            return centered * rstd, (arr, mean, rstd)
-
-        def bwd(saved: tuple[jt.Array, jt.Array, jt.Array], grad_y: jt.Array) -> tuple[jt.Array]:
-            arr, mean, rstd = saved
-            normed = (arr.astype(jnp.float32) - mean) * rstd
-            dx = rstd * (grad_y - jnp.mean(grad_y, axis=-1, keepdims=True) - normed * jnp.mean(grad_y * normed, axis=-1, keepdims=True))
-            return (dx.astype(arr.dtype),)
-
-        normalize.defvjp(fwd, bwd)
+        vals = x.astype(jnp.float32)
+        centered = vals - jnp.mean(vals, axis=-1, keepdims=True)
+        y = centered * lax.rsqrt(jnp.mean(jnp.square(centered), axis=-1, keepdims=True) + self.eps)
         norm_spec = sharding.spec(("norm",), exclude=_NORM_EXCLUDE, shape=(x.shape[-1],))
-        y = normalize(x)
         y = y if self.scale is None else y * jax.reshard(self.scale.value, norm_spec).astype(jnp.float32)
         return (y if self.bias is None else y + jax.reshard(self.bias.value, norm_spec).astype(jnp.float32)).astype(self.dtype)
 
@@ -265,24 +246,8 @@ class RMSNorm(module.Module):
     @jax.named_scope("RMSNorm")
     def __call__(self, x: jt.Float[jt.Array, "*batch dim"]) -> jt.Float[jt.Array, "*batch dim"]:
         assert x.ndim >= 1 and (self.scale is None or x.shape[-1] == self.scale.value.shape[0])
-
-        @jax.custom_vjp
-        def normalize(arr: jt.Array) -> jt.Array:
-            vals = arr.astype(jnp.float32)
-            return vals * lax.rsqrt(jnp.mean(jnp.square(vals), axis=-1, keepdims=True) + self.eps)
-
-        def fwd(arr: jt.Array) -> tuple[jt.Array, tuple[jt.Array, jt.Array]]:
-            vals = arr.astype(jnp.float32)
-            rstd = lax.rsqrt(jnp.mean(jnp.square(vals), axis=-1, keepdims=True) + self.eps)
-            return vals * rstd, (arr, rstd)
-
-        def bwd(saved: tuple[jt.Array, jt.Array], grad_y: jt.Array) -> tuple[jt.Array]:
-            arr, rstd = saved
-            normed = arr.astype(jnp.float32) * rstd
-            return ((rstd * (grad_y - normed * jnp.mean(grad_y * normed, axis=-1, keepdims=True))).astype(arr.dtype),)
-
-        normalize.defvjp(fwd, bwd)
-        y = normalize(x)
+        vals = x.astype(jnp.float32)
+        y = vals * lax.rsqrt(jnp.mean(jnp.square(vals), axis=-1, keepdims=True) + self.eps)
         if self.scale is not None:
             y = y * jax.reshard(self.scale.value, sharding.spec(("norm",), exclude=_NORM_EXCLUDE, shape=(x.shape[-1],))).astype(jnp.float32)
         return y.astype(self.dtype)
