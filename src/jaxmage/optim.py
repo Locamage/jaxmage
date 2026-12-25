@@ -95,7 +95,7 @@ def _orthogonalize(inputs: list[tuple[jt.Float[jt.Array, "*stack m n"], int]], s
         sizes = tuple(jax.lax.axis_size(axis) for axis in order)
         shards, rank = math.prod(sizes), len(order)
         axis_name: Any = order[0] if rank == 1 else order
-        plans: list[tuple[tuple[int, int, int], tuple[int, ...], tuple[int, ...], tuple[int, ...]]] = []
+        plans: list[tuple[tuple[int, int, int], tuple[int, ...], tuple[int, ...], tuple[int, ...], bool]] = []
         for idx, (item, (row_axes, col_axes)) in enumerate(zip(groups, mat_axes, strict=True)):
             row_idx = [order.index(ax) for ax in row_axes if ax in order]
             col_idx = [order.index(ax) for ax in col_axes if ax in order]
@@ -107,10 +107,11 @@ def _orthogonalize(inputs: list[tuple[jt.Float[jt.Array, "*stack m n"], int]], s
                 local = (padded_b // shards, item[0].shape[1], item[0].shape[2])
             else:
                 local = (item.shape[0], item.shape[1] // math.prod(row_sizes), item.shape[2] // math.prod(col_sizes))
-            plans.append((local, row_sizes, col_sizes, perm))
-        can_tile = all((local[1] * local[2] if up else math.prod(local)) % 1024 == 0 for local, _, _, _ in plans)
+            fast_3d = local[0] == 1 and col_idx == list(range(len(col_idx))) and row_idx == list(range(len(col_idx), rank))
+            plans.append((local, row_sizes, col_sizes, perm, fast_3d))
+        can_tile = all((local[1] * local[2] if up else math.prod(local)) % 1024 == 0 for local, _, _, _, _ in plans)
         if not can_tile and up and pads is not None and all(len(sub) == 1 and not any(pads[i]) for i, sub in enumerate(groups)):
-            can_tile = all(math.prod(local) % 1024 == 0 for local, _, _, _ in plans)
+            can_tile = all(math.prod(local) % 1024 == 0 for local, _, _, _, _ in plans)
         tile = (8, 128) if can_tile else ()
         if up:
             flats = []
@@ -123,16 +124,22 @@ def _orthogonalize(inputs: list[tuple[jt.Float[jt.Array, "*stack m n"], int]], s
                 flats.append(cat.reshape(shards, -1, *tile))
         else:
             flats = [
-                jnp.transpose(arr.reshape(b, *row_sizes, m, *col_sizes, n), tuple(perm.index(axis_i) for axis_i in range(rank + 3))).reshape(shards, -1, *tile)
-                for arr, ((b, m, n), row_sizes, col_sizes, perm) in zip(groups, plans, strict=True)
+                (
+                    jnp.transpose(arr.reshape(m * math.prod(row_sizes), math.prod(col_sizes), n), (1, 0, 2))
+                    if fast_3d
+                    else jnp.transpose(arr.reshape(b, *row_sizes, m, *col_sizes, n), tuple(perm.index(axis_i) for axis_i in range(rank + 3)))
+                ).reshape(shards, -1, *tile)
+                for arr, ((b, m, n), row_sizes, col_sizes, perm, fast_3d) in zip(groups, plans, strict=True)
             ]
         exchanged = jax.lax.all_to_all(flats[0] if len(flats) == 1 else jnp.concatenate(flats, axis=1), axis_name, split_axis=0, concat_axis=0, tiled=False)
         parts = [exchanged] if len(flats) == 1 else jax.lax.split(exchanged, [flat.shape[1] for flat in flats], axis=1)
         if not up:
-            return [part.reshape(shards * b, m, n) for part, ((b, m, n), _, _, _) in zip(parts, plans, strict=True)]
+            return [part.reshape(shards * b, m, n) for part, ((b, m, n), _, _, _, _) in zip(parts, plans, strict=True)]
         return [
-            jnp.transpose(part.reshape(*sizes, b, m, n), perm).reshape(b, m * math.prod(row_sizes), n * math.prod(col_sizes))
-            for part, ((b, m, n), row_sizes, col_sizes, perm) in zip(parts, plans, strict=True)
+            (jnp.transpose(part.reshape(math.prod(col_sizes), m * math.prod(row_sizes), n), (1, 0, 2)) if fast_3d else jnp.transpose(part.reshape(*sizes, b, m, n), perm)).reshape(
+                b, m * math.prod(row_sizes), n * math.prod(col_sizes)
+            )
+            for part, ((b, m, n), row_sizes, col_sizes, perm, fast_3d) in zip(parts, plans, strict=True)
         ]
 
     def iterate(x: jt.Float[jt.Array, "batch m n"]) -> jt.Float[jt.Array, "batch m n"]:
@@ -183,8 +190,11 @@ def _orthogonalize(inputs: list[tuple[jt.Float[jt.Array, "*stack m n"], int]], s
                 mat_axes.append((work_rows, work_cols))
             shape_ranges.append((shape_start, len(subgroups)))
 
+        _, dom_rows, dom_cols = max((sub[0][0] for sub in subgroups), key=lambda key: key[0][0] * key[0][1])
+        pref_order = (*dom_cols, *dom_rows)
+
         def run(xs: list[list[jt.Float[jt.Array, "batch m n"]]]) -> list[list[jt.Float[jt.Array, "batch m n"]]]:
-            order = tuple(axis for axis in raw_order if jax.lax.axis_size(axis) > 1)
+            order = tuple(axis for axis in pref_order if jax.lax.axis_size(axis) > 1)
             shards_n = math.prod(jax.lax.axis_size(axis) for axis in order)
             disjoint, all_pads, spans = list[bool](), list[tuple[int, int]](), list[tuple[int, int]]()
             for start, end in shape_ranges:
@@ -501,7 +511,7 @@ class Optimizer[M](module.Module):
         if bad:
             raise ValueError(f"no rule picks the Params {bad}: give them a rule, or keep them as they are with jm.Frozen")
         self.model, self.rules = model, rules
-        self.step, self.state = jnp.zeros((), jnp.int32), tuple(rule.init(part) for rule, part in zip(rules, parts, strict=True))
+        self.step, self.state = jnp.zeros((), jnp.int32, out_sharding=jax.P()), tuple(rule.init(part) for rule, part in zip(rules, parts, strict=True))
 
     @jax.named_scope("Optimizer.update")
     def update(self, grads: M, model: M | None = None, *, position: Count | Scalar | None = None) -> Self:
@@ -537,7 +547,7 @@ class EMA[M](module.Module):
     decay: Schedule = jax.tree.static()
 
     def __init__(self, model: M, decay: Schedule) -> None:
-        self.model, self.step, self.decay = jax.tree.map(jnp.copy, model), jnp.zeros((), jnp.int32), decay
+        self.model, self.step, self.decay = jax.tree.map(jnp.copy, model), jnp.zeros((), jnp.int32, out_sharding=jax.P()), decay
 
     @jax.named_scope("EMA.update")
     def update(self, model: M, *, position: Count | Scalar | None = None) -> Self:

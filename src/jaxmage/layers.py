@@ -1,7 +1,6 @@
 """Define neural network layers. Layers with parameters take `dtype` (compute) and `param_dtype` (storage)."""
 
 from collections.abc import Callable, Sequence
-import contextlib
 from functools import partial
 from typing import Any, Literal, Self, TypedDict, Unpack
 
@@ -386,8 +385,7 @@ class Attention(module.Module):
         q_axis = self.q.out_axis
         q_shards = sharding.axis_size(q_axis)
         kv_head_axis = q_axis if self.kv_heads > 1 and self.kv_heads % q_shards == 0 else None
-        kv_override = sharding.rules(kv_heads=None, activation_kv_heads=None) if self.kv_heads % sharding.axis_size(self.k.out_axis) else contextlib.nullcontext()
-        with kv_override:
+        with sharding.rules(kv_heads=None, activation_kv_heads=None) if self.kv_heads % sharding.axis_size(self.k.out_axis) else sharding.rules():
             q_spec = sharding.activation_spec(3, "activation_embed", reduced=(q_axis,), shape=x.shape)
             kv_spec = sharding.activation_spec(3, "activation_embed", reduced=(self.k.out_axis,), shape=x.shape)
             in_spec = jax.P(*q_spec.partitions)
@@ -420,7 +418,9 @@ class Attention(module.Module):
         segs = segment_ids if segment_ids is None or isinstance(segment_ids, tuple) else (segment_ids, segment_ids)
         mask = sharding.reshard(mask, ("activation_batch", q_axis, "activation_length", "activation_kv_length"))
         run = jax.shard_map(partial(self.impl, is_causal=is_causal, scale=self.scale), out_specs=sharding.spec(q_axes, shape=q_heads.shape), check_vma=isinstance(self.impl, attention.Xla))
-        ctx = ad_checkpoint.checkpoint_name(jnp.asarray(run(q_heads, k_heads, v_heads, mask, sharding.reshard(segs, row_axes)), self.out.dtype), "context")
+        ctx = jnp.asarray(run(q_heads, k_heads, v_heads, mask, sharding.reshard(segs, row_axes)), self.out.dtype)
+        if not isinstance(self.impl, attention.Splash):
+            ctx = ad_checkpoint.checkpoint_name(ctx, "context")
         ctx = jnp.swapaxes(ctx, 1, 2) if head_major else ctx
         ctx_spec = sharding.activation_spec(3, q_axis, shape=(q_in.shape[0], q_in.shape[1], self.heads * self.head_dim))
         return ad_checkpoint.checkpoint_name(self.out(jnp.reshape(ctx, (q_in.shape[0], q_in.shape[1], -1), out_sharding=ctx_spec)), "out_proj")

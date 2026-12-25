@@ -1,9 +1,8 @@
 """Log metrics without blocking to sinks such as Print and WandB."""
 
 import collections
-import contextlib
 import time
-from typing import Any
+from typing import Any, Self
 
 import jax
 
@@ -21,7 +20,7 @@ class Sink:
     def close(self, preempted: bool) -> None: ...
 
 
-class Logger(contextlib.AbstractContextManager):
+class Logger:
     """Log metrics `lag` calls late so device reads do not stall training. Evaluate `host` Schedules on host with numpy."""
 
     def __init__(self, *sinks: Sink, should_log: bool, lag: int = 3, **host: optim.Schedule) -> None:
@@ -48,6 +47,9 @@ class Logger(contextlib.AbstractContextManager):
         for sink in self._sinks:
             sink.close(preempted)
         self._sinks = ()
+
+    def __enter__(self) -> Self:
+        return self
 
     def __exit__(self, *exc: object) -> None:
         if exc[0] is not None:

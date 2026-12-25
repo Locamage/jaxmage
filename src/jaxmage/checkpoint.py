@@ -2,10 +2,9 @@
 
 import asyncio
 from collections.abc import Awaitable, Mapping, Sequence
-import contextlib
 import json
 import os
-from typing import Any, cast
+from typing import Any, Self, cast
 
 import jax
 from orbax.checkpoint import v1 as ocp
@@ -47,7 +46,7 @@ class _Kept(ocp.training.preservation_policies.PreservationPolicy):
         return [isinstance(ckpt.metrics, Mapping) and bool(ckpt.metrics.get("keep")) for ckpt in checkpoints]
 
 
-class Checkpoints(contextlib.AbstractContextManager):
+class Checkpoints:
     """Manage async checkpoints with Orbax v1 on local disks or `gs://`. Use a `with` block or call `close()`."""
 
     def __init__(
@@ -84,11 +83,12 @@ class Checkpoints(contextlib.AbstractContextManager):
 
     def load[T](self, abstract: T, *, step: int | None = None, partial: bool = False) -> T:
         """Load state at `step` (default: latest) with the shape and sharding of `abstract`. Set `partial=True` to load a subset."""
-        assert step is None or step >= 0
         self.orbax.wait()
         target: Any = jax.tree.map(lambda leaf: jax.eval_shape(lambda arr: jax.reshard(arr, jax.P()), leaf) if isinstance(leaf, jax.ShapeDtypeStruct) and leaf.sharding is None else leaf, abstract)
-        with self._partial if partial else contextlib.nullcontext():
-            return cast(T, self.orbax.load(step, target))
+        if partial:
+            with self._partial:
+                return cast(T, self.orbax.load(step, target))
+        return cast(T, self.orbax.load(step, target))
 
     def data(self, step: int | None = None) -> Json:
         """Load JSON `data` at `step` (default: latest). Return None if no data exists."""
@@ -97,7 +97,6 @@ class Checkpoints(contextlib.AbstractContextManager):
 
     def load_data[S: ocp.StatefulCheckpointable](self, into: S, *, step: int | None = None) -> S | None:
         """Load stateful `data` at `step` (default: latest) into `into`. Return None if no data exists."""
-        assert step is None or step >= 0
         self.orbax.wait()
         found = self.orbax.latest if step is None else next((ckpt for ckpt in self.orbax.checkpoints if ckpt.step == step), None)
         target = step if found is None else found.step
@@ -105,13 +104,15 @@ class Checkpoints(contextlib.AbstractContextManager):
 
     def metadata(self, step: int | None = None) -> dict[str, Json] | None:
         """Return custom metadata at `step` (default: latest) without array loads, or None if none exists."""
-        assert step is None or step >= 0
         self.orbax.wait()
         return None if step is None and self.latest is None else cast(dict[str, Json] | None, self.orbax.metadata(step).custom_metadata or None)
 
     def close(self) -> None:
         """Wait for active saves to finish and close the checkpointer."""
         self.orbax.close()
+
+    def __enter__(self) -> Self:
+        return self
 
     def __exit__(self, *exc: object) -> None:
         self.close()
