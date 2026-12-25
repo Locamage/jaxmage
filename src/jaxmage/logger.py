@@ -28,7 +28,9 @@ class Logger(contextlib.AbstractContextManager):
         if lag < 0:
             raise ValueError(f"lag must be >= 0, got {lag}")
         assert all(isinstance(sink, Sink) for sink in sinks)
-        self._sinks, self._lag, self._host = sinks if should_log else (), lag, host
+        self._sinks = sinks if should_log else ()
+        self._lag = lag
+        self._host = host
         self._queue: collections.deque[tuple[int, Metrics, dict[str, optim.Schedule], Any, float]] = collections.deque()
         self._last: tuple[int, float] | None = None
         for sink in self._sinks:

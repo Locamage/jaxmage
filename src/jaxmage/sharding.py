@@ -42,20 +42,26 @@ class rules:
 def spec(names: Axes, rules: Rules | None = None, *, reduced: Axes = (), exclude: Axes = (), shape: tuple[int, ...] | None = None) -> jax.P:
     """Return the PartitionSpec for logical axis `names` under `rules` (default: active `jm.rules`)."""
     assert isinstance(names, tuple) and isinstance(reduced, tuple) and isinstance(exclude, tuple)
-    active, avail = _RULES.get() if rules is None else rules, jax.sharding.get_abstract_mesh().axis_names
+    active = _RULES.get() if rules is None else rules
+    avail = jax.sharding.get_abstract_mesh().axis_names
 
     def lookup(axis: Axis) -> list[str]:
         resolved = (active.get(name) for name in (axis if isinstance(axis, tuple) else (axis,)) if name)
         return [ax for raw in resolved for ax in ((raw,) if isinstance(raw, str) else (raw or ())) if ax in avail]
 
-    blocked, used = {ax for name in exclude for ax in lookup(name)}, set[str]()
+    blocked = {ax for name in exclude for ax in lookup(name)}
+    used: set[str] = set()
     entries: list[tuple[str, ...]] = []
     offset = 0 if shape is None else max(0, len(names) - len(shape))
     for idx, name in enumerate(names):
-        axes = () if shape is not None and idx >= offset and shape[idx - offset] == 1 else tuple(dict.fromkeys(ax for ax in lookup(name) if ax not in blocked and ax not in used))
+        if shape is not None and idx >= offset and shape[idx - offset] == 1:
+            axes: tuple[str, ...] = ()
+        else:
+            axes = tuple(dict.fromkeys(ax for ax in lookup(name) if ax not in blocked and ax not in used))
         entries.append(axes)
         used.update(axes)
-    return jax.P(*entries[offset:], reduced={ax for name in reduced for ax in lookup(name) if ax not in used})
+    reduced_axes = {ax for name in reduced for ax in lookup(name) if ax not in used}
+    return jax.P(*entries[offset:], reduced=reduced_axes)
 
 
 def axis_size(partition: jax.P | Axis) -> int:

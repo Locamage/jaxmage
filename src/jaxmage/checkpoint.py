@@ -18,7 +18,8 @@ class PerProcess(ocp.StatefulCheckpointable):
     """Store JSON data for each process in `data/process_{i}-of-{n}.json`. Convert data to JSON before background I/O."""
 
     def __init__(self, value: Json = None, *, _shared: bool = False) -> None:
-        self.value, self._shared = value, _shared
+        self.value = value
+        self._shared = _shared
 
     def _path(self, directory: ocp.path.Path) -> ocp.path.Path:
         return directory / ("data.json" if self._shared else f"process_{jax.process_index()}-of-{jax.process_count()}.json")
@@ -54,11 +55,23 @@ class Checkpoints(contextlib.AbstractContextManager):
     ) -> None:
         if (every is not None and every < 1) or max_to_keep < 0 or (keep_every is not None and keep_every < 1) or (step_digits is not None and step_digits < 0):
             raise ValueError(f"invalid checkpoint schedule: every={every}, max_to_keep={max_to_keep}, keep_every={keep_every}, step_digits={step_digits}")
-        save_policies, keep_policies = ocp.training.save_decision_policies, ocp.training.preservation_policies
-        when: Any = save_policies.AnySavePolicy([save_policies.PreemptionCheckpointingPolicy()] + ([save_policies.FixedIntervalPolicy(every)] if every is not None else []))
-        keep: Any = keep_policies.AnyPreservationPolicy([keep_policies.LatestN(max_to_keep), _Kept()] + ([keep_policies.EveryNSteps(keep_every)] if keep_every is not None else []))
+        save_policies = ocp.training.save_decision_policies
+        keep_policies = ocp.training.preservation_policies
+        when: Any = save_policies.AnySavePolicy(
+            [save_policies.PreemptionCheckpointingPolicy()] + ([save_policies.FixedIntervalPolicy(every)] if every is not None else []),
+        )
+        keep: Any = keep_policies.AnyPreservationPolicy(
+            [keep_policies.LatestN(max_to_keep), _Kept()] + ([keep_policies.EveryNSteps(keep_every)] if keep_every is not None else []),
+        )
         names = ocp.path.step.standard_name_format(step_format_fixed_length=step_digits)
-        self.orbax = ocp.training.Checkpointer(os.fspath(directory), context=context, save_decision_policy=when, preservation_policy=keep, step_name_format=names, cleanup_tmp_directories=cleanup_tmp)
+        self.orbax = ocp.training.Checkpointer(
+            os.fspath(directory),
+            context=context,
+            save_decision_policy=when,
+            preservation_policy=keep,
+            step_name_format=names,
+            cleanup_tmp_directories=cleanup_tmp,
+        )
         self._partial = ocp.Context(context)
         self._partial.pytree.loading.partial_load = True
 
