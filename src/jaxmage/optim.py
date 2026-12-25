@@ -97,13 +97,12 @@ def _orthogonalize(inputs: list[tuple[jt.Float[jt.Array, "*stack m n"], int]], s
         sizes = tuple(jax.lax.axis_size(axis) for axis in order)
         shards, rank = math.prod(sizes), len(order)
         axis_name: Any = order[0] if rank == 1 else order
-        plans: list[tuple[tuple[int, int, int], tuple[int, ...], tuple[int, ...], tuple[int, ...], bool, bool]] = []
+        plans: list[tuple[tuple[int, int, int], list[int], list[int], tuple[int, ...], tuple[int, ...], bool]] = []
         for idx, (item, (row_axes, col_axes, flip)) in enumerate(zip(groups, mat_axes, strict=True)):
             row_idx = [order.index(ax) for ax in row_axes if ax in order]
             col_idx = [order.index(ax) for ax in col_axes if ax in order]
             row_sizes = tuple(sizes[axis_i] for axis_i in row_idx)
             col_sizes = tuple(sizes[axis_i] for axis_i in col_idx)
-            perm = (rank, *col_idx, rank + 2, *row_idx, rank + 1) if flip else (rank, *row_idx, rank + 1, *col_idx, rank + 2)
             if up:
                 padded_b = sum(arr.shape[0] for arr in item) + (sum(pads[idx]) if pads is not None else 0)
                 local = (padded_b // shards, item[0].shape[1], item[0].shape[2])
@@ -111,45 +110,50 @@ def _orthogonalize(inputs: list[tuple[jt.Float[jt.Array, "*stack m n"], int]], s
                 local = (item.shape[0], item.shape[2] // math.prod(row_sizes), item.shape[1] // math.prod(col_sizes))
             else:
                 local = (item.shape[0], item.shape[1] // math.prod(row_sizes), item.shape[2] // math.prod(col_sizes))
-            fast_3d = not flip and local[0] == 1 and col_idx == list(range(len(col_idx))) and row_idx == list(range(len(col_idx), rank))
-            plans.append((local, row_sizes, col_sizes, perm, fast_3d, flip))
-        can_tile = all((local[1] * local[2] if up else math.prod(local)) % 1024 == 0 for local, _, _, _, _, _ in plans)
-        if not can_tile and up and pads is not None and all(len(sub) == 1 and not any(pads[i]) for i, sub in enumerate(groups)):
-            can_tile = all(math.prod(local) % 1024 == 0 for local, _, _, _, _, _ in plans)
+            plans.append((local, row_idx, col_idx, row_sizes, col_sizes, flip))
+        can_tile = all(local[1] % 8 == 0 and local[2] % 128 == 0 for local, _, _, _, _, _ in plans)
         tile = (8, 128) if can_tile else ()
+        perms = [
+            ((rank, *col_idx, rank + 2, rank + 4, *row_idx, rank + 1, rank + 3) if flip else (rank, *row_idx, rank + 1, rank + 3, *col_idx, rank + 2, rank + 4))
+            if can_tile
+            else ((rank, *col_idx, rank + 2, *row_idx, rank + 1) if flip else (rank, *row_idx, rank + 1, *col_idx, rank + 2))
+            for _, row_idx, col_idx, _, _, flip in plans
+        ]
         if up:
             flats = []
-            for idx, sub in enumerate(groups):
+            for idx, (sub, ((_, m, n), _, _, _, _, _)) in enumerate(zip(groups, plans, strict=True)):
                 pad = pads[idx] if pads is not None else (0, 0)
-                if len(sub) == 1 and not any(pad):
-                    flats.append(sub[0].reshape(shards, -1, *tile))
-                else:
-                    tiled = [arr.reshape(arr.shape[0], -1, *tile) for arr in sub]
-                    cat = tiled[0] if len(tiled) == 1 else jnp.concatenate(tiled, axis=0)
-                    if any(pad):
-                        cat = jnp.pad(cat, (pad, *((0, 0),) * (cat.ndim - 1)))
-                    flats.append(cat.reshape(shards, -1, *tile))
+                tiled = [
+                    jnp.transpose(arr.reshape(arr.shape[0], m // 8, 8, n // 128, 128), (0, 1, 3, 2, 4)).reshape(arr.shape[0], -1, 8, 128) if can_tile else arr.reshape(arr.shape[0], -1) for arr in sub
+                ]
+                cat = tiled[0] if len(tiled) == 1 else jnp.concatenate(tiled, axis=0)
+                if any(pad):
+                    cat = jnp.pad(cat, (pad, *((0, 0),) * (cat.ndim - 1)))
+                flats.append(cat.reshape(shards, -1, *tile))
         else:
             flats = [
-                (
-                    jnp.transpose(arr.reshape(m * math.prod(row_sizes), math.prod(col_sizes), n), (1, 0, 2))
-                    if fast_3d
-                    else jnp.transpose(
-                        arr.reshape((b, *col_sizes, n, *row_sizes, m) if flip else (b, *row_sizes, m, *col_sizes, n)),
-                        tuple(perm.index(axis_i) for axis_i in range(rank + 3)),
-                    )
+                jnp.transpose(
+                    arr.reshape(
+                        ((b, *col_sizes, n // 128, 128, *row_sizes, m // 8, 8) if flip else (b, *row_sizes, m // 8, 8, *col_sizes, n // 128, 128))
+                        if can_tile
+                        else ((b, *col_sizes, n, *row_sizes, m) if flip else (b, *row_sizes, m, *col_sizes, n))
+                    ),
+                    tuple(perm.index(axis_i) for axis_i in range(len(perm))),
                 ).reshape(shards, -1, *tile)
-                for arr, ((b, m, n), row_sizes, col_sizes, perm, fast_3d, flip) in zip(groups, plans, strict=True)
+                for arr, ((b, m, n), _, _, row_sizes, col_sizes, flip), perm in zip(groups, plans, perms, strict=True)
             ]
         exchanged = jax.lax.all_to_all(flats[0] if len(flats) == 1 else jnp.concatenate(flats, axis=1), axis_name, split_axis=0, concat_axis=0, tiled=False)
         parts = [exchanged] if len(flats) == 1 else jax.lax.split(exchanged, [flat.shape[1] for flat in flats], axis=1)
         if not up:
-            return [part.reshape(shards * b, m, n) for part, ((b, m, n), _, _, _, _, _) in zip(parts, plans, strict=True)]
+            return [
+                (jnp.transpose(part.reshape(shards * b, m // 8, n // 128, 8, 128), (0, 1, 3, 2, 4)) if can_tile else part).reshape(shards * b, m, n)
+                for part, ((b, m, n), _, _, _, _, _) in zip(parts, plans, strict=True)
+            ]
         return [
-            (jnp.transpose(part.reshape(math.prod(col_sizes), m * math.prod(row_sizes), n), (1, 0, 2)) if fast_3d else jnp.transpose(part.reshape(*sizes, b, m, n), perm)).reshape(
+            jnp.transpose(part.reshape((*sizes, b, m // 8, n // 128, 8, 128) if can_tile else (*sizes, b, m, n)), perm).reshape(
                 (b, n * math.prod(col_sizes), m * math.prod(row_sizes)) if flip else (b, m * math.prod(row_sizes), n * math.prod(col_sizes))
             )
-            for part, ((b, m, n), row_sizes, col_sizes, perm, fast_3d, flip) in zip(parts, plans, strict=True)
+            for part, ((b, m, n), _, _, row_sizes, col_sizes, flip), perm in zip(parts, plans, perms, strict=True)
         ]
 
     def iterate(x: jt.Float[jt.Array, "batch m n"]) -> jt.Float[jt.Array, "batch m n"]:
