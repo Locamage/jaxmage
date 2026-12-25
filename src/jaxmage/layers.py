@@ -2,7 +2,7 @@
 
 from collections.abc import Callable, Sequence
 from functools import partial
-from typing import Any, Literal, Self, TypedDict, Unpack
+from typing import Any, Literal, Self
 
 import jax
 from jax import ad_checkpoint, lax, nn
@@ -25,7 +25,6 @@ type Q = jt.Float[jt.Array, "batch q_seq dim"]
 type KV = jt.Float[jt.Array, "batch kv_seq dim"]
 
 _NORM_EXCLUDE: sharding.Axes = ("activation_batch", "activation_length", "activation_heads", "activation_kv_heads")
-_Opts = TypedDict("_Opts", {"bias": bool, "w_init": Init, "b_init": Init, "dtype": Dtype, "param_dtype": Dtype, "preferred_element_type": Dtype | None, "precision": lax.PrecisionLike}, total=False)
 
 
 class BatchStat(module.Variable):
@@ -42,17 +41,28 @@ class Linear(module.Module):
     preferred_element_type: Dtype | None = jax.tree.static(default=None)
     precision: lax.PrecisionLike = jax.tree.static(default=None)
 
-    def __init__(self, din: int, dout: int, key: Key, *, axes: tuple[str | None, str | None] = (None, None), **opts: Unpack[_Opts]) -> None:
+    def __init__(
+        self,
+        din: int,
+        dout: int,
+        key: Key,
+        *,
+        bias: bool = True,
+        w_init: Init = nn.initializers.lecun_normal(),
+        b_init: Init = nn.initializers.zeros,
+        axes: tuple[str | None, str | None] = (None, None),
+        dtype: Dtype = jnp.float32,
+        param_dtype: Dtype = jnp.float32,
+        preferred_element_type: Dtype | None = None,
+        precision: lax.PrecisionLike = None,
+    ) -> None:
         w_key, b_key = jax.random.split(key)
-        param_dtype = opts.get("param_dtype", jnp.float32)
-        w_init = opts.get("w_init", nn.initializers.lecun_normal())
         out_spec, in_spec = sharding.spec(axes[::-1], shape=(dout, din))
         self.w = module.Param(w_init(w_key, (din, dout), param_dtype, out_sharding=jax.P(in_spec, out_spec)).T, axes=axes[::-1])
         b_axes = () if axes[1] is None else (axes[1],)
-        b_init = opts.get("b_init", nn.initializers.zeros)
-        self.b = module.Param(b_init(b_key, (dout,), param_dtype, out_sharding=sharding.spec(b_axes, shape=(dout,))), axes=b_axes) if opts.get("bias", True) else None
+        self.b = module.Param(b_init(b_key, (dout,), param_dtype, out_sharding=sharding.spec(b_axes, shape=(dout,))), axes=b_axes) if bias else None
         self.out_axis = None if axes[1] is None or dout == 1 else f"activation_{axes[1]}"
-        self.dtype, self.preferred_element_type, self.precision = opts.get("dtype", jnp.float32), opts.get("preferred_element_type"), opts.get("precision")
+        self.dtype, self.preferred_element_type, self.precision = dtype, preferred_element_type, precision
 
     @jax.named_scope("Linear")
     def __call__(self, x: jt.Float[jt.Array, "*batch din"]) -> jt.Float[jt.Array, "*batch dout"]:
@@ -138,20 +148,34 @@ class Conv(module.Module):
     preferred_element_type: Dtype | None = jax.tree.static(default=None)
     precision: lax.PrecisionLike = jax.tree.static(default=None)
 
-    def __init__(self, cin: int, cout: int, kernel: tuple[int, ...], key: Key, *, stride: int | tuple[int, ...] = 1, padding: Pad = "SAME", groups: int = 1, **opts: Unpack[_Opts]) -> None:
+    def __init__(
+        self,
+        cin: int,
+        cout: int,
+        kernel: tuple[int, ...],
+        key: Key,
+        *,
+        stride: int | tuple[int, ...] = 1,
+        padding: Pad = "SAME",
+        groups: int = 1,
+        bias: bool = True,
+        w_init: Init = nn.initializers.lecun_normal(),
+        b_init: Init = nn.initializers.zeros,
+        dtype: Dtype = jnp.float32,
+        param_dtype: Dtype = jnp.float32,
+        preferred_element_type: Dtype | None = None,
+        precision: lax.PrecisionLike = None,
+    ) -> None:
         strides = (stride,) * len(kernel) if isinstance(stride, int) else stride
         if not kernel or any(k < 1 for k in kernel) or cin < 1 or cout < 1 or groups < 1 or cin % groups or cout % groups or len(strides) != len(kernel) or any(stride_i < 1 for stride_i in strides):
             raise ValueError(f"need positive kernel ({kernel}), stride ({stride}), groups ({groups}), and positive cin ({cin})/cout ({cout}) divisible by groups")
         w_key, b_key = jax.random.split(key)
-        param_dtype = opts.get("param_dtype", jnp.float32)
-        w_init = opts.get("w_init", nn.initializers.lecun_normal())
-        b_init = opts.get("b_init", nn.initializers.zeros)
         axes = (None,) * len(kernel) + ("conv_in", "conv_out")
         w_shape = (*kernel, cin // groups, cout)
         self.w = module.Param(w_init(w_key, w_shape, param_dtype, out_sharding=sharding.spec(axes, shape=w_shape)), axes=axes)
-        self.b = module.Param(b_init(b_key, (cout,), param_dtype, out_sharding=sharding.spec(("conv_out",), shape=(cout,))), axes=("conv_out",)) if opts.get("bias", True) else None
+        self.b = module.Param(b_init(b_key, (cout,), param_dtype, out_sharding=sharding.spec(("conv_out",), shape=(cout,))), axes=("conv_out",)) if bias else None
         self.stride, self.padding, self.groups = strides, padding, groups
-        self.dtype, self.preferred_element_type, self.precision = opts.get("dtype", jnp.float32), opts.get("preferred_element_type"), opts.get("precision")
+        self.dtype, self.preferred_element_type, self.precision = dtype, preferred_element_type, precision
 
     @jax.named_scope("Conv")
     def __call__(self, x: jt.Float[jt.Array, "batch *spatial cin"]) -> jt.Float[jt.Array, "batch *out cout"]:
@@ -200,10 +224,29 @@ class LayerNorm(module.Module):
     @jax.named_scope("LayerNorm")
     def __call__(self, x: jt.Float[jt.Array, "*batch dim"]) -> jt.Float[jt.Array, "*batch dim"]:
         assert x.ndim >= 1 and (self.scale is None or x.shape[-1] == self.scale.value.shape[0]) and (self.bias is None or x.shape[-1] == self.bias.value.shape[0])
-        x = x.astype(jnp.float32)
+
+        @jax.custom_vjp
+        def normalize(arr: jt.Array) -> jt.Array:
+            vals = arr.astype(jnp.float32)
+            centered = vals - jnp.mean(vals, axis=-1, keepdims=True)
+            return centered * lax.rsqrt(jnp.mean(jnp.square(centered), axis=-1, keepdims=True) + self.eps)
+
+        def fwd(arr: jt.Array) -> tuple[jt.Array, tuple[jt.Array, jt.Array, jt.Array]]:
+            vals = arr.astype(jnp.float32)
+            mean = jnp.mean(vals, axis=-1, keepdims=True)
+            centered = vals - mean
+            rstd = lax.rsqrt(jnp.mean(jnp.square(centered), axis=-1, keepdims=True) + self.eps)
+            return centered * rstd, (arr, mean, rstd)
+
+        def bwd(saved: tuple[jt.Array, jt.Array, jt.Array], grad_y: jt.Array) -> tuple[jt.Array]:
+            arr, mean, rstd = saved
+            normed = (arr.astype(jnp.float32) - mean) * rstd
+            dx = rstd * (grad_y - jnp.mean(grad_y, axis=-1, keepdims=True) - normed * jnp.mean(grad_y * normed, axis=-1, keepdims=True))
+            return (dx.astype(arr.dtype),)
+
+        normalize.defvjp(fwd, bwd)
         norm_spec = sharding.spec(("norm",), exclude=_NORM_EXCLUDE, shape=(x.shape[-1],))
-        centered = x - jnp.mean(x, axis=-1, keepdims=True)
-        y = centered * lax.rsqrt(jnp.mean(jnp.square(centered), axis=-1, keepdims=True) + self.eps)
+        y = normalize(x)
         y = y if self.scale is None else y * jax.reshard(self.scale.value, norm_spec).astype(jnp.float32)
         return (y if self.bias is None else y + jax.reshard(self.bias.value, norm_spec).astype(jnp.float32)).astype(self.dtype)
 
@@ -222,11 +265,27 @@ class RMSNorm(module.Module):
     @jax.named_scope("RMSNorm")
     def __call__(self, x: jt.Float[jt.Array, "*batch dim"]) -> jt.Float[jt.Array, "*batch dim"]:
         assert x.ndim >= 1 and (self.scale is None or x.shape[-1] == self.scale.value.shape[0])
-        x = x.astype(jnp.float32)
-        rstd = lax.rsqrt(jnp.mean(jnp.square(x), axis=-1, keepdims=True) + self.eps)
+
+        @jax.custom_vjp
+        def normalize(arr: jt.Array) -> jt.Array:
+            vals = arr.astype(jnp.float32)
+            return vals * lax.rsqrt(jnp.mean(jnp.square(vals), axis=-1, keepdims=True) + self.eps)
+
+        def fwd(arr: jt.Array) -> tuple[jt.Array, tuple[jt.Array, jt.Array]]:
+            vals = arr.astype(jnp.float32)
+            rstd = lax.rsqrt(jnp.mean(jnp.square(vals), axis=-1, keepdims=True) + self.eps)
+            return vals * rstd, (arr, rstd)
+
+        def bwd(saved: tuple[jt.Array, jt.Array], grad_y: jt.Array) -> tuple[jt.Array]:
+            arr, rstd = saved
+            normed = arr.astype(jnp.float32) * rstd
+            return ((rstd * (grad_y - normed * jnp.mean(grad_y * normed, axis=-1, keepdims=True))).astype(arr.dtype),)
+
+        normalize.defvjp(fwd, bwd)
+        y = normalize(x)
         if self.scale is not None:
-            rstd = rstd * jax.reshard(self.scale.value, sharding.spec(("norm",), exclude=_NORM_EXCLUDE, shape=(x.shape[-1],))).astype(jnp.float32)
-        return (x * rstd).astype(self.dtype)
+            y = y * jax.reshard(self.scale.value, sharding.spec(("norm",), exclude=_NORM_EXCLUDE, shape=(x.shape[-1],))).astype(jnp.float32)
+        return y.astype(self.dtype)
 
 
 class BatchNorm(module.Module):
@@ -277,9 +336,25 @@ class MLP(module.Module):
     gate: Linear | None
     act: Act = jax.tree.static()
 
-    def __init__(self, dim: int, hidden: int, key: Key, *, act: Act = nn.gelu, gated: bool = False, down_init: Init | None = None, **opts: Unpack[_Opts]) -> None:
+    def __init__(
+        self,
+        dim: int,
+        hidden: int,
+        key: Key,
+        *,
+        act: Act = nn.gelu,
+        gated: bool = False,
+        bias: bool = False,
+        w_init: Init = nn.initializers.lecun_normal(),
+        b_init: Init = nn.initializers.zeros,
+        down_init: Init | None = None,
+        dtype: Dtype = jnp.float32,
+        param_dtype: Dtype = jnp.float32,
+        preferred_element_type: Dtype | None = None,
+        precision: lax.PrecisionLike = None,
+    ) -> None:
         up_key, down_key, gate_key = jax.random.split(key, 3)
-        lin = partial(Linear, **_Opts({"bias": False, **opts}))
+        lin = partial(Linear, bias=bias, w_init=w_init, b_init=b_init, dtype=dtype, param_dtype=param_dtype, preferred_element_type=preferred_element_type, precision=precision)
         self.up = lin(dim, hidden, up_key, axes=("embed", "mlp"))
         self.gate = lin(dim, hidden, gate_key, axes=("embed", "mlp")) if gated else None
         self.down = lin(hidden, dim, down_key, axes=("mlp", "embed")) if down_init is None else lin(hidden, dim, down_key, w_init=down_init, axes=("mlp", "embed"))
@@ -324,9 +399,8 @@ def apply_rope(x: jt.Float[jt.Array, "batch d1 d2 head_dim"], rope: Rope, layout
     if rot_dim > x.shape[-1]:
         raise ValueError(f"rope rotary dim ({rot_dim}) exceeds head_dim ({x.shape[-1]})")
     cos, sin = (jnp.expand_dims(table, -2 if layout == "bthk" else -3) for table in rope)
-    rot = (x if rot_dim == x.shape[-1] else x[..., :rot_dim]).astype(jnp.float32)
-    first, second = rot[..., :half], rot[..., half:]
-    out = jnp.concatenate((first * cos - second * sin, second * cos + first * sin), axis=-1).astype(x.dtype)
+    first, second = x[..., :half].astype(jnp.float32), x[..., half:rot_dim].astype(jnp.float32)
+    out = jnp.concatenate(((first * cos - second * sin).astype(x.dtype), (second * cos + first * sin).astype(x.dtype)), axis=-1)
     return out if rot_dim == x.shape[-1] else jnp.concatenate((out, x[..., rot_dim:]), axis=-1)
 
 
@@ -355,9 +429,15 @@ class Attention(module.Module):
         head_dim: int | None = None,
         scale: float | None = None,
         qk_norm: bool | Norm = False,
+        bias: bool = False,
+        w_init: Init = nn.initializers.lecun_normal(),
+        b_init: Init = nn.initializers.zeros,
         out_init: Init | None = None,
         impl: Kernel = attention.Xla(),
-        **opts: Unpack[_Opts],
+        dtype: Dtype = jnp.float32,
+        param_dtype: Dtype = jnp.float32,
+        preferred_element_type: Dtype | None = None,
+        precision: lax.PrecisionLike = None,
     ) -> None:
         kv_heads = heads if kv_heads is None else kv_heads
         head_dim = dim // heads if head_dim is None and heads > 0 and dim % heads == 0 else head_dim
@@ -368,14 +448,13 @@ class Attention(module.Module):
         q_axis = None if heads == 1 else "heads"
         kv_axis = None if kv_heads == 1 or kv_heads % sharding.axis_size("activation_kv_heads") else "kv_heads"
         q_dim, kv_dim = heads * head_dim, kv_heads * head_dim
-        lin = partial(Linear, **_Opts({"bias": False, **opts}))
+        lin = partial(Linear, bias=bias, w_init=w_init, b_init=b_init, dtype=dtype, param_dtype=param_dtype, preferred_element_type=preferred_element_type, precision=precision)
         self.q = lin(dim, q_dim, q_key, axes=("embed", q_axis))
         self.k = lin(dim, kv_dim, k_key, axes=("embed", kv_axis))
         self.v = lin(dim, kv_dim, v_key, axes=("embed", kv_axis))
         self.out = lin(q_dim, dim, out_key, axes=(q_axis, "embed")) if out_init is None else lin(q_dim, dim, out_key, w_init=out_init, axes=(q_axis, "embed"))
         norm: Norm | bool = RMSNorm if qk_norm is True else qk_norm
-        q_dtype = opts.get("preferred_element_type") or opts.get("dtype", jnp.float32)
-        param_dtype = opts.get("param_dtype", jnp.float32)
+        q_dtype = preferred_element_type or dtype
         self.q_norm, self.k_norm = (norm(head_dim, dtype=q_dtype, param_dtype=param_dtype) for _ in range(2)) if callable(norm) else (None, None)
         self.heads, self.kv_heads, self.head_dim = heads, kv_heads, head_dim
         self.scale = head_dim**-0.5 if scale is None else scale
