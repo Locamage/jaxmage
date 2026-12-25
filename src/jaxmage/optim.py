@@ -92,7 +92,8 @@ def _orthogonalize(inputs: list[tuple[jt.Float[jt.Array, "*stack m n"], int]], s
             size = jax.lax.axis_size(axis)
             moves = [(0, 1 if axis in rax else 2) if up else (1 if axis in rax else 2, 0) for rax in row_axes]
             mids = [(*arr.shape[:src], arr.shape[src] // size, *arr.shape[src + 1 :]) for arr, (src, _) in zip(arrays, moves, strict=True)]
-            flats = [jnp.moveaxis(arr.reshape(*mid[:src], size, *mid[src:]), src, 0).reshape(size, -1) for arr, mid, (src, _) in zip(arrays, mids, moves, strict=True)]
+            tile = (8, 128) if all(math.prod(mid) % 1024 == 0 for mid in mids) else ()
+            flats = [jnp.moveaxis(arr.reshape(*mid[:src], size, *mid[src:]), src, 0).reshape(size, -1, *tile) for arr, mid, (src, _) in zip(arrays, mids, moves, strict=True)]
             exchanged = jax.lax.all_to_all(jnp.concatenate(flats, axis=1), axis, split_axis=0, concat_axis=0, tiled=False)
             parts = jax.lax.split(exchanged, [flat.shape[1] for flat in flats], axis=1)
             arrays = [jnp.moveaxis(part.reshape(size, *mid), 0, dst).reshape(*mid[:dst], mid[dst] * size, *mid[dst + 1 :]) for part, mid, (_, dst) in zip(parts, mids, moves, strict=True)]
@@ -104,9 +105,10 @@ def _orthogonalize(inputs: list[tuple[jt.Float[jt.Array, "*stack m n"], int]], s
             poly = (-4.7750 * jnp.float32(gram) + 2.0315 * jnp.matmul(gram, gram, preferred_element_type=jnp.float32)).astype(dtype)
             return (3.4445 * jnp.float32(mat) + jnp.matmul(poly, mat, preferred_element_type=jnp.float32)).astype(dtype)
 
-        norm = jnp.sqrt(jnp.sum(jnp.square(x.astype(jnp.float32)), axis=(-2, -1), keepdims=True)) + 1e-7
-        x = (x / norm).astype(dtype)
-        loop = functools.partial(jax.lax.fori_loop, 0, steps, step)
+        def loop(mat: jt.Float[jt.Array, "*batch m n"]) -> jt.Float[jt.Array, "*batch m n"]:
+            norm = jnp.sqrt(jnp.sum(jnp.square(mat.astype(jnp.float32)), axis=(-2, -1), keepdims=True)) + 1e-7
+            return jax.lax.fori_loop(0, steps, step, (mat / norm).astype(dtype))
+
         if x.shape[0] == 1:
             return loop(x[0])[None]
         if chunk is None or x.shape[0] <= chunk:
