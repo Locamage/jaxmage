@@ -47,8 +47,7 @@ class Xla:
             raise ValueError(f"window_size must be a (left, right) pair with bounds >= 0, got {self.window_size}")
 
     def __call__(self, q: Q, k: KV, v: KV, mask: Mask | None = None, segment_ids: SegmentIds | None = None, *, is_causal: bool, scale: float) -> Q:
-        assert q.ndim == 4 and k.ndim == 4 and v.ndim == 4 and k.shape == v.shape
-        assert q.shape[0] == k.shape[0] and q.shape[-1] == k.shape[-1] and q.shape[2] % k.shape[2] == 0
+        assert q.ndim == 4 and k.ndim == 4 and v.ndim == 4 and k.shape == v.shape and q.shape[0] == k.shape[0] and q.shape[-1] == k.shape[-1] and q.shape[2] % k.shape[2] == 0
         assert mask is None or mask.dtype == bool
         if segment_ids is not None:
             assert segment_ids[0].shape == q.shape[:2] and segment_ids[1].shape == k.shape[:2]
@@ -58,16 +57,7 @@ class Xla:
         right = 0 if is_causal else right
         bounds = (q.shape[1] if left is None else left, k.shape[1] if right is None else right)
         local = None if left is None and right in (None, 0) else bounds
-        return jax.nn.dot_product_attention(
-            q,
-            k,
-            v,
-            mask=mask,
-            scale=scale,
-            is_causal=right == 0,
-            local_window_size=local,
-            implementation=self.implementation,
-        )
+        return jax.nn.dot_product_attention(q, k, v, mask=mask, scale=scale, is_causal=right == 0, local_window_size=local, implementation=self.implementation)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -91,36 +81,17 @@ class Splash:
     def __call__(self, q: Q, k: KV, v: KV, mask: Mask | None = None, segment_ids: SegmentIds | None = None, *, is_causal: bool, scale: float) -> Q:
         if mask is not None:
             raise NotImplementedError("splash attention takes is_causal, window_size, and segment_ids, not mask")
-        assert q.ndim == 4 and k.ndim == 4 and v.ndim == 4 and k.shape == v.shape
-        assert q.shape[0] == k.shape[0] and q.shape[-1] == k.shape[-1] and q.shape[1] % k.shape[1] == 0
+        assert q.ndim == 4 and k.ndim == 4 and v.ndim == 4 and k.shape == v.shape and q.shape[0] == k.shape[0] and q.shape[-1] == k.shape[-1] and q.shape[1] % k.shape[1] == 0
         if segment_ids is not None:
             assert segment_ids[0].shape == (q.shape[0], q.shape[2]) and segment_ids[1].shape == (k.shape[0], k.shape[2])
         _, heads, q_len, head_dim = q.shape
         kv_len = k.shape[2]
-        block_q = math.gcd(q_len, 1024)
-        block_kv = math.gcd(kv_len, 1024)
+        block_q, block_kv = math.gcd(q_len, 1024), math.gcd(kv_len, 1024)
         layout = sa.QKVLayout.HEAD_DIM_MINOR if head_dim % 128 == 0 else sa.QKVLayout.SEQ_MINOR
-        blocks = self.blocks or sa.BlockSizes(
-            block_q,
-            block_kv,
-            None,
-            block_q,
-            block_kv,
-            math.gcd(kv_len, 512),
-            use_fused_bwd_kernel=True,
-            q_layout=layout,
-            k_layout=layout,
-            v_layout=layout,
-        )
+        blocks = self.blocks or sa.BlockSizes(block_q, block_kv, None, block_q, block_kv, math.gcd(kv_len, 512), use_fused_bwd_kernel=True, q_layout=layout, k_layout=layout, v_layout=layout)
         left, right = self.window_size or (None, None)
         right = 0 if is_causal else right
         base_mask: sa.Mask = sa.CausalMask((q_len, kv_len)) if right == 0 else sa.FullMask((q_len, kv_len))
         head_mask = base_mask if left is None and right in (None, 0) else sa.LocalMask((q_len, kv_len), (left, right), offset=0)
-        kernel: Any = sa.make_splash_mha(
-            sa.MultiHeadMask([head_mask] * heads),
-            block_sizes=blocks,
-            head_shards=1,
-            q_seq_shards=1,
-            interpret=self.interpret,
-        )
+        kernel: Any = sa.make_splash_mha(sa.MultiHeadMask([head_mask] * heads), block_sizes=blocks, head_shards=1, q_seq_shards=1, interpret=self.interpret)
         return jax.vmap(kernel)(q * scale, k, v, segment_ids=None if segment_ids is None else sa.SegmentIds(*segment_ids))

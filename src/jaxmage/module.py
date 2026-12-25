@@ -26,32 +26,22 @@ class Module:
         if not cls._custom_init and not hasattr(cls, "__post_init__") and all(field.init for field in fields):
             jax.tree_util.register_dataclass(cls, data_fields=data, meta_fields=meta)
             return
-        keys = tuple(jax.tree_util.GetAttrKey(name) for name in data)
-        names = meta + data
+        keys, names = tuple(jax.tree_util.GetAttrKey(name) for name in data), meta + data
 
         def attr_tuple(attrs: tuple[str, ...]) -> Callable[[Any], tuple[Any, ...]]:
             if not attrs:
                 return lambda _: ()
             get = operator.attrgetter(*attrs)
-            if len(attrs) == 1:
-                return lambda obj: (get(obj),)
-            return get
+            return (lambda obj: (get(obj),)) if len(attrs) == 1 else get
 
-        get_data = attr_tuple(data)
-        get_meta = attr_tuple(meta)
-
-        def flatten_func(obj: Any) -> tuple[tuple[Any, ...], tuple[Any, ...]]:
-            return get_data(obj), get_meta(obj)
-
-        def flatten_with_keys(obj: Any) -> tuple[list[tuple[Any, Any]], tuple[Any, ...]]:
-            return list(zip(keys, get_data(obj))), get_meta(obj)
+        get_data, get_meta = attr_tuple(data), attr_tuple(meta)
 
         def unflatten(meta_vals: tuple[Any, ...], data_vals: Any) -> Any:
             obj = object.__new__(cls)
             obj.__dict__ = dict(zip(names, (*meta_vals, *data_vals)))
             return obj
 
-        jax.tree_util.register_pytree_with_keys(cls, flatten_with_keys, unflatten, flatten_func)
+        jax.tree_util.register_pytree_with_keys(cls, lambda obj: (list(zip(keys, get_data(obj))), get_meta(obj)), unflatten, lambda obj: (get_data(obj), get_meta(obj)))
 
     def replace(self, **changes: Any) -> Self:
         """Return a copy with the given fields changed."""
@@ -64,11 +54,7 @@ class Module:
 
     def train(self, mode: bool) -> Self:
         """Return a copy with `training` set to `mode` in this module and all submodules."""
-        out = jax.tree.map(
-            lambda node: node.train(mode) if isinstance(node, Module) else node,
-            self,
-            is_leaf=lambda node: isinstance(node, Module) and node is not self,
-        )
+        out = jax.tree.map(lambda node: node.train(mode) if isinstance(node, Module) else node, self, is_leaf=lambda node: isinstance(node, Module) and node is not self)
         return out.replace(training=mode) if "training" in out.__dataclass_fields__ else out
 
 
@@ -91,8 +77,7 @@ type Filter = type[Variable] | str | Callable[[jax.tree_util.KeyPath, Variable],
 
 def split[T](tree: T, *filters: Filter) -> tuple[T, ...]:
     """Split `tree` Variables across `filters` (type, Param path regex, or predicate). Return one tree per filter, then one for unmatched Variables."""
-    for filt in filters:
-        assert issubclass(filt, Variable) if isinstance(filt, type) else (isinstance(filt, str) or callable(filt)), f"invalid filter: {filt!r}"
+    assert all(issubclass(filt, Variable) if isinstance(filt, type) else (isinstance(filt, str) or callable(filt)) for filt in filters)
 
     def match(path: jax.tree_util.KeyPath, var: Variable, filt: Filter) -> bool:
         if isinstance(filt, str):
@@ -107,11 +92,7 @@ def split[T](tree: T, *filters: Filter) -> tuple[T, ...]:
 def merge[T](*trees: T) -> T:
     """Recombine split trees. Pick the first non-None leaf at each position."""
     assert trees
-    return jax.tree.map(
-        lambda *items: next((item for item in items if item is not None), None),
-        *trees,
-        is_leaf=lambda leaf: leaf is None or isinstance(leaf, Variable),
-    )
+    return jax.tree.map(lambda *items: next((item for item in items if item is not None), None), *trees, is_leaf=lambda leaf: leaf is None or isinstance(leaf, Variable))
 
 
 def count(tree: Any, where: Filter = Param) -> int:

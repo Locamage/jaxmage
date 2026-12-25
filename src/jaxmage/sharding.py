@@ -54,14 +54,11 @@ def spec(names: Axes, rules: Rules | None = None, *, reduced: Axes = (), exclude
     entries: list[tuple[str, ...]] = []
     offset = 0 if shape is None else max(0, len(names) - len(shape))
     for idx, name in enumerate(names):
-        if shape is not None and idx >= offset and shape[idx - offset] == 1:
-            axes: tuple[str, ...] = ()
-        else:
-            axes = tuple(dict.fromkeys(ax for ax in lookup(name) if ax not in blocked and ax not in used))
+        is_unit = shape is not None and idx >= offset and shape[idx - offset] == 1
+        axes = () if is_unit else tuple(dict.fromkeys(ax for ax in lookup(name) if ax not in blocked and ax not in used))
         entries.append(axes)
         used.update(axes)
-    reduced_axes = {ax for name in reduced for ax in lookup(name) if ax not in used}
-    return jax.P(*entries[offset:], reduced=reduced_axes)
+    return jax.P(*entries[offset:], reduced={ax for name in reduced for ax in lookup(name) if ax not in used})
 
 
 def axis_size(partition: jax.P | Axis) -> int:
