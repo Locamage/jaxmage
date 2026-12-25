@@ -3363,6 +3363,7 @@ def test_optim_sharded_layers_muon_and_hyperball() -> None:
         ((4,), ("fsdp",), jm.FSDP | {"layers": "fsdp"}, 0),
         ((2, 2), ("data", "fsdp"), jm.FSDP | {"layers": "data"}, 2),
         ((2, 2), ("fsdp", "tp"), jm.TP | {"layers": "fsdp"}, 2),
+        ((2, 2), ("fsdp", "tp"), jm.TP, 2),
     ]:
         with jax.set_mesh(mesh(shape, axes)), jm.rules(rules):
             m_sh = jax.reshard(jax.tree.map(lambda a: jnp.asarray(np.asarray(a)), jax.device_get(m_ref)), jm.specs(m_ref, rules))

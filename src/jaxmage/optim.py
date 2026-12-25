@@ -87,17 +87,37 @@ def _orthogonalize(inputs: list[tuple[jt.Float[jt.Array, "*stack m n"], int]], s
     """Orthogonalize `(array, lead)` tensors over their trailing matrix axes, coalescing all-to-all by mesh axis."""
     assert steps >= 1 and (chunk is None or chunk >= 1), f"invalid steps={steps}, chunk={chunk}"
 
-    def exchange(arrays: list[jt.Float[jt.Array, "batch m n"]], row_axes: list[tuple[str, ...]], order: tuple[str, ...], up: bool) -> list[jt.Float[jt.Array, "batch m n"]]:
-        for axis in order if up else reversed(order):
-            size = jax.lax.axis_size(axis)
-            moves = [(0, 1 if axis in rax else 2) if up else (1 if axis in rax else 2, 0) for rax in row_axes]
-            mids = [(*arr.shape[:src], arr.shape[src] // size, *arr.shape[src + 1 :]) for arr, (src, _) in zip(arrays, moves, strict=True)]
-            tile = (8, 128) if all(math.prod(mid) % 1024 == 0 for mid in mids) else ()
-            flats = [jnp.moveaxis(arr.reshape(*mid[:src], size, *mid[src:]), src, 0).reshape(size, -1, *tile) for arr, mid, (src, _) in zip(arrays, mids, moves, strict=True)]
-            exchanged = jax.lax.all_to_all(jnp.concatenate(flats, axis=1), axis, split_axis=0, concat_axis=0, tiled=False)
-            parts = jax.lax.split(exchanged, [flat.shape[1] for flat in flats], axis=1)
-            arrays = [jnp.moveaxis(part.reshape(size, *mid), 0, dst).reshape(*mid[:dst], mid[dst] * size, *mid[dst + 1 :]) for part, mid, (_, dst) in zip(parts, mids, moves, strict=True)]
-        return arrays
+    def exchange(arrays: list[jt.Float[jt.Array, "batch m n"]], mat_axes: list[tuple[tuple[str, ...], tuple[str, ...]]], order: tuple[str, ...], up: bool) -> list[jt.Float[jt.Array, "batch m n"]]:
+        if not order:
+            return arrays
+        sizes = tuple(jax.lax.axis_size(axis) for axis in order)
+        shards, rank = math.prod(sizes), len(order)
+        axis_name: Any = order[0] if rank == 1 else order
+        plans: list[tuple[tuple[int, int, int], tuple[int, ...], tuple[int, ...], tuple[int, ...]]] = []
+        for arr, (rax, cax) in zip(arrays, mat_axes, strict=True):
+            r_idx = [order.index(ax) for ax in rax if ax in order]
+            c_idx = [order.index(ax) for ax in cax if ax in order]
+            r_sizes = tuple(sizes[i] for i in r_idx)
+            c_sizes = tuple(sizes[i] for i in c_idx)
+            perm = (rank, *r_idx, rank + 1, *c_idx, rank + 2)
+            local = (arr.shape[0] // shards, arr.shape[1], arr.shape[2]) if up else (arr.shape[0], arr.shape[1] // math.prod(r_sizes), arr.shape[2] // math.prod(c_sizes))
+            plans.append((local, r_sizes, c_sizes, perm))
+        tile = (8, 128) if all(math.prod(local) % 1024 == 0 for local, _, _, _ in plans) else ()
+        if up:
+            flats = [arr.reshape(shards, -1, *tile) for arr in arrays]
+        else:
+            flats = [
+                jnp.transpose(arr.reshape(b, *r_sizes, m, *c_sizes, n), tuple(perm.index(i) for i in range(rank + 3))).reshape(shards, -1, *tile)
+                for arr, ((b, m, n), r_sizes, c_sizes, perm) in zip(arrays, plans, strict=True)
+            ]
+        exchanged = jax.lax.all_to_all(flats[0] if len(flats) == 1 else jnp.concatenate(flats, axis=1), axis_name, split_axis=0, concat_axis=0, tiled=False)
+        parts = [exchanged] if len(flats) == 1 else jax.lax.split(exchanged, [flat.shape[1] for flat in flats], axis=1)
+        if not up:
+            return [part.reshape(shards * b, m, n) for part, ((b, m, n), _, _, _) in zip(parts, plans, strict=True)]
+        return [
+            jnp.transpose(part.reshape(*sizes, b, m, n), perm).reshape(b, m * math.prod(r_sizes), n * math.prod(c_sizes))
+            for part, ((b, m, n), r_sizes, c_sizes, perm) in zip(parts, plans, strict=True)
+        ]
 
     def iterate(x: jt.Float[jt.Array, "batch m n"]) -> jt.Float[jt.Array, "batch m n"]:
         def step(_: jt.Int32[jt.Array, ""], mat: jt.Float[jt.Array, "*batch m n"]) -> jt.Float[jt.Array, "*batch m n"]:
@@ -132,19 +152,19 @@ def _orthogonalize(inputs: list[tuple[jt.Float[jt.Array, "*stack m n"], int]], s
         flip = mat.shape[1] > mat.shape[2] or (mat.shape[1] == mat.shape[2] and rows < cols)
         work = (mat.mT if flip else mat).astype(dtype)
         work_rows, work_cols = (cols, rows) if flip else (rows, cols)
-        raw_order = tuple(sorted((*work_rows, *work_cols))) if len(work_rows) <= 1 and len(work_cols) <= 1 else (*reversed(work_rows), *reversed(work_cols))
+        raw_order = tuple(sorted((*work_rows, *work_cols)))
         by_mesh.setdefault((b_axes, raw_order), []).append((((work.shape[1], work.shape[2]), work_rows, work_cols), idx, work, flip, orig_shape, orig_spec, inv_perm))
 
     for (b_axes, raw_order), entries in by_mesh.items():
         entries.sort(key=lambda entry: entry[0])
-        subgroups, specs, row_axes, shape_ranges = list[list[Any]](), list[list[jax.P]](), list[tuple[str, ...]](), list[tuple[int, int]]()
+        subgroups, specs, mat_axes, shape_ranges = list[list[Any]](), list[list[jax.P]](), list[tuple[tuple[str, ...], tuple[str, ...]]](), list[tuple[int, int]]()
         for _, shape_iter in itertools.groupby(entries, key=lambda entry: entry[0][0]):
             shape_start = len(subgroups)
             for (_, work_rows, work_cols), sub_iter in itertools.groupby(shape_iter, key=lambda entry: entry[0]):
                 sub = list(sub_iter)
                 subgroups.append(sub)
                 specs.append([jax.P(b_axes or None, work_rows or None, work_cols or None)] * len(sub))
-                row_axes.append(work_rows)
+                mat_axes.append((work_rows, work_cols))
             shape_ranges.append((shape_start, len(subgroups)))
 
         def run(xs: list[list[jt.Float[jt.Array, "batch m n"]]]) -> list[list[jt.Float[jt.Array, "batch m n"]]]:
@@ -163,13 +183,13 @@ def _orthogonalize(inputs: list[tuple[jt.Float[jt.Array, "*stack m n"], int]], s
                     pads = [(0, -count % shards_n) for count in counts]
                 spans.extend((pad[0], count) for pad, count in zip(pads, counts, strict=True))
                 padded.extend(jnp.pad(x, (pad, (0, 0), (0, 0))) if any(pad) else x for x, pad in zip(cats[start:end], pads, strict=True))
-            gathered = exchange(padded, row_axes, order, True)
+            gathered = exchange(padded, mat_axes, order, True)
             ortho: list[jt.Float[jt.Array, "batch m n"]] = []
             for (start, end), is_disjoint in zip(shape_ranges, disjoint, strict=True):
                 shards = gathered[start:end]
                 done_batch = iterate(functools.reduce(jnp.add, shards) if is_disjoint else jnp.concatenate(shards))
                 ortho.extend([done_batch] * len(shards) if is_disjoint else jax.lax.split(done_batch, [shard.shape[0] for shard in shards]))
-            done = exchange(ortho, row_axes, order, False)
+            done = exchange(ortho, mat_axes, order, False)
             trimmed = [res[off : off + count] for (off, count), res in zip(spans, done, strict=True)]
             return [[res] if len(sub) == 1 else list(jax.lax.split(res, [x.shape[0] for x in sub])) for sub, res in zip(xs, trimmed, strict=True)]
 
