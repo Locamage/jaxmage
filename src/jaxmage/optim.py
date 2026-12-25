@@ -113,12 +113,9 @@ def _orthogonalize(inputs: list[tuple[jt.Float[jt.Array, "*stack m n"], int]], s
             plans.append((local, row_idx, col_idx, row_sizes, col_sizes, flip))
         can_tile = all(local[1] % 8 == 0 and local[2] % 128 == 0 for local, _, _, _, _, _ in plans)
         tile = (8, 128) if can_tile else ()
-        perms = [
-            ((rank, *col_idx, rank + 2, rank + 4, *row_idx, rank + 1, rank + 3) if flip else (rank, *row_idx, rank + 1, rank + 3, *col_idx, rank + 2, rank + 4))
-            if can_tile
-            else ((rank, *col_idx, rank + 2, *row_idx, rank + 1) if flip else (rank, *row_idx, rank + 1, *col_idx, rank + 2))
-            for _, row_idx, col_idx, _, _, flip in plans
-        ]
+        m_pos = (rank + 1, rank + 3) if can_tile else (rank + 1,)
+        n_pos = (rank + 2, rank + 4) if can_tile else (rank + 2,)
+        perms = [(rank, *col_idx, *n_pos, *row_idx, *m_pos) if flip else (rank, *row_idx, *m_pos, *col_idx, *n_pos) for _, row_idx, col_idx, _, _, flip in plans]
         if up:
             flats = []
             for idx, (sub, ((_, m, n), _, _, _, _, _)) in enumerate(zip(groups, plans, strict=True)):
@@ -131,17 +128,13 @@ def _orthogonalize(inputs: list[tuple[jt.Float[jt.Array, "*stack m n"], int]], s
                     cat = jnp.pad(cat, (pad, *((0, 0),) * (cat.ndim - 1)))
                 flats.append(cat.reshape(shards, -1, *tile))
         else:
-            flats = [
-                jnp.transpose(
-                    arr.reshape(
-                        ((b, *col_sizes, n // 128, 128, *row_sizes, m // 8, 8) if flip else (b, *row_sizes, m // 8, 8, *col_sizes, n // 128, 128))
-                        if can_tile
-                        else ((b, *col_sizes, n, *row_sizes, m) if flip else (b, *row_sizes, m, *col_sizes, n))
-                    ),
-                    tuple(perm.index(axis_i) for axis_i in range(len(perm))),
-                ).reshape(shards, -1, *tile)
-                for arr, ((b, m, n), _, _, row_sizes, col_sizes, flip), perm in zip(groups, plans, perms, strict=True)
-            ]
+            flats = []
+            for arr, ((b, m, n), _, _, row_sizes, col_sizes, flip), perm in zip(groups, plans, perms, strict=True):
+                m_dims = (m // 8, 8) if can_tile else (m,)
+                n_dims = (n // 128, 128) if can_tile else (n,)
+                mat_shape = (b, *col_sizes, *n_dims, *row_sizes, *m_dims) if flip else (b, *row_sizes, *m_dims, *col_sizes, *n_dims)
+                inv = tuple(perm.index(axis_i) for axis_i in range(len(perm)))
+                flats.append(jnp.transpose(arr.reshape(mat_shape), inv).reshape(shards, -1, *tile))
         exchanged = jax.lax.all_to_all(flats[0] if len(flats) == 1 else jnp.concatenate(flats, axis=1), axis_name, split_axis=0, concat_axis=0, tiled=False)
         parts = [exchanged] if len(flats) == 1 else jax.lax.split(exchanged, [flat.shape[1] for flat in flats], axis=1)
         if not up:
@@ -149,12 +142,12 @@ def _orthogonalize(inputs: list[tuple[jt.Float[jt.Array, "*stack m n"], int]], s
                 (jnp.transpose(part.reshape(shards * b, m // 8, n // 128, 8, 128), (0, 1, 3, 2, 4)) if can_tile else part).reshape(shards * b, m, n)
                 for part, ((b, m, n), _, _, _, _, _) in zip(parts, plans, strict=True)
             ]
-        return [
-            jnp.transpose(part.reshape((*sizes, b, m // 8, n // 128, 8, 128) if can_tile else (*sizes, b, m, n)), perm).reshape(
-                (b, n * math.prod(col_sizes), m * math.prod(row_sizes)) if flip else (b, m * math.prod(row_sizes), n * math.prod(col_sizes))
-            )
-            for part, ((b, m, n), _, _, row_sizes, col_sizes, flip), perm in zip(parts, plans, perms, strict=True)
-        ]
+        out_parts = []
+        for part, ((b, m, n), _, _, row_sizes, col_sizes, flip), perm in zip(parts, plans, perms, strict=True):
+            shard_shape = (*sizes, b, m // 8, n // 128, 8, 128) if can_tile else (*sizes, b, m, n)
+            out_shape = (b, n * math.prod(col_sizes), m * math.prod(row_sizes)) if flip else (b, m * math.prod(row_sizes), n * math.prod(col_sizes))
+            out_parts.append(jnp.transpose(part.reshape(shard_shape), perm).reshape(out_shape))
+        return out_parts
 
     def iterate(x: jt.Float[jt.Array, "batch m n"]) -> jt.Float[jt.Array, "batch m n"]:
         def step(_: jt.Int32[jt.Array, ""], mat: jt.Float[jt.Array, "*batch m n"]) -> jt.Float[jt.Array, "*batch m n"]:
@@ -340,10 +333,8 @@ class Rule(module.Module):
         with jax.named_scope(type(self).__name__):
             lr = self.lr(position)
             updates, state = self.direction(grads, state, step)
-            if self.wd:
-                decay = 1.0 - lr * self.wd
-                return jax.tree.map(lambda p, u: (decay * p.astype(jnp.float32) - lr * u.astype(jnp.float32)).astype(p.dtype), params, updates), state
-            return jax.tree.map(lambda p, u: (p.astype(jnp.float32) - lr * u.astype(jnp.float32)).astype(p.dtype), params, updates), state
+            decay = 1.0 - lr * self.wd if self.wd else None
+            return jax.tree.map(lambda p, u: ((p.astype(jnp.float32) if decay is None else decay * p.astype(jnp.float32)) - lr * u.astype(jnp.float32)).astype(p.dtype), params, updates), state
 
 
 class SGD(Rule):

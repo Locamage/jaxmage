@@ -110,10 +110,11 @@ def _dense(logits: jt.Float[jt.Array, "*rows cols"], labels: Labels | Targets, m
             col_mask = None
         full_mask = active if is_sigmoid or active is None else active[..., None]
         valid: jt.Array | float = 1.0
-        target_mask = full_mask if col_mask is None else (col_mask if full_mask is None else full_mask & col_mask)
         targets = jnp.asarray(labels_arr, jnp.float32, out_sharding=spec)
-        if target_mask is not None:
-            targets = jnp.where(target_mask, targets, 0.0)
+        if full_mask is not None:
+            targets = jnp.where(full_mask, targets, 0.0)
+        if col_mask is not None:
+            targets = jnp.where(col_mask, targets, 0.0)
     else:
         labels_arr = jnp.asarray(labels_arr, jnp.int32, out_sharding=row_spec)
         active = labels_arr >= 0 if active is None else active & (labels_arr >= 0)
@@ -199,8 +200,10 @@ def fused_loss(
             z = jax.lax.dot_general(x_chunk, w_chunk, (((1,), (1,)), ((), ())), preferred_element_type=jnp.float32, out_sharding=jax.P(row_axes, vocab_axes))
             if bias_arr is not None:
                 z = z + bias_arr
-            keep_cols = None if exclude_fn is None else ~exclude_fn(row_vals_chunk, col_vals)
-            valid_cols = keep_cols if col_mask is None else (col_mask if keep_cols is None else col_mask & keep_cols)
+            valid_cols = col_mask
+            if exclude_fn is not None:
+                keep_cols = ~exclude_fn(row_vals_chunk, col_vals)
+                valid_cols = keep_cols if valid_cols is None else valid_cols & keep_cols
             if valid_cols is not None:
                 z = jnp.where(valid_cols, z, -jnp.inf)
 

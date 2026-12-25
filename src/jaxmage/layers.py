@@ -322,7 +322,7 @@ class MLP(module.Module):
         lin = partial(Linear, bias=bias, w_init=w_init, b_init=b_init, dtype=dtype, param_dtype=param_dtype, preferred_element_type=preferred_element_type, precision=precision)
         self.up = lin(dim, hidden, up_key, axes=("embed", "mlp"))
         self.gate = lin(dim, hidden, gate_key, axes=("embed", "mlp")) if gated else None
-        self.down = lin(hidden, dim, down_key, axes=("mlp", "embed")) if down_init is None else lin(hidden, dim, down_key, w_init=down_init, axes=("mlp", "embed"))
+        self.down = lin(hidden, dim, down_key, w_init=w_init if down_init is None else down_init, axes=("mlp", "embed"))
         self.act = act
 
     @jax.named_scope("MLP")
@@ -417,7 +417,7 @@ class Attention(module.Module):
         self.q = lin(dim, q_dim, q_key, axes=("embed", q_axis))
         self.k = lin(dim, kv_dim, k_key, axes=("embed", kv_axis))
         self.v = lin(dim, kv_dim, v_key, axes=("embed", kv_axis))
-        self.out = lin(q_dim, dim, out_key, axes=(q_axis, "embed")) if out_init is None else lin(q_dim, dim, out_key, w_init=out_init, axes=(q_axis, "embed"))
+        self.out = lin(q_dim, dim, out_key, w_init=w_init if out_init is None else out_init, axes=(q_axis, "embed"))
         norm: Norm | bool = RMSNorm if qk_norm is True else qk_norm
         q_dtype = preferred_element_type or dtype
         self.q_norm, self.k_norm = (norm(head_dim, dtype=q_dtype, param_dtype=param_dtype) for _ in range(2)) if callable(norm) else (None, None)
