@@ -3019,6 +3019,8 @@ def test_frontier_attention_gqa_and_rope() -> None:
         np.testing.assert_allclose(vst_got, vst_ref, rtol=1e-4, atol=1e-4)
         np.testing.assert_allclose(np.asarray(gst_got.layers.k.w.value), np.asarray(gst_ref.layers.k.w.value), rtol=1e-4, atol=1e-4)
         a_t4 = jm.Attention(64, jax.random.key(3), heads=8, kv_heads=2, bias=True, qk_norm=True)
+        a_odd = jm.Attention(40, jax.random.key(9), heads=8, kv_heads=2, head_dim=5, bias=True)
+        assert jax.reshard(a_odd, jm.specs(a_odd, jm.TP))(jnp.ones((2, 8, 40)), is_causal=True).shape == (2, 8, 40)
         with pytest.raises(ValueError, match="must divide each other"):
             jm.Attention(48, jax.random.key(1), heads=12, kv_heads=6, head_dim=4)(jm.global_array(np.ones((2, 8, 48), np.float32)), is_causal=True)
     with jax.set_mesh(m_fsdp), jm.rules(jm.FSDP):

@@ -329,12 +329,11 @@ class Attention(module.Module):
             raise ValueError(f"dim ({dim}) must be divisible by positive heads ({heads}), heads divisible by kv_heads ({kv_heads}), and head_dim ({head_dim}) positive")
         assert isinstance(qk_norm, bool) or callable(qk_norm), f"qk_norm must be bool or callable, got {qk_norm!r}"
         q_key, k_key, v_key, out_key = jax.random.split(key, 4)
-        q_axis, kv_axis = (None if heads == 1 else "heads"), (None if kv_heads == 1 else "kv_heads")
+        q_axis = None if heads == 1 else "heads"
+        kv_axis = None if kv_heads == 1 or kv_heads % sharding.axis_size("activation_kv_heads") else "kv_heads"
         q_dim, kv_dim = heads * head_dim, kv_heads * head_dim
         lin = partial(Linear, **_Opts({"bias": False, **opts}))
-        self.q = lin(dim, q_dim, q_key, axes=("embed", q_axis))
-        with sharding.rules(kv_heads=None, activation_kv_heads=None) if kv_heads % sharding.axis_size("activation_kv_heads") else contextlib.nullcontext():
-            self.k, self.v = lin(dim, kv_dim, k_key, axes=("embed", kv_axis)), lin(dim, kv_dim, v_key, axes=("embed", kv_axis))
+        self.q, self.k, self.v = lin(dim, q_dim, q_key, axes=("embed", q_axis)), lin(dim, kv_dim, k_key, axes=("embed", kv_axis)), lin(dim, kv_dim, v_key, axes=("embed", kv_axis))
         self.out = lin(q_dim, dim, out_key, axes=(q_axis, "embed")) if out_init is None else lin(q_dim, dim, out_key, w_init=out_init, axes=(q_axis, "embed"))
         norm: Callable[..., Act] | bool = RMSNorm if qk_norm is True else qk_norm
         q_dtype, param_dtype = opts.get("preferred_element_type") or opts.get("dtype", jnp.float32), opts.get("param_dtype", jnp.float32)
