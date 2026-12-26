@@ -87,7 +87,7 @@ def _ns_step(x: jt.Array, steps: int, dtype: jt.DTypeLike, chunk: int | None) ->
     tall = (x.shape[0] * x.shape[2] if x.ndim == 4 else x.shape[-2]) > x.shape[-1]
 
     def body(_: jt.Array, mat: jt.Array) -> jt.Array:
-        gram = mat.mT @ mat if tall else mat @ mat.mT
+        gram = (jnp.matmul(mat.mT, mat, preferred_element_type=jnp.float32) if tall else jnp.matmul(mat, mat.mT, preferred_element_type=jnp.float32)).astype(dtype)
         poly = (-4.7750 * jnp.float32(gram) + 2.0315 * jnp.matmul(gram, gram.mT, preferred_element_type=jnp.float32)).astype(dtype)
         prod = jnp.matmul(mat, poly.mT, preferred_element_type=jnp.float32) if tall else jnp.matmul(poly, mat, preferred_element_type=jnp.float32)
         return (3.4445 * jnp.float32(mat) + prod).astype(dtype)

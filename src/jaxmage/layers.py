@@ -437,14 +437,14 @@ class Attention(module.Module):
         kv_head_axis = q_axis if self.kv_heads > 1 and self.kv_heads % q_shards == 0 else None
         with sharding.rules(kv_heads=None, activation_kv_heads=None) if self.kv_heads % sharding.axis_size(self.k.out_axis) else sharding.rules():
             q_spec = sharding.activation_spec(3, "activation_embed", reduced=(q_axis,), shape=x.shape)
-            kv_spec = sharding.activation_spec(3, "activation_embed", reduced=(self.k.out_axis,), shape=x.shape)
-            in_spec = jax.P(*q_spec.partitions)
+            kv_spec = sharding.activation_spec(3, "activation_embed", reduced=(self.k.out_axis,), shape=x.shape if k is None else k.shape)
+            in_spec, kv_in_spec = jax.P(*q_spec.partitions), jax.P(*kv_spec.partitions)
             q_in = jnp.asarray(x, self.q.dtype, out_sharding=in_spec)
-            k_in = q_in if k is None else jnp.asarray(k, self.k.dtype, out_sharding=in_spec)
+            k_in = q_in if k is None else jnp.asarray(k, self.k.dtype, out_sharding=kv_in_spec)
             if v is None and kv_spec.reduced:
                 k_in = jax.reshard(k_in, kv_spec)
             q_in = k_in if k is None and q_spec.reduced == kv_spec.reduced else q_in
-            v_in = k_in if v is None else jnp.asarray(v, self.v.dtype, out_sharding=in_spec)
+            v_in = k_in if v is None else jnp.asarray(v, self.v.dtype, out_sharding=kv_in_spec)
 
             def project(lin: Linear, inp: jt.Float[jt.Array, "batch seq dim"], num_heads: int, head_axis: str | None) -> jt.Float[jt.Array, "batch d1 d2 head_dim"]:
                 out_shape = (inp.shape[0], inp.shape[1], num_heads, self.head_dim)
@@ -460,6 +460,7 @@ class Attention(module.Module):
             q_rope, kv_rope = rope if isinstance(rope[0], tuple) else (rope, rope)
             assert isinstance(q_rope, tuple) and isinstance(kv_rope, tuple) and not any(isinstance(table, tuple) for table in (*q_rope, *kv_rope)), "invalid rope"
             q_heads, k_heads = apply_rope(q_heads, q_rope, self.impl.layout), apply_rope(k_heads, kv_rope, self.impl.layout)
+        q_heads, k_heads, v_heads = jnp.asarray(q_heads, self.q.dtype), jnp.asarray(k_heads, self.k.dtype), jnp.asarray(v_heads, self.v.dtype)
         q_axes = ("activation_batch", q_axis, "activation_length", "activation_head_dim") if head_major else (*row_axes, q_axis, "activation_head_dim")
         if self.kv_heads > 1 and self.kv_heads % q_shards:
             if q_shards % self.kv_heads:

@@ -2161,21 +2161,31 @@ def test_precision_and_dtype_options() -> None:
         assert mlp_mixed.up.precision == "highest" and mlp_mixed.down.preferred_element_type == jnp.float32
         assert np.allclose(np.asarray(jax.device_get(mlp_mixed.up.w.value)), 1.0) and np.allclose(np.asarray(jax.device_get(mlp_mixed.down.w.value)), 0.25)
         assert jax.jit(mlp_mixed)(x).dtype == jnp.float32
+        seen_qkv: list[tuple[Any, Any, Any]] = []
+
+        @dataclasses.dataclass(frozen=True)
+        class CheckDtypeKernel(HeadMajorXla):
+            def __call__(self, q: jax.Array, k: jax.Array, v: jax.Array, mask: Any = None, segment_ids: Any = None, *, is_causal: bool, scale: float) -> jax.Array:
+                seen_qkv.append((q.dtype, k.dtype, v.dtype))
+                return super().__call__(q, k, v, mask, segment_ids, is_causal=is_causal, scale=scale)
+
         attn = jm.Attention(
             16,
             jax.random.key(1),
             heads=2,
             kv_heads=2,
             head_dim=8,
+            qk_norm=True,
             w_init=jax.nn.initializers.constant(1.0),
             out_init=jax.nn.initializers.constant(0.5),
-            impl=HeadMajorXla(),
+            impl=CheckDtypeKernel(),
             dtype=jnp.bfloat16,
             preferred_element_type=jnp.float32,
             precision="highest",
         )
         assert np.allclose(np.asarray(jax.device_get(attn.q.w.value)), 1.0) and np.allclose(np.asarray(jax.device_get(attn.out.w.value)), 0.5)
         assert jax.jit(lambda a, inp: a(inp, is_causal=False))(attn, jm.global_array(np.ones((4, 4, 16), np.float32))).dtype == jnp.float32
+        assert seen_qkv == [(jnp.dtype(jnp.bfloat16),) * 3]
         conv_f32 = jm.Conv(2, 4, (3, 3), jax.random.key(3), dtype=jnp.bfloat16, param_dtype=jnp.float32, preferred_element_type=jnp.float32, precision="highest")
         assert conv_f32.b is not None
         conv_f32 = conv_f32.replace(b=conv_f32.b.replace(value=jnp.full((4,), 1.0001234, jnp.float32, out_sharding=jax.P())))
