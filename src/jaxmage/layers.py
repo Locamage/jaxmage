@@ -553,4 +553,5 @@ class Dropout(module.Module):
             return jnp.zeros_like(x)
         embed_axis = "activation_embed" if x.ndim <= 3 else None
         out_spec = sharding.activation_spec(x.ndim, embed_axis, shape=x.shape) if self.axes is None else sharding.spec(self.axes, shape=x.shape)
-        return jnp.where(jax.random.bernoulli(key, 1.0 - self.rate, x.shape, out_sharding=out_spec), x * (1.0 / (1.0 - self.rate)), 0)
+        mask = lax.optimization_barrier(jax.random.bernoulli(key, 1.0 - self.rate, x.shape, out_sharding=out_spec))
+        return jnp.where(mask, lax.optimization_barrier(x) * (1.0 / (1.0 - self.rate)), 0)

@@ -236,10 +236,9 @@ def _orthogonalize(inputs: list[tuple[jt.Float[jt.Array, "*stack m n"], int]], s
                         gathered_one = exchange([xs[idx_i]], [mat_axes[idx_i]], order, True, [pad])[0]
                         done[idx_i] = exchange([iterate(gathered_one)], [mat_axes[idx_i]], order, False)[0]
                 else:
-                    coal_start = len(coal_idx)
+                    coal_ranges.append((len(coal_idx), len(coal_idx) + end - start, is_disjoint))
                     coal_idx.extend(range(start, end))
                     coal_pads.extend(pads)
-                    coal_ranges.append((coal_start, len(coal_idx), is_disjoint))
             if coal_idx:
                 coal_axes = [mat_axes[idx_i] for idx_i in coal_idx]
                 gathered = exchange([xs[idx_i] for idx_i in coal_idx], coal_axes, order, True, coal_pads)
