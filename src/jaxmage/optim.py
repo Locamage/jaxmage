@@ -82,84 +82,91 @@ def _layers(var: module.Variable) -> int:
     return next((idx for idx, axis in enumerate(var.axes) if axis != "layers"), len(var.axes))
 
 
+@functools.partial(jax.jit, static_argnums=(1, 2, 3), inline=False)
+def _ns_step(x: jt.Array, steps: int, dtype: jt.DTypeLike, chunk: int | None) -> jt.Array:
+    tall = (x.shape[0] * x.shape[2] if x.ndim == 4 else x.shape[-2]) > x.shape[-1]
+
+    def body(_: jt.Array, mat: jt.Array) -> jt.Array:
+        gram = mat.mT @ mat if tall else mat @ mat.mT
+        poly = (-4.7750 * jnp.float32(gram) + 2.0315 * jnp.matmul(gram, gram.mT, preferred_element_type=jnp.float32)).astype(dtype)
+        prod = jnp.matmul(mat, poly.mT, preferred_element_type=jnp.float32) if tall else jnp.matmul(poly, mat, preferred_element_type=jnp.float32)
+        return (3.4445 * jnp.float32(mat) + prod).astype(dtype)
+
+    def solve(mat: jt.Array) -> jt.Array:
+        norm = jnp.sqrt(jnp.sum(jnp.square(mat.astype(jnp.float32)), axis=(-2, -1), keepdims=True)) + 1e-7
+        return jax.lax.fori_loop(0, steps, body, (mat / norm).astype(dtype))
+
+    if x.ndim == 4:
+        shards, batch, rows, cols = x.shape
+        if batch == 1:
+            return solve(x[:, 0].reshape(shards * rows, cols)).reshape(shards, 1, rows, cols)
+        return jax.lax.fori_loop(
+            0,
+            batch,
+            lambda idx, buf: jax.lax.dynamic_update_slice_in_dim(
+                buf, solve(jax.lax.dynamic_index_in_dim(buf, idx, axis=1, keepdims=False).reshape(shards * rows, cols)).reshape(shards, 1, rows, cols), idx, axis=1
+            ),
+            x,
+        )
+    if x.shape[0] == 1:
+        return solve(x[0])[None]
+    return solve(x) if chunk is None or x.shape[0] <= chunk else jax.lax.map(solve, x, batch_size=None if chunk == 1 else chunk)
+
+
+def _ns_exchange(
+    arrays: tuple[jt.Array, ...], axes: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...], order: tuple[str, ...], steps: int, dtype: jt.DTypeLike, chunk: int | None
+) -> tuple[jt.Array, ...]:
+    sizes = tuple(jax.lax.axis_size(axis) for axis in order)
+    shards, rank = math.prod(sizes), len(order)
+    axis_name: Any = order[0] if rank == 1 else order
+    pads = tuple(-arr.shape[0] % shards for arr in arrays)
+    shapes = tuple(((arr.shape[0] + pad) // shards, arr.shape[1], arr.shape[2]) for arr, pad in zip(arrays, pads, strict=True))
+    row_idxs = tuple(tuple(order.index(ax) for ax in row_axes if ax in order) for row_axes, _ in axes)
+    col_idxs = tuple(tuple(order.index(ax) for ax in col_axes if ax in order) for _, col_axes in axes)
+    single = len(arrays) == 1
+    if single and not col_idxs[0] and row_idxs[0] == tuple(range(rank)) and (chunk == 1 or shapes[0][0] == 1):
+        batch, rows, cols = shapes[0]
+        padded = jnp.pad(arrays[0], ((0, pads[0]), (0, 0), (0, 0))) if pads[0] else arrays[0]
+        gathered = jax.lax.all_to_all(padded.reshape(shards, batch, rows, cols), axis_name, split_axis=0, concat_axis=0, tiled=False)
+        done = jax.lax.all_to_all(_ns_step(gathered, steps, dtype, chunk), axis_name, split_axis=0, concat_axis=0, tiled=False)
+        return (done.reshape(-1, rows, cols)[: arrays[0].shape[0]],)
+
+    tile = (not single or bool(col_idxs[0])) and all(rows % 8 == 0 and cols % 128 == 0 for _, rows, cols in shapes)
+    row_tile, col_tile = (8, 128) if tile else (1, 1)
+    perms = tuple((rank, *row_idx, rank + 1, rank + 3, *col_idx, rank + 2, rank + 4) for row_idx, col_idx in zip(row_idxs, col_idxs, strict=True))
+    row_sizes = tuple(tuple(sizes[idx] for idx in row_idx) for row_idx in row_idxs)
+    col_sizes = tuple(tuple(sizes[idx] for idx in col_idx) for col_idx in col_idxs)
+    flat_shape = (shards, *shapes[0]) if single and not tile else (shards, -1, *((8, 128) if tile else ()))
+
+    up_flats = tuple(
+        jnp.transpose((jnp.pad(arr, ((0, pad), (0, 0), (0, 0))) if pad else arr).reshape(-1, rows // row_tile, row_tile, cols // col_tile, col_tile), (0, 1, 3, 2, 4)).reshape(flat_shape)
+        for arr, (_, rows, cols), pad in zip(arrays, shapes, pads, strict=True)
+    )
+    up_all = jax.lax.all_to_all(up_flats[0] if single else jnp.concatenate(up_flats, axis=1), axis_name, split_axis=0, concat_axis=0, tiled=False)
+    up_parts = (up_all,) if single else tuple(jax.lax.split(up_all, tuple(flat.shape[1] for flat in up_flats), axis=1))
+    down_flats = tuple(
+        jnp.transpose(
+            _ns_step(
+                jnp.transpose(part.reshape(*sizes, batch, rows // row_tile, cols // col_tile, row_tile, col_tile), perm).reshape(batch, rows * math.prod(r_sizes), cols * math.prod(c_sizes)),
+                steps,
+                dtype,
+                chunk,
+            ).reshape(batch, *r_sizes, rows // row_tile, row_tile, *c_sizes, cols // col_tile, col_tile),
+            tuple(perm.index(idx) for idx in range(len(perm))),
+        ).reshape(flat_shape)
+        for part, (batch, rows, cols), r_sizes, c_sizes, perm in zip(up_parts, shapes, row_sizes, col_sizes, perms, strict=True)
+    )
+    down_all = jax.lax.all_to_all(down_flats[0] if single else jnp.concatenate(down_flats, axis=1), axis_name, split_axis=0, concat_axis=0, tiled=False)
+    down_parts = (down_all,) if single else tuple(jax.lax.split(down_all, tuple(flat.shape[1] for flat in down_flats), axis=1))
+    return tuple(
+        jnp.transpose(part.reshape(shards * batch, rows // row_tile, cols // col_tile, row_tile, col_tile), (0, 1, 3, 2, 4)).reshape(shards * batch, rows, cols)[: arr.shape[0]]
+        for part, arr, (batch, rows, cols) in zip(down_parts, arrays, shapes, strict=True)
+    )
+
+
 def _orthogonalize(inputs: Sequence[tuple[jt.Float[jt.Array, "*stack m n"], int]], steps: int, dtype: jt.DTypeLike, chunk: int | None) -> tuple[jt.Float[jt.Array, "*stack m n"], ...]:
     """Orthogonalize `(array, lead)` tensors over their trailing matrix axes, coalescing all-to-all by mesh axis."""
     assert steps >= 1 and (chunk is None or chunk >= 1), f"invalid steps={steps}, chunk={chunk}"
-
-    def ns(mat: jt.Array) -> jt.Array:
-        tall = mat.shape[-2] > mat.shape[-1]
-
-        def step(_: jt.Array, cur: jt.Array) -> jt.Array:
-            gram = cur.mT @ cur if tall else cur @ cur.mT
-            poly = (-4.7750 * jnp.float32(gram) + 2.0315 * jnp.matmul(gram, gram.mT, preferred_element_type=jnp.float32)).astype(dtype)
-            prod = jnp.matmul(cur, poly.mT, preferred_element_type=jnp.float32) if tall else jnp.matmul(poly, cur, preferred_element_type=jnp.float32)
-            return (3.4445 * jnp.float32(cur) + prod).astype(dtype)
-
-        norm = jnp.sqrt(jnp.sum(jnp.square(mat.astype(jnp.float32)), axis=(-2, -1), keepdims=True)) + 1e-7
-        return jax.lax.fori_loop(0, steps, step, (mat / norm).astype(dtype))
-
-    @functools.partial(jax.jit, inline=False)
-    def iterate(x: jt.Array) -> jt.Array:
-        if x.ndim == 4:
-            shards, batch, rows, cols = x.shape
-            if batch == 1:
-                return ns(x[:, 0].reshape(shards * rows, cols)).reshape(shards, 1, rows, cols)
-
-            def body(idx: jt.Array, cur: jt.Array) -> jt.Array:
-                mat = jax.lax.dynamic_index_in_dim(cur, idx, axis=1, keepdims=False).reshape(shards * rows, cols)
-                return jax.lax.dynamic_update_slice_in_dim(cur, ns(mat).reshape(shards, 1, rows, cols), idx, axis=1)
-
-            return jax.lax.fori_loop(0, batch, body, x)
-        if x.shape[0] == 1:
-            return ns(x[0])[None]
-        return ns(x) if chunk is None or x.shape[0] <= chunk else jax.lax.map(ns, x, batch_size=None if chunk == 1 else chunk)
-
-    def roundtrip(items: tuple[jt.Array, ...], mat_axes: Sequence[tuple[tuple[str, ...], tuple[str, ...]]], order: tuple[str, ...]) -> tuple[jt.Array, ...]:
-        if not order:
-            return tuple(iterate(arr) for arr in items)
-        sizes = tuple(jax.lax.axis_size(axis) for axis in order)
-        shards, rank, axis_name = math.prod(sizes), len(order), (order[0] if len(order) == 1 else order)
-        pads = tuple(-arr.shape[0] % shards for arr in items)
-        axis_idxs = tuple((tuple(order.index(ax) for ax in row_axes if ax in order), tuple(order.index(ax) for ax in col_axes if ax in order)) for row_axes, col_axes in mat_axes)
-        shapes = tuple(((arr.shape[0] + pad) // shards, arr.shape[1], arr.shape[2]) for arr, pad in zip(items, pads, strict=True))
-        single = len(items) == 1
-        if single and not axis_idxs[0][1] and axis_idxs[0][0] == tuple(range(rank)) and (chunk == 1 or shapes[0][0] == 1):
-            padded = jnp.pad(items[0], ((0, pads[0]), (0, 0), (0, 0))) if pads[0] else items[0]
-            gathered = jax.lax.all_to_all(padded.reshape(shards, *shapes[0]), axis_name, split_axis=0, concat_axis=0, tiled=False)
-            return (jax.lax.all_to_all(iterate(gathered), axis_name, split_axis=0, concat_axis=0, tiled=False).reshape(-1, shapes[0][1], shapes[0][2])[: items[0].shape[0]],)
-        axis_sizes = tuple((tuple(sizes[idx] for idx in row_idx), tuple(sizes[idx] for idx in col_idx)) for row_idx, col_idx in axis_idxs)
-        can_tile = (not single or bool(axis_idxs[0][1])) and all(rows % 8 == 0 and cols % 128 == 0 for _, rows, cols in shapes)
-        m_pos, n_pos = ((rank + 1, rank + 3), (rank + 2, rank + 4)) if can_tile else ((rank + 1,), (rank + 2,))
-        perms = tuple((rank, *row_idx, *m_pos, *col_idx, *n_pos) for row_idx, col_idx in axis_idxs)
-        flat_shape = (shards, *shapes[0]) if single and not can_tile else (shards, -1, *((8, 128) if can_tile else ()))
-
-        def send(flats: tuple[jt.Array, ...]) -> tuple[jt.Array, ...]:
-            out = jax.lax.all_to_all(flats[0] if single else jnp.concatenate(flats, axis=1), axis_name, split_axis=0, concat_axis=0, tiled=False)
-            return (out,) if single else tuple(jax.lax.split(out, tuple(flat.shape[1] for flat in flats), axis=1))
-
-        up_flats = tuple(
-            (jnp.transpose(padded.reshape(padded.shape[0], rows // 8, 8, cols // 128, 128), (0, 1, 3, 2, 4)) if can_tile else padded).reshape(flat_shape)
-            for arr, (_, rows, cols), pad in zip(items, shapes, pads, strict=True)
-            for padded in (jnp.pad(arr, ((0, pad), (0, 0), (0, 0))) if pad else arr,)
-        )
-        gathered = tuple(
-            jnp.transpose(part.reshape((*sizes, batch, rows // 8, cols // 128, 8, 128) if can_tile else (*sizes, batch, rows, cols)), perm).reshape(
-                batch, rows * math.prod(row_sizes), cols * math.prod(col_sizes)
-            )
-            for part, (batch, rows, cols), (row_sizes, col_sizes), perm in zip(send(up_flats), shapes, axis_sizes, perms, strict=True)
-        )
-        down_flats = tuple(
-            jnp.transpose(
-                iterate(arr).reshape(batch, *row_sizes, *((rows // 8, 8) if can_tile else (rows,)), *col_sizes, *((cols // 128, 128) if can_tile else (cols,))),
-                tuple(perm.index(idx) for idx in range(len(perm))),
-            ).reshape(flat_shape)
-            for arr, (batch, rows, cols), (row_sizes, col_sizes), perm in zip(gathered, shapes, axis_sizes, perms, strict=True)
-        )
-        return tuple(
-            (jnp.transpose(part.reshape(shards * batch, rows // 8, cols // 128, 8, 128), (0, 1, 3, 2, 4)) if can_tile else part).reshape(shards * batch, rows, cols)[: orig.shape[0]]
-            for part, orig, (batch, rows, cols) in zip(send(down_flats), items, shapes, strict=True)
-        )
-
     by_mesh: dict[tuple[tuple[str, ...], tuple[str, ...]], tuple[Any, ...]] = {}
     for idx, (arr, lead) in enumerate(inputs):
         assert 0 <= lead <= arr.ndim - 2, f"lead ({lead}) leaves fewer than 2 matrix axes for shape {arr.shape}"
@@ -200,18 +207,13 @@ def _orthogonalize(inputs: Sequence[tuple[jt.Float[jt.Array, "*stack m n"], int]
 
         def run(xs: tuple[jt.Array, ...]) -> tuple[jt.Array, ...]:
             order = tuple(axis for axis in pref_order if jax.lax.axis_size(axis) > 1)
-            shards_n = math.prod(jax.lax.axis_size(axis) for axis in order)
-            done: dict[int, jt.Array] = {}
-            coal_idxs: tuple[int, ...] = ()
-            for pos, (arr, axes) in enumerate(zip(xs, item_axes, strict=True)):
-                if order and arr.shape[0] >= shards_n and arr.nbytes >= 1 << 20:
-                    done[pos] = roundtrip((arr,), (axes,), order)[0]
-                else:
-                    coal_idxs += (pos,)
-            if coal_idxs:
-                coal_out = roundtrip(tuple(xs[pos] for pos in coal_idxs), tuple(item_axes[pos] for pos in coal_idxs), order)
-                for pos, out_arr in zip(coal_idxs, coal_out, strict=True):
-                    done[pos] = out_arr
+            if not order:
+                return tuple(_ns_step(arr, steps, dtype, chunk) for arr in xs)
+            shards = math.prod(jax.lax.axis_size(axis) for axis in order)
+            done = {pos: _ns_exchange((arr,), (item_axes[pos],), order, steps, dtype, chunk)[0] for pos, arr in enumerate(xs) if arr.shape[0] >= shards and arr.nbytes >= 1 << 20}
+            coal = tuple(pos for pos in range(len(xs)) if pos not in done)
+            if coal:
+                done |= dict(zip(coal, _ns_exchange(tuple(xs[pos] for pos in coal), tuple(item_axes[pos] for pos in coal), order, steps, dtype, chunk), strict=True))
             return tuple(done[pos] for pos in range(len(xs)))
 
         arrays = tuple(arr for _, arr, _, _ in items)
@@ -261,14 +263,9 @@ def accumulate[M, B, T](f: Callable[..., T], steps: int, weight: Callable[[B], j
 
         def step(acc: T, item: tuple[B, Any, Any]) -> tuple[T, None]:
             microbatch, weight_i, subkey = item
-
-            def add(prev: Any, val: Any) -> Any:
-                if prev.dtype == float0:
-                    return prev
-                cast = val.astype(prev.dtype)
-                return prev + (cast if weight_i is None else weight_i * cast)
-
-            return jax.tree.map(add, acc, call(microbatch, subkey)), None
+            return jax.tree.map(
+                lambda prev, val: prev if prev.dtype == float0 else prev + (val.astype(prev.dtype) if weight_i is None else weight_i * val.astype(prev.dtype)), acc, call(microbatch, subkey)
+            ), None
 
         total, _ = jax.lax.scan(step, init, (microbatches, weights, None if key is None else jax.vmap(jax.random.fold_in, in_axes=(None, 0))(key, jnp.arange(steps, dtype=jnp.int32))))
         if weights is None:
@@ -398,16 +395,13 @@ class Muon(Rule):
             grad_scale = (1.0 - mu) / (1.0 - mu**step_num)
             buf_scale = mu / (1.0 - mu ** (step_num + 1))
 
-        def prepare(grad_var: module.Variable, buf: jt.Array) -> tuple[jt.Array, tuple[jt.Array, int], float]:
-            grad = grad_var.value.astype(jnp.float32)
-            next_buf = (mu * buf.astype(jnp.float32) + (grad if one_minus_mu is None else one_minus_mu * grad)).astype(buf.dtype)
-            arr = ((grad if grad_scale is None else grad_scale * grad) + buf_scale * next_buf.astype(jnp.float32)).astype(self.dtype)
-            lead = _layers(grad_var)
-            fan_in, fan_out = (arr.shape[-1], arr.shape[-2]) if arr.ndim - lead == 2 else (math.prod(arr.shape[lead:-1]), arr.shape[-1])
-            return next_buf, (arr, lead), self.lr_scale(fan_in, fan_out)
-
-        prepared = tuple(prepare(grad_var, buf) for grad_var, buf in zip(grad_vars, buffers, strict=True))
-        next_buffers, items, scales = zip(*prepared, strict=True) if prepared else ((), (), ())
+        grads_f32 = tuple(grad_var.value.astype(jnp.float32) for grad_var in grad_vars)
+        next_buffers = tuple((mu * buf.astype(jnp.float32) + (grad if one_minus_mu is None else one_minus_mu * grad)).astype(buf.dtype) for grad, buf in zip(grads_f32, buffers, strict=True))
+        items = tuple(
+            (((grad if grad_scale is None else grad_scale * grad) + buf_scale * next_buf.astype(jnp.float32)).astype(self.dtype), _layers(grad_var))
+            for grad_var, grad, next_buf in zip(grad_vars, grads_f32, next_buffers, strict=True)
+        )
+        scales = tuple(self.lr_scale(arr.shape[-1], arr.shape[-2]) if arr.ndim - lead == 2 else self.lr_scale(math.prod(arr.shape[lead:-1]), arr.shape[-1]) for arr, lead in items)
         ortho = _orthogonalize(items, self.ns_steps, self.dtype, self.chunk)
         updates = treedef.unflatten(grad_var.replace(value=jnp.float32(jax.lax.optimization_barrier(ortho_arr)) * scale) for grad_var, ortho_arr, scale in zip(grad_vars, ortho, scales, strict=True))
         return updates, buf_def.unflatten(next_buffers)
@@ -426,12 +420,12 @@ class Hyperball:
     def init(self, params: jt.PyTree) -> tuple[jt.PyTree, jt.PyTree]:
         if self.rule.wd:
             raise ValueError("Hyperball holds each norm in place of weight decay: give its rule wd=0")
-
-        def radius(var: module.Variable) -> module.Variable:
-            axes = tuple(range(_layers(var), var.value.ndim))
-            return var.replace(value=jnp.sqrt(jnp.sum(jnp.square(jnp.float32(var.value)), axis=axes, keepdims=True)))
-
-        return self.rule.init(params), jax.tree.map(radius, params, is_leaf=lambda x: isinstance(x, module.Variable))
+        radii = jax.tree.map(
+            lambda var: var.replace(value=jnp.sqrt(jnp.sum(jnp.square(jnp.float32(var.value)), axis=tuple(range(_layers(var), var.value.ndim)), keepdims=True))),
+            params,
+            is_leaf=lambda x: isinstance(x, module.Variable),
+        )
+        return self.rule.init(params), radii
 
     def apply(self, params: jt.PyTree, grads: jt.PyTree, state: jt.PyTree, step: Count, position: Count | Scalar) -> tuple[jt.PyTree, jt.PyTree]:
         with jax.named_scope(f"Hyperball({type(self.rule).__name__})"):
@@ -555,10 +549,14 @@ class EMA[M](module.Module):
     def update(self, model: M, *, position: Count | Scalar | None = None) -> Self:
         """Blend `model` Params into `self.model` with `decay(position)` and copy non-Param leaves."""
         decay = self.decay(self.step if position is None else position)
-
-        def blend(ema_var: Any, src_var: Any) -> Any:
-            if isinstance(src_var, module.Param):
-                return ema_var.replace(value=(decay * jnp.float32(ema_var.value) + (1.0 - decay) * jnp.float32(src_var.value)).astype(ema_var.value.dtype))
-            return jax.tree.map(jnp.copy, src_var)
-
-        return self.replace(model=jax.tree.map(blend, self.model, model, is_leaf=lambda x: isinstance(x, module.Variable)), step=self.step + 1)
+        updated = jax.tree.map(
+            lambda ema_var, src_var: (
+                ema_var.replace(value=(decay * jnp.float32(ema_var.value) + (1.0 - decay) * jnp.float32(src_var.value)).astype(ema_var.value.dtype))
+                if isinstance(src_var, module.Param)
+                else jax.tree.map(jnp.copy, src_var)
+            ),
+            self.model,
+            model,
+            is_leaf=lambda x: isinstance(x, module.Variable),
+        )
+        return self.replace(model=updated, step=self.step + 1)
