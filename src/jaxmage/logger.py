@@ -1,9 +1,8 @@
 """Log metrics without blocking to sinks such as Print and WandB."""
 
 import collections
-import contextlib
 import time
-from typing import Any
+from typing import Any, Self
 
 import jax
 
@@ -21,14 +20,16 @@ class Sink:
     def close(self, preempted: bool) -> None: ...
 
 
-class Logger(contextlib.AbstractContextManager):
+class Logger:
     """Log metrics `lag` calls late so device reads do not stall training. Evaluate `host` Schedules on host with numpy."""
 
     def __init__(self, *sinks: Sink, should_log: bool, lag: int = 3, **host: optim.Schedule) -> None:
         if lag < 0:
             raise ValueError(f"lag must be >= 0, got {lag}")
         assert all(isinstance(sink, Sink) for sink in sinks)
-        self._sinks, self._lag, self._host = sinks if should_log else (), lag, host
+        self._sinks = sinks if should_log else ()
+        self._lag = lag
+        self._host = host
         self._queue: collections.deque[tuple[int, Metrics, dict[str, optim.Schedule], Any, float]] = collections.deque()
         self._last: tuple[int, float] | None = None
         for sink in self._sinks:
@@ -47,7 +48,12 @@ class Logger(contextlib.AbstractContextManager):
             sink.close(preempted)
         self._sinks = ()
 
+    def __enter__(self) -> Self:
+        return self
+
     def __exit__(self, *exc: object) -> None:
+        if exc[0] is not None:
+            self._queue.clear()
         self.close()
 
     def _drain(self, keep: int) -> None:

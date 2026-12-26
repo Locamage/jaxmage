@@ -2,10 +2,9 @@
 
 import asyncio
 from collections.abc import Awaitable, Mapping, Sequence
-import contextlib
 import json
 import os
-from typing import Any, cast
+from typing import Any, Self, cast
 
 import jax
 from orbax.checkpoint import v1 as ocp
@@ -18,7 +17,8 @@ class PerProcess(ocp.StatefulCheckpointable):
     """Store JSON data for each process in `data/process_{i}-of-{n}.json`. Convert data to JSON before background I/O."""
 
     def __init__(self, value: Json = None, *, _shared: bool = False) -> None:
-        self.value, self._shared = value, _shared
+        self.value = value
+        self._shared = _shared
 
     def _path(self, directory: ocp.path.Path) -> ocp.path.Path:
         return directory / ("data.json" if self._shared else f"process_{jax.process_index()}-of-{jax.process_count()}.json")
@@ -46,7 +46,7 @@ class _Kept(ocp.training.preservation_policies.PreservationPolicy):
         return [isinstance(ckpt.metrics, Mapping) and bool(ckpt.metrics.get("keep")) for ckpt in checkpoints]
 
 
-class Checkpoints(contextlib.AbstractContextManager):
+class Checkpoints:
     """Manage async checkpoints with Orbax v1 on local disks or `gs://`. Use a `with` block or call `close()`."""
 
     def __init__(
@@ -54,9 +54,10 @@ class Checkpoints(contextlib.AbstractContextManager):
     ) -> None:
         if (every is not None and every < 1) or max_to_keep < 0 or (keep_every is not None and keep_every < 1) or (step_digits is not None and step_digits < 0):
             raise ValueError(f"invalid checkpoint schedule: every={every}, max_to_keep={max_to_keep}, keep_every={keep_every}, step_digits={step_digits}")
-        save_policies, keep_policies = ocp.training.save_decision_policies, ocp.training.preservation_policies
-        when: Any = save_policies.AnySavePolicy([save_policies.PreemptionCheckpointingPolicy()] + ([save_policies.FixedIntervalPolicy(every)] if every is not None else []))
-        keep: Any = keep_policies.AnyPreservationPolicy([keep_policies.LatestN(max_to_keep), _Kept()] + ([keep_policies.EveryNSteps(keep_every)] if keep_every is not None else []))
+        save_policies = ocp.training.save_decision_policies
+        keep_policies = ocp.training.preservation_policies
+        when: Any = save_policies.AnySavePolicy((save_policies.PreemptionCheckpointingPolicy(), *((save_policies.FixedIntervalPolicy(every),) if every is not None else ())))
+        keep: Any = keep_policies.AnyPreservationPolicy((keep_policies.LatestN(max_to_keep), _Kept(), *((keep_policies.EveryNSteps(keep_every),) if keep_every is not None else ())))
         names = ocp.path.step.standard_name_format(step_format_fixed_length=step_digits)
         self.orbax = ocp.training.Checkpointer(os.fspath(directory), context=context, save_decision_policy=when, preservation_policy=keep, step_name_format=names, cleanup_tmp_directories=cleanup_tmp)
         self._partial = ocp.Context(context)
@@ -82,11 +83,12 @@ class Checkpoints(contextlib.AbstractContextManager):
 
     def load[T](self, abstract: T, *, step: int | None = None, partial: bool = False) -> T:
         """Load state at `step` (default: latest) with the shape and sharding of `abstract`. Set `partial=True` to load a subset."""
-        assert step is None or step >= 0
         self.orbax.wait()
         target: Any = jax.tree.map(lambda leaf: jax.eval_shape(lambda arr: jax.reshard(arr, jax.P()), leaf) if isinstance(leaf, jax.ShapeDtypeStruct) and leaf.sharding is None else leaf, abstract)
-        with self._partial if partial else contextlib.nullcontext():
-            return cast(T, self.orbax.load(step, target))
+        if partial:
+            with self._partial:
+                return cast(T, self.orbax.load(step, target))
+        return cast(T, self.orbax.load(step, target))
 
     def data(self, step: int | None = None) -> Json:
         """Load JSON `data` at `step` (default: latest). Return None if no data exists."""
@@ -95,7 +97,6 @@ class Checkpoints(contextlib.AbstractContextManager):
 
     def load_data[S: ocp.StatefulCheckpointable](self, into: S, *, step: int | None = None) -> S | None:
         """Load stateful `data` at `step` (default: latest) into `into`. Return None if no data exists."""
-        assert step is None or step >= 0
         self.orbax.wait()
         found = self.orbax.latest if step is None else next((ckpt for ckpt in self.orbax.checkpoints if ckpt.step == step), None)
         target = step if found is None else found.step
@@ -103,13 +104,15 @@ class Checkpoints(contextlib.AbstractContextManager):
 
     def metadata(self, step: int | None = None) -> dict[str, Json] | None:
         """Return custom metadata at `step` (default: latest) without array loads, or None if none exists."""
-        assert step is None or step >= 0
         self.orbax.wait()
         return None if step is None and self.latest is None else cast(dict[str, Json] | None, self.orbax.metadata(step).custom_metadata or None)
 
     def close(self) -> None:
         """Wait for active saves to finish and close the checkpointer."""
         self.orbax.close()
+
+    def __enter__(self) -> Self:
+        return self
 
     def __exit__(self, *exc: object) -> None:
         self.close()
