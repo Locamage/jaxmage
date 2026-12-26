@@ -218,25 +218,38 @@ def _orthogonalize(inputs: list[tuple[jt.Float[jt.Array, "*stack m n"], int]], s
         def run(xs: list[list[jt.Float[jt.Array, "batch m n"]]]) -> list[list[jt.Float[jt.Array, "batch m n"]]]:
             order = tuple(axis for axis in pref_order if jax.lax.axis_size(axis) > 1)
             shards_n = math.prod(jax.lax.axis_size(axis) for axis in order)
-            disjoint, all_pads, spans = list[bool](), list[tuple[int, int]](), list[tuple[int, int]]()
+            done: list[Any] = [None] * len(xs)
+            spans: list[tuple[int, int]] = [(0, 0)] * len(xs)
+            coal_idx, coal_pads, coal_ranges = list[int](), list[tuple[int, int]](), list[tuple[int, int, bool]]()
             for start, end in shape_ranges:
                 counts = [sum(x.shape[0] for x in sub) for sub in xs[start:end]]
                 is_disjoint = not b_axes and shards_n > 1 and len(counts) > 1 and sum(math.ceil(n / shards_n) for n in counts) > math.ceil(sum(counts) / shards_n)
-                disjoint.append(is_disjoint)
                 if is_disjoint:
                     total_rows = math.ceil(sum(counts) / shards_n) * shards_n
                     pads = [(off, total_rows - off - count) for off, count in zip(itertools.accumulate(counts[:-1], initial=0), counts, strict=True)]
                 else:
                     pads = [(0, -count % shards_n) for count in counts]
-                spans.extend((pad[0], count) for pad, count in zip(pads, counts, strict=True))
-                all_pads.extend(pads)
-            gathered = exchange(xs, mat_axes, order, True, all_pads)
-            ortho: list[jt.Float[jt.Array, "batch m n"]] = []
-            for (start, end), is_disjoint in zip(shape_ranges, disjoint, strict=True):
-                shards = gathered[start:end]
-                done_batch = iterate(functools.reduce(jnp.add, shards) if is_disjoint else jnp.concatenate(shards))
-                ortho.extend([done_batch] * len(shards) if is_disjoint else jax.lax.split(done_batch, [shard.shape[0] for shard in shards]))
-            done = exchange(ortho, mat_axes, order, False)
+                for idx_i, (pad, count) in zip(range(start, end), zip(pads, counts, strict=True), strict=True):
+                    spans[idx_i] = (pad[0], count)
+                if order and not is_disjoint and all(count >= shards_n and sum(x.nbytes for x in xs[idx_i]) >= 1 << 20 for idx_i, count in zip(range(start, end), counts, strict=True)):
+                    for idx_i, pad in zip(range(start, end), pads, strict=True):
+                        gathered_one = exchange([xs[idx_i]], [mat_axes[idx_i]], order, True, [pad])[0]
+                        done[idx_i] = exchange([iterate(gathered_one)], [mat_axes[idx_i]], order, False)[0]
+                else:
+                    coal_start = len(coal_idx)
+                    coal_idx.extend(range(start, end))
+                    coal_pads.extend(pads)
+                    coal_ranges.append((coal_start, len(coal_idx), is_disjoint))
+            if coal_idx:
+                coal_axes = [mat_axes[idx_i] for idx_i in coal_idx]
+                gathered = exchange([xs[idx_i] for idx_i in coal_idx], coal_axes, order, True, coal_pads)
+                ortho: list[jt.Float[jt.Array, "batch m n"]] = []
+                for c_start, c_end, is_disjoint in coal_ranges:
+                    shards = gathered[c_start:c_end]
+                    done_batch = iterate(functools.reduce(jnp.add, shards) if is_disjoint else jnp.concatenate(shards))
+                    ortho.extend([done_batch] * len(shards) if is_disjoint else jax.lax.split(done_batch, [shard.shape[0] for shard in shards]))
+                for idx_i, res in zip(coal_idx, exchange(ortho, coal_axes, order, False), strict=True):
+                    done[idx_i] = res
             trimmed = [res[off : off + count] for (off, count), res in zip(spans, done, strict=True)]
             return [[res] if len(sub) == 1 else list(jax.lax.split(res, [x.shape[0] for x in sub])) for sub, res in zip(xs, trimmed, strict=True)]
 
