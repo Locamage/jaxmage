@@ -97,7 +97,6 @@ class Embed(module.Module):
         w_spec = sharding.spec(self.w.axes, shape=w_shape)
         tab_spec = sharding.spec((None, self.w.axes), shape=w_shape)
         idx_spec = jax.P(*sharding.activation_spec(ids.ndim + 1, exclude=self.w.axes, shape=out_shape).partitions[:-1])
-        vocab_axes = tuple(axis for axis in jax.tree.leaves(w_spec[:1]) if sharding.axis_size(jax.P(axis)) > 1)
         vocab_shards = sharding.axis_size(jax.P(w_spec[0]))
         tiled_bwd = vocab_shards > 1 and not w_spec[1] and tab_spec[1] == w_spec[0] and w_shape[0] % (8 * vocab_shards) == 0 and w_shape[1] % (128 * vocab_shards) == 0
 
@@ -110,14 +109,8 @@ class Embed(module.Module):
         def lookup_bwd(idx: jt.Int[jt.Array, "*batch"], grad_y: jt.Float[jt.Array, "*batch dim"]) -> tuple[jt.Float[jt.Array, "vocab dim"], None]:
             grad_w = jnp.zeros(w_shape, w_dtype, out_sharding=tab_spec).at[idx].add(grad_y.astype(w_dtype), mode="drop", wrap_negative_indices=False, out_sharding=tab_spec)
             if tiled_bwd:
-                axis_name: Any = vocab_axes[0] if len(vocab_axes) == 1 else vocab_axes
-                local_vocab, local_dim = w_shape[0] // vocab_shards, w_shape[1] // vocab_shards
-
-                def to_vocab(grad_shard: jt.Array) -> jt.Array:
-                    exchanged = lax.all_to_all(grad_shard.reshape(vocab_shards, local_vocab // 8, 8, local_dim // 128, 128), axis_name, split_axis=0, concat_axis=0, tiled=False)
-                    return jnp.transpose(exchanged, (1, 2, 0, 3, 4)).reshape(local_vocab, w_shape[1])
-
-                return jax.shard_map(to_vocab, in_specs=tab_spec, out_specs=w_spec, check_vma=False)(grad_w), None
+                tiled = jnp.reshape(grad_w, (w_shape[0] // 8, 8, w_shape[1] // 128, 128), out_sharding=jax.P(None, None, tab_spec[1], None))
+                return jnp.reshape(jax.reshard(tiled, jax.P(w_spec[0], None, None, None)), w_shape, out_sharding=w_spec), None
             return jax.reshard(grad_w, w_spec), None
 
         lookup.defvjp(lambda w, idx: (lookup(w, idx), idx), lookup_bwd)
@@ -190,10 +183,10 @@ class Conv(module.Module):
         w = ad_checkpoint.checkpoint_name(jax.reshard(w, w_spec), "weights").astype(x.dtype)
         strides = (self.stride,) * rank if isinstance(self.stride, int) else self.stride
         conv = partial(lax.conv_general_dilated, window_strides=strides, padding=self.padding, dimension_numbers=dims, precision=self.precision, preferred_element_type=self.preferred_element_type)
-        if self.groups == 1:
-            y = conv(x, w, out_sharding=out_spec)
+        out_shards = sharding.axis_size(jax.P(out_spec[-1]))
+        if self.groups == 1 or out_shards == 1:
+            y = conv(x, w, feature_group_count=self.groups, out_sharding=out_spec)
         else:
-            out_shards = sharding.axis_size(jax.P(out_spec[-1]))
             if self.groups % out_shards:
                 if out_shards % self.groups:
                     raise ValueError(f"groups ({self.groups}) and conv_out mesh shards ({out_shards}) must divide each other")
