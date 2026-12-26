@@ -86,7 +86,7 @@ def split[T](tree: T, *filters: Filter) -> tuple[T, ...]:
         return isinstance(var, filt) if isinstance(filt, type) else filt(path, var)
 
     leaves, treedef = jax.tree.flatten_with_path(tree, is_leaf=lambda leaf: isinstance(leaf, Variable))
-    groups = [next((idx for idx, filt in enumerate(filters) if match(path, leaf, filt)), len(filters)) if isinstance(leaf, Variable) else len(filters) for path, leaf in leaves]
+    groups = tuple(next((idx for idx, filt in enumerate(filters) if match(path, leaf, filt)), len(filters)) if isinstance(leaf, Variable) else len(filters) for path, leaf in leaves)
     return tuple(treedef.unflatten(leaf if group == idx else None for (_, leaf), group in zip(leaves, groups)) for idx in range(len(filters) + 1))
 
 

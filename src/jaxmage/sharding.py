@@ -45,18 +45,18 @@ def spec(names: Axes, rules: Rules | None = None, *, reduced: Axes = (), exclude
     active = _RULES.get() if rules is None else rules
     avail = jax.sharding.get_abstract_mesh().axis_names
 
-    def lookup(axis: Axis) -> list[str]:
+    def lookup(axis: Axis) -> tuple[str, ...]:
         resolved = (active.get(name) for name in (axis if isinstance(axis, tuple) else (axis,)) if name)
-        return [ax for raw in resolved for ax in ((raw,) if isinstance(raw, str) else (raw or ())) if ax in avail]
+        return tuple(ax for raw in resolved for ax in ((raw,) if isinstance(raw, str) else (raw or ())) if ax in avail)
 
     blocked = {ax for name in exclude for ax in lookup(name)}
     used: set[str] = set()
-    entries: list[tuple[str, ...]] = []
+    entries: tuple[tuple[str, ...], ...] = ()
     offset = 0 if shape is None else max(0, len(names) - len(shape))
     for idx, name in enumerate(names):
         is_unit = shape is not None and idx >= offset and shape[idx - offset] == 1
         axes = () if is_unit else tuple(dict.fromkeys(ax for ax in lookup(name) if ax not in blocked and ax not in used))
-        entries.append(axes)
+        entries += (axes,)
         used.update(axes)
     return jax.P(*entries[offset:], reduced={ax for name in reduced for ax in lookup(name) if ax not in used})
 

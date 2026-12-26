@@ -341,7 +341,7 @@ def rope_tables(seq: jt.Int[jt.ArrayLike, "*batch seq"] | int | tuple[jt.Int[jt.
         raise ValueError(f"theta tuple length ({len(thetas)}) must match seq tuple length ({len(positions)}) with positive values")
     axis_dim = head_dim // len(positions)
     exponents = -jnp.arange(0, axis_dim, 2, dtype=jnp.float32) / axis_dim
-    parts = [(jnp.arange(pos, dtype=jnp.float32) if jnp.ndim(pos) == 0 else jnp.asarray(pos, jnp.float32))[..., None] * (base**exponents) for pos, base in zip(positions, thetas)]
+    parts = tuple((jnp.arange(pos, dtype=jnp.float32) if jnp.ndim(pos) == 0 else jnp.asarray(pos, jnp.float32))[..., None] * (base**exponents) for pos, base in zip(positions, thetas))
     angles = jnp.concatenate(parts, axis=-1)
     return jnp.cos(angles), jnp.sin(angles)
 
@@ -359,8 +359,8 @@ def apply_rope(x: jt.Float[jt.Array, "batch d1 d2 head_dim"], rope: Rope, layout
         raise ValueError(f"rope rotary dim ({rot_dim}) exceeds head_dim ({x.shape[-1]})")
     cos, sin = (jnp.expand_dims(table, -2 if layout == "bthk" else -3) for table in rope)
     first, second = x[..., :half].astype(jnp.float32), x[..., half:rot_dim].astype(jnp.float32)
-    out = jnp.concatenate(((first * cos - second * sin).astype(x.dtype), (second * cos + first * sin).astype(x.dtype)), axis=-1)
-    return out if rot_dim == x.shape[-1] else jnp.concatenate((out, x[..., rot_dim:]), axis=-1)
+    rot = ((first * cos - second * sin).astype(x.dtype), (second * cos + first * sin).astype(x.dtype))
+    return jnp.concatenate(rot if rot_dim == x.shape[-1] else (*rot, x[..., rot_dim:]), axis=-1)
 
 
 class Attention(module.Module):

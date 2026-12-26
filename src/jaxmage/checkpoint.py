@@ -56,8 +56,8 @@ class Checkpoints:
             raise ValueError(f"invalid checkpoint schedule: every={every}, max_to_keep={max_to_keep}, keep_every={keep_every}, step_digits={step_digits}")
         save_policies = ocp.training.save_decision_policies
         keep_policies = ocp.training.preservation_policies
-        when: Any = save_policies.AnySavePolicy([save_policies.PreemptionCheckpointingPolicy()] + ([save_policies.FixedIntervalPolicy(every)] if every is not None else []))
-        keep: Any = keep_policies.AnyPreservationPolicy([keep_policies.LatestN(max_to_keep), _Kept()] + ([keep_policies.EveryNSteps(keep_every)] if keep_every is not None else []))
+        when: Any = save_policies.AnySavePolicy((save_policies.PreemptionCheckpointingPolicy(), *((save_policies.FixedIntervalPolicy(every),) if every is not None else ())))
+        keep: Any = keep_policies.AnyPreservationPolicy((keep_policies.LatestN(max_to_keep), _Kept(), *((keep_policies.EveryNSteps(keep_every),) if keep_every is not None else ())))
         names = ocp.path.step.standard_name_format(step_format_fixed_length=step_digits)
         self.orbax = ocp.training.Checkpointer(os.fspath(directory), context=context, save_decision_policy=when, preservation_policy=keep, step_name_format=names, cleanup_tmp_directories=cleanup_tmp)
         self._partial = ocp.Context(context)

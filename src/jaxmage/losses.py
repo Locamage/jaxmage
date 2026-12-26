@@ -237,7 +237,7 @@ def fused_loss(
 
             def pack(arr: jt.Array) -> jt.Array:
                 tiled = jnp.reshape(arr, (row_shards, local_rows, *arr.shape[1:]), out_sharding=jax.P(row_axes, None))
-                padded = jnp.pad(tiled, [(0, 0), (0, pad), *((0, 0),) * (arr.ndim - 1)]) if pad else tiled
+                padded = jnp.pad(tiled, ((0, 0), (0, pad), *((0, 0),) * (arr.ndim - 1))) if pad else tiled
                 split = jnp.reshape(padded, (row_shards, steps, chunk_size, *arr.shape[1:]), out_sharding=jax.P(row_axes, None, None))
                 return jnp.reshape(jnp.swapaxes(split, 0, 1), (steps, row_shards * chunk_size, *arr.shape[1:]), out_sharding=jax.P(None, row_axes))
 
@@ -251,7 +251,7 @@ def fused_loss(
             (dw, db, total), (dx, matched) = jax.lax.scan(lambda carry, item: one_chunk(carry, *item), (dw0, db0, total0), jax.tree.map(pack, (x_flat, y_flat, mask_src, row_vals_flat)))
             dx, matched = jax.tree.map(unpack, (dx, matched))
 
-        dw = jnp.pad(dw, [(0, vocab_size - cols), (0, 0)]) if cols < vocab_size else dw
+        dw = jnp.pad(dw, ((0, vocab_size - cols), (0, 0))) if cols < vocab_size else dw
         total, db = jax.tree.map(lambda arr: jax.reshard(arr, jax.P()), (total, db))
         count = jnp.float32(max(num_rows, 1)) if mask_flat is None else jnp.maximum(jnp.sum(mask_flat.astype(jnp.float32)), 1.0)
         bad_labels = y_flat >= limit if mask_flat is None else (y_flat >= limit) & mask_flat
