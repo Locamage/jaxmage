@@ -2,6 +2,7 @@
 
 from collections.abc import Callable
 import dataclasses
+import operator
 import re
 from typing import Any, ClassVar, Self, dataclass_transform
 
@@ -18,25 +19,36 @@ class Module:
     def __init_subclass__(cls: Any) -> None:
         super().__init_subclass__()
         cls._custom_init = "__init__" in cls.__dict__ or getattr(cls, "_custom_init", False)
-        dataclasses.dataclass(cls, init=not cls._custom_init, repr=cls.__repr__ is object.__repr__, eq=False)
+        cls._custom_repr = "__repr__" in cls.__dict__ or getattr(cls, "_custom_repr", False)
+        dataclasses.dataclass(cls, init=not cls._custom_init, repr=not cls._custom_repr, eq=False)
         fields = dataclasses.fields(cls)
-        data, meta = tuple(field.name for field in fields if not field.metadata.get("static")), tuple(field.name for field in fields if field.metadata.get("static"))
+        data = tuple(field.name for field in fields if not field.metadata.get("static"))
+        meta = tuple(field.name for field in fields if field.metadata.get("static"))
+        if not cls._custom_init and not hasattr(cls, "__post_init__") and all(field.init for field in fields):
+            jax.tree_util.register_dataclass(cls, data_fields=data, meta_fields=meta)
+            return
         keys, names = tuple(jax.tree_util.GetAttrKey(name) for name in data), meta + data
 
-        def flatten_with_keys(obj: Any) -> tuple[list[tuple[Any, Any]], tuple[Any, ...]]:
-            return [(attr_key, getattr(obj, name)) for attr_key, name in zip(keys, data)], tuple(getattr(obj, name) for name in meta)
+        def attr_tuple(attrs: tuple[str, ...]) -> Callable[[Any], tuple[Any, ...]]:
+            if not attrs:
+                return lambda _: ()
+            get = operator.attrgetter(*attrs)
+            return (lambda obj: (get(obj),)) if len(attrs) == 1 else get
+
+        get_data, get_meta = attr_tuple(data), attr_tuple(meta)
 
         def unflatten(meta_vals: tuple[Any, ...], data_vals: Any) -> Any:
             obj = object.__new__(cls)
             obj.__dict__ = dict(zip(names, (*meta_vals, *data_vals)))
             return obj
 
-        jax.tree_util.register_pytree_with_keys(cls, flatten_with_keys, unflatten)
+        jax.tree_util.register_pytree_with_keys(cls, lambda obj: (list(zip(keys, get_data(obj))), get_meta(obj)), unflatten, lambda obj: (get_data(obj), get_meta(obj)))
 
     def replace(self, **changes: Any) -> Self:
         """Return a copy with the given fields changed."""
-        if changes.keys() - self.__dataclass_fields__:
-            raise TypeError(f"{type(self).__name__}.replace() got unexpected keyword arguments: {sorted(changes.keys() - self.__dataclass_fields__)}")
+        unknown = changes.keys() - self.__dataclass_fields__
+        if unknown:
+            raise TypeError(f"{type(self).__name__}.replace() got unexpected keyword arguments: {sorted(unknown)}")
         obj = object.__new__(type(self))
         obj.__dict__ = self.__dict__ | changes
         return obj
@@ -74,7 +86,7 @@ def split[T](tree: T, *filters: Filter) -> tuple[T, ...]:
         return isinstance(var, filt) if isinstance(filt, type) else filt(path, var)
 
     leaves, treedef = jax.tree.flatten_with_path(tree, is_leaf=lambda leaf: isinstance(leaf, Variable))
-    groups = [next((idx for idx, filt in enumerate(filters) if match(path, leaf, filt)), len(filters)) if isinstance(leaf, Variable) else len(filters) for path, leaf in leaves]
+    groups = tuple(next((idx for idx, filt in enumerate(filters) if match(path, leaf, filt)), len(filters)) if isinstance(leaf, Variable) else len(filters) for path, leaf in leaves)
     return tuple(treedef.unflatten(leaf if group == idx else None for (_, leaf), group in zip(leaves, groups)) for idx in range(len(filters) + 1))
 
 

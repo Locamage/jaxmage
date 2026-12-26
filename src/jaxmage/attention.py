@@ -93,5 +93,5 @@ class Splash:
         right = 0 if is_causal else right
         base_mask: sa.Mask = sa.CausalMask((q_len, kv_len)) if right == 0 else sa.FullMask((q_len, kv_len))
         head_mask = base_mask if left is None and right in (None, 0) else sa.LocalMask((q_len, kv_len), (left, right), offset=0)
-        kernel: Any = sa.make_splash_mha(sa.MultiHeadMask([head_mask] * heads), block_sizes=blocks, head_shards=1, q_seq_shards=1, interpret=self.interpret)
+        kernel: Any = sa.make_splash_mha(sa.MultiHeadMask([head_mask] * heads), block_sizes=blocks, head_shards=1, q_seq_shards=1, residual_checkpoint_name="context", interpret=self.interpret)
         return jax.vmap(kernel)(q * scale, k, v, segment_ids=None if segment_ids is None else sa.SegmentIds(*segment_ids))
