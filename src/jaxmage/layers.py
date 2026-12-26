@@ -329,6 +329,7 @@ class MLP(module.Module):
     def __call__(self, x: jt.Float[jt.Array, "*batch dim"]) -> jt.Float[jt.Array, "*batch dim"]:
         x = jnp.asarray(x, self.up.dtype)
         if self.gate is not None:
+            x = lax.optimization_barrier(x)
             in_spec = sharding.activation_spec(x.ndim, "activation_embed", reduced=(self.up.out_axis,), shape=x.shape)
             if in_spec.reduced:
                 x = jax.reshard(x, in_spec)
